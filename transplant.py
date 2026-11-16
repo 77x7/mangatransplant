@@ -376,6 +376,8 @@ def main(argv=None):
     ap.add_argument("--debug", action="store_true", help="also write mask overlays")
     ap.add_argument("--no-lens", action="store_true", help="skip the Google Lens leftover-Thai check")
     ap.add_argument("--black", type=int, metavar="N", help="Thai black point for the levels fix (default: measured)")
+    ap.add_argument("--min-gain", type=float, default=1.25,
+                    help="skip the transplant when Thai is less than this many times the English resolution")
     ap.add_argument("--no-black-fix", action="store_true", help="leave Thai black levels untouched")
     ap.add_argument("--sr", metavar="MODEL",
                     help=f"super-resolve the English lettering with an anime model (default: off). "
@@ -400,6 +402,19 @@ def main(argv=None):
         print(f"{en_pages[i].name} {status}")
         if k is not None:
             by_th.setdefault(k, []).append((i, en_feats[i].img, M))
+
+    # Thai pixels per English pixel. Near 1 means the English edition is already full resolution
+    # (often the same or a different print scan), so transplanting gains nothing and risks damage.
+    scales = [float(np.hypot(M[0, 0], M[1, 0])) for _, k, M, _ in pairs if k is not None]
+    scale = float(np.median(scales)) if scales else 0.0
+    if scales and scale < a.min_gain:
+        print(f"English already full resolution (scale {scale:.2f} < {a.min_gain}): "
+              f"using the English pages unchanged")
+        for i, p in enumerate(en_pages):
+            cv2.imwrite(str(out / f"{i:03d}.png"), en_feats[i].img)
+        print(f"wrote {len(en_pages)} pages to {out}")
+        return
+    print(f"resolution gain: {scale:.2f}x")
 
     sr = SuperRes(a.sr) if a.sr else None
 
