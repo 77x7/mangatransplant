@@ -445,19 +445,14 @@ def grow_stray(d, b, valid, keep):
     return added
 
 
-def text_mask_small(a, en, W, debug=False, local=True, stray=True, art_text=False):
+def text_mask_small(a, en, W, debug=False, local=True, stray=True):
     """Lettering difference mask at EN resolution, in TH-small coordinates.
 
     With `local`, the warped English page (and its valid mask) is first pulled into place by the
     per-tile translation field, so a locally re-composed panel matches instead of being masked.
     With `stray`, glyphs of a longer Thai line that stick out beyond the mask are added to it.
-    With `art_text`, each mask component is classified by the flat measure of `sr_region_choice`:
-    lettering on a flat background (a bubble) keeps the wide neighbourhood; SFX and captions drawn
-    over art get a tight mask instead, so the sharp Thai screentone around them is not replaced by
-    soft upscaled art.
-    Returns (mask, field, stray components added, art, info): field is (dx, dy, used, total, max
-    shift) in TH-small px or None, art is the art-text region at EN resolution (or None), info is
-    {'regions', 'total', 'old', 'new', 'page'} mask-area counts in TH-small px, or None.
+    Returns (mask, field, stray components added) where field is (dx, dy, used, total, max shift)
+    in TH-small px, or None.
     """
     h, w = a.shape
     b = cv2.warpAffine(cv2.cvtColor(en, cv2.COLOR_BGR2GRAY), W, (w, h),
@@ -487,66 +482,30 @@ def text_mask_small(a, en, W, debug=False, local=True, stray=True, art_text=Fals
     keep = cv2.dilate(seeds, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
     keep = cv2.morphologyEx(keep, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
     keep[valid == 0] = 0
-    wide = keep.copy()  # the wide neighbourhood before stray glyphs: the "old" mask area
     added = 0
     if stray:
         added = grow_stray(da - db, db, valid, keep)
         keep[valid == 0] = 0
-    art, info = None, None
-    if art_text:
-        # classify the final components (stray glyphs included): a component of the wide mask that
-        # sits on screentone or hatching is art text, a bubble or caption box is flat
-        n, lab = cv2.connectedComponents((keep > 127).astype(np.uint8))
-        # the same flat measure as --sr, but on the ring (the component minus its lettering seeds):
-        # a bubble's ring is flat white, a sound effect's ring is screentone or hatching
-        choice = sr_region_choice(n, lab, b, exclude=seeds)
-        art_ids = ~choice
-        art_ids[0] = False
-        old_px = int(np.count_nonzero(keep))
-        if art_ids.any():
-            region = art_ids[lab]
-            # faint Thai marks and AA live just outside the seeds, so take the sensitive diff; a
-            # stray glyph (added above) counts as a seed even where the 2x2 open thinned it away
-            sens = (diff > ART_SENSITIVE).astype(np.uint8) * 255
-            sens[cv2.erode(valid, np.ones((7, 7), np.uint8)) == 0] = 0
-            sens = cv2.morphologyEx(sens, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
-            stray_px = (keep > 0) & (wide == 0)
-            base = ((seeds > 0) | (sens > 0) | stray_px) & region
-            tight = cv2.dilate(base.astype(np.uint8) * 255,
-                               cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
-                                                         (ART_TIGHT_DILATE, ART_TIGHT_DILATE)))
-            keep = np.where(region, tight, keep).astype(np.uint8)
-            art = region.astype(np.uint8) * 255
-        info = {"regions": int(art_ids.sum()), "total": n - 1, "old": old_px,
-                "new": int(np.count_nonzero(keep)), "page": h * w}
-    keep[valid == 0] = 0
-    return keep, field, added, art, info
+    return keep, field, added
 
 
 SR_FLAT = 0.80  # share of near-white/near-black Lanczos pixels that means a flat background
-ART_SENSITIVE = 55   # diff threshold for the tight art-text mask at EN resolution (seeds use 90)
-ART_TIGHT_DILATE = 5  # px at EN resolution: the tight mask grows this much past the sensitive pixels
-ART_FEATHER = 1.5    # px at full resolution: blur of the near-white/near-black lettering weight
 
 
-def sr_region_choice(n, lab, gray, exclude=None):
+def sr_region_choice(n, lab, gray):
     """Per mask component: is the lettering on a flat background (use the model) or on art?
 
     A speech bubble or caption box is near-white (or the lettering is solid black) around the text,
     so most Lanczos pixels sit at one extreme. Sound effects and captions drawn over screentone or
     stipple keep those midtones, and the anime model would smooth them into a flat blotch, so those
-    regions keep the Lanczos pixels. With `exclude`, those pixels (the lettering seeds) are left out
-    of the measure, so only the ring around the lettering counts. Returns a bool per label; label 0
-    is the soft fringe of a blurred mask edge, outside every component, and keeps the model so a
-    page whose regions all use it stays byte-identical to --sr without this split.
+    regions keep the Lanczos pixels. Returns a bool per label; label 0 is the soft fringe of a
+    blurred mask edge, outside every component, and keeps the model so a page whose regions all
+    use it stays byte-identical to --sr without this split.
     """
     choice = np.ones(max(n, 1), bool)
     for c in range(1, n):
         choice[c] = False
-        sel = lab == c
-        if exclude is not None:
-            sel = sel & (exclude == 0)
-        vals = gray[sel]
+        vals = gray[lab == c]
         if vals.size:
             flat = float(np.mean((vals > 225) | (vals < 40)))
             choice[c] = flat >= SR_FLAT
@@ -584,21 +543,16 @@ def warp_lettering(en, en_sr, Wf, S, size):
                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=(255, 255, 255))
 
 
-def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None, art_text=False):
+def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None):
     """Composite the English lettering onto an already level-fixed Thai page.
 
     en_items: (en, en_sr, Wf, Ws, S, a) per English page, refined by main; en_sr is None without --sr.
     The mask always comes from the original English page, so it does not depend on --sr.
     With --sr, each mask region uses the super-resolved pixels only where the lettering sits on a
     flat background; textured art keeps the Lanczos pixels, which still have its screentone.
-    `page` is the output page number, used in the stray-glyph and art-text reports.
-    With `art_text`, lettering on art gets a tight mask and per-pixel art-friendly pixels: only the
-    near-white/near-black lettering pixels come from the model (or cleaned Lanczos), the rest stays
-    plain Lanczos, so the screentone keeps its texture. Bubbles are unchanged.
-    Returns (out, en_all, en_valid, mask, stats, sr_regions, art_stats) with stats = [(max shift,
-    tiles used, tiles)], sr_regions = (regions using the model, regions) or None without --sr, and
-    art_stats = {'regions', 'total', 'old', 'new', 'page'} or None without art text.
-    Output is byte-identical to the art_text=False path when art_text is False.
+    `page` is the output page number, used in the stray-glyph report.
+    Returns (out, en_all, en_valid, mask, stats, sr_regions) with stats = [(max shift, tiles used,
+    tiles)] and sr_regions = (regions using the model, regions) or None without --sr.
     """
     out = th.copy()
     H, Wd = th.shape[:2]
@@ -607,18 +561,11 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
     en_valid = np.zeros((H, Wd), np.uint8)
     stats = []
     stray_added = 0
-    art_stats = {"regions": 0, "total": 0, "old": 0, "new": 0, "page": 0} if art_text else None
     sr_regions = [0, 0] if any(it[1] is not None for it in en_items) else None
     for en, en_sr, Wf, Ws, S, a in en_items:
-        ms, field, n_stray, art_ms, ainfo = text_mask_small(
-            a, en, Ws, local=local, stray=stray, art_text=art_text)
+        ms, field, n_stray = text_mask_small(a, en, Ws, local=local, stray=stray)
         stray_added += n_stray
-        if art_stats is not None and ainfo is not None:
-            for key in art_stats:
-                art_stats[key] += ainfo[key]
         mask = cv2.resize(ms, (Wd, H), interpolation=cv2.INTER_LINEAR)
-        art_full = (cv2.resize(art_ms, (Wd, H), interpolation=cv2.INTER_LINEAR)
-                    if art_ms is not None else None)
         en_w = warp_lettering(en, en_sr, Wf, S, (Wd, H))
         # without --sr en_w already is the Lanczos page; with it, keep a Lanczos copy as well
         en_l = warp_lettering(en, None, Wf, S, (Wd, H)) if en_sr is not None else None
@@ -636,7 +583,6 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             stats.append((mx, used, total))
         if en_l is None:
             en_c = clean_lettering(en_w, sharpen=True)
-            hi, plain = en_c, en_w
             en_all[v > 0] = en_c[v > 0]
         else:
             en_c = clean_lettering(en_w, sharpen=False)
@@ -646,30 +592,11 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             sr_regions[0] += int(np.count_nonzero(use_sr[1:]))
             sr_regions[1] += n - 1
             choice = use_sr[lab]
-            hi, plain = en_c, en_l
             en_c = np.where(choice[..., None], en_c, en_lc)
             # the Lens patch reads en_all: Lanczos everywhere, the model only inside flat regions
             en_all[v > 0] = en_lc[v > 0]
             sel = (v > 0) & choice
             en_all[sel] = en_c[sel]
-        if art_full is not None:
-            # art text keeps the Lanczos screentone; only the near-white/near-black lettering pixels
-            # come from the model (or cleaned Lanczos), so ink and outline stay crisp, art stays sharp
-            g = cv2.cvtColor(plain, cv2.COLOR_BGR2GRAY)
-            w = cv2.GaussianBlur(((g < 40) | (g > 225)).astype(np.float32), (0, 0), ART_FEATHER)
-            ys, xs = np.nonzero(art_full > 127)
-            if ys.size:
-                y0, y1 = int(ys.min()), int(ys.max()) + 1
-                x0, x1 = int(xs.min()), int(xs.max()) + 1
-                ws = w[y0:y1, x0:x1, None]
-                blend = (hi[y0:y1, x0:x1].astype(np.float32) * ws
-                         + plain[y0:y1, x0:x1].astype(np.float32) * (1 - ws))
-                mix = np.clip(blend, 0, 255).astype(np.uint8)
-                en_c = en_c.copy()
-                en_c[y0:y1, x0:x1] = np.where(art_full[y0:y1, x0:x1, None] > 127, mix,
-                                              en_c[y0:y1, x0:x1])
-                sel = (v > 0) & (art_full > 127)
-                en_all[sel] = en_c[sel]
         en_valid |= v
         alpha = cv2.GaussianBlur(mask, (0, 0), 1.5 / S).astype(np.float32)[..., None] / 255
         out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
@@ -681,11 +608,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         cv2.imwrite(str(debug), dbg, [cv2.IMWRITE_JPEG_QUALITY, 85])
     if stray and page is not None:
         print(f"stray glyphs: page {page:03d}, {stray_added} added")
-    if art_stats and page is not None and art_stats["total"] and art_stats["page"]:
-        print(f"art text: page {page:03d}, {art_stats['regions']} of {art_stats['total']} regions, "
-              f"mask {100.0 * art_stats['old'] / art_stats['page']:.1f}% -> "
-              f"{100.0 * art_stats['new'] / art_stats['page']:.1f}% of page")
-    return out, en_all, en_valid, full, stats, (tuple(sr_regions) if sr_regions else None), art_stats
+    return out, en_all, en_valid, full, stats, (tuple(sr_regions) if sr_regions else None)
 
 
 THAI = re.compile("[\u0e00-\u0e7f]")
@@ -747,9 +670,6 @@ def main(argv=None):
     ap.add_argument("out_dir")
     ap.add_argument("--debug", action="store_true", help="also write mask overlays")
     ap.add_argument("--no-lens", action="store_true", help="skip the Google Lens leftover-Thai check")
-    ap.add_argument("--no-art-text", action="store_true",
-                    help="old behaviour: one wide neighbourhood around every lettering region, "
-                         "bubble or not (lettering on art then replaces a patch of sharp screentone)")
     ap.add_argument("--verify", action="store_true",
                     help="re-OCR the patched pages with Lens and report Thai lines that are still "
                          "there (implies the Lens step; skipped with --no-lens)")
@@ -836,9 +756,9 @@ def main(argv=None):
                     sr_peak = max(sr_peak, sr.peak)
                     print(f"sr: page {i:03d} upscaled in {sr.last_time:.2f}s, peak {sr.peak / 2**20:.0f} MiB")
                 items.append((en, en_sr, Wf, Ws, S, cv2.LUT(asc, lut)))
-            res, en_all, en_valid, full, lstats, sregions, astats = transplant_page(
+            res, en_all, en_valid, full, lstats, sregions = transplant_page(
                 th_l, items, dbg, local=not a.no_local_align,
-                stray=not a.no_stray, page=k, art_text=not a.no_art_text)
+                stray=not a.no_stray, page=k)
             if lstats:
                 shift = max(s for s, _, _ in lstats)
                 ku, tt = sum(u for _, u, _ in lstats), sum(t for _, _, t in lstats)
