@@ -17,7 +17,7 @@ python3 -P mangatransplant.py 100274 -b 130 -e 139
 
 The argument is the **English** title ID (from `mangaplus.shueisha.co.jp/titles/<id>`). The Thai edition is found automatically. CBZ files go to `./transplanted` (`-o` to change).
 
-Requires `mloader`, Python with `opencv-python` + `numpy`, and Node.js.
+Requires `mloader` from **mloader-ng** (`pip install mloader-ng`; not the old `mloader` package), Python with `opencv-python` + `numpy`, and Node.js.
 
 ## How it works
 
