@@ -32,7 +32,7 @@ The argument is the **English** title ID (from `mangaplus.shueisha.co.jp/titles/
 4. The alignment is refined with ECC, then locally per 128 px tile, so panels the Thai edition shifted by a few pixels still line up.
 5. Thai blacks are raised (solid black is ~22, not 0). The chapter's black point is measured against the English pages and fixed with a linear levels curve. `--black N` overrides it, `--no-black-fix` turns it off.
 6. Both pages are compared at English resolution. Spots that differ strongly are lettering; art matches and is left alone. Google Lens also reads the English page (upscaled 2x) so every English word is taken whole, even small sound effects on screentone that barely differ from the Thai art (`--no-words` turns this off). A Thai line longer than its English one leaves its last glyphs just outside that mask, so small Thai-only ink blocks within 45 px of it are added too (glyph-sized: panel borders and art are skipped). `--no-stray` turns that off and reproduces the plain mask byte for byte.
-7. The area around each lettering spot is replaced with English pixels, upscaled by the `anime6b` model (or Lanczos plus sharpening without it).
+7. The area around each lettering spot is replaced with English pixels, upscaled by the `mangajanai` model (or Lanczos plus sharpening without it).
 8. Safety net: Google Lens OCRs each finished page (`lens_scan.mjs`). Any line still containing Thai script gets the English pixels pasted over it. Skip with `--no-lens`. `--verify` OCRs the patched pages once more and prints every Thai line that survived (`verify: page NNN: "<text>" at x,y,w,h`); one-glyph boxes under 20 px are counted as `ignored` because they are usually Lens reading an art shape.
 
 `transplant.py EN_DIR TH_DIR OUT_DIR --debug` runs steps 2-8 on folders you already have and writes mask overlays.
@@ -41,11 +41,12 @@ The argument is the **English** title ID (from `mangaplus.shueisha.co.jp/titles/
 
 | `--sr` | model | ~s per English page | peak VRAM |
 | --- | --- | --- | --- |
-| `anime6b` (default) | RealESRGAN_x4plus_anime_6B | 1.0 | 1.4 GB |
+| `mangajanai` (default) | 4x_MangaJaNai_1200p_V1_ESRGAN | 3.0 | 1.4 GB |
+| `anime6b` | RealESRGAN_x4plus_anime_6B | 1.0 | 1.4 GB |
 | `animevideov3` | realesr-animevideov3 | 0.2 | 0.1 GB |
 | `animesharp` | 4x-AnimeSharp | 2.9 | 1.4 GB |
 
-Weights download to `~/.cache/mangatransplant/models/` on first use. `anime6b` gives the crispest strokes; `animevideov3` is 5x faster and close. The mask always comes from the original English page, so the model only changes the pasted pixels. The model is used per mask region, only where the Lanczos pixels inside it are at least 80% near-white (>225) or near-black (<40); lettering over screentone, stipple or hatching keeps the Lanczos pixels, because the model smooths that texture into a flat blotch (`sr regions: page NNN, K of N use the model`).
+Weights download to `~/.cache/mangatransplant/models/` on first use. `mangajanai` is trained on black-and-white manga and redraws halftone dots; the anime models smooth screentone into flat grey, so they only get flat regions (bubbles). Each chapter's Thai screentone is measured first: on a regular halftone grid (most series) the manga model upscales all lettering and every patch's brightness is matched to the Thai print around it (`--no-tone` turns that off); on random stipple (Kagurabachi) it only gets bubbles, because it turns stipple into fine soft dots. The mask always comes from the original English page, so the model only changes the pasted pixels.
 
 ## Testing
 

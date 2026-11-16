@@ -32,6 +32,9 @@ LOCAL_MAX_SHIFT = 15.0  # px; a panel offset is a few px, more than this is a ba
 # Anime/manga super-resolution models for --sr. Weights are downloaded on first use.
 MODEL_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "mangatransplant" / "models"
 MODELS = {
+    # trained on black-and-white manga ~1200 px tall (the English MANGA Plus height): keeps screentone
+    "mangajanai": ("4x_MangaJaNai_1200p_V1_ESRGAN_70k.pth",
+                   "https://github.com/the-database/MangaJaNai/releases/download/1.0.0/MangaJaNai_V1_ModelsOnly.zip"),
     "anime6b": ("RealESRGAN_x4plus_anime_6B.pth",
                 "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth"),
     "animevideov3": ("realesr-animevideov3.pth",
@@ -69,7 +72,13 @@ def model_path(name):
         print(f"downloading {filename} to {dest} …")
         tmp = dest.with_suffix(dest.suffix + ".part")
         urllib.request.urlretrieve(url, tmp)
-        tmp.rename(dest)
+        if url.endswith(".zip"):  # a release that ships several models: keep only ours
+            import zipfile
+            with zipfile.ZipFile(tmp) as z, open(dest, "wb") as f:
+                f.write(z.read(filename))
+            tmp.unlink()
+        else:
+            tmp.rename(dest)
     return dest
 
 
@@ -100,6 +109,8 @@ class SuperRes:
         self.dtype = torch.float16 if self.cuda else torch.float32
         self.model = desc.model.eval().to(self.device, dtype=self.dtype)
         self.name = Path(self.path).stem
+        # a manga model redraws screentone; anime models smooth it, so they only get flat regions
+        self.screentone = "mangajanai" in self.name.lower()
         self.peak = 0
         print(f"sr: {self.name} x{self.scale} on {'cuda fp16' if self.cuda else 'cpu fp32'}")
 
@@ -598,7 +609,81 @@ def warp_lettering(en, en_sr, Wf, S, size):
                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=(255, 255, 255))
 
 
-def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None, words=None):
+HALFTONE_REGULAR = 30.0  # spectrum peak/median above this: a regular dot grid, not random stipple
+
+
+def halftone_periodicity(grays, max_pages=20, T=128):
+    """Median spectral peakiness of flat midtone screentone tiles on the Thai pages.
+
+    Regular halftone (a dot grid) gives sharp spectrum peaks (Chainsaw Man ~80); random stipple
+    (Kagurabachi 139 ~13) gives a flat spectrum. Returns 0 when no screentone tile is found.
+    """
+    win = np.outer(np.hanning(T), np.hanning(T)).astype(np.float32)
+    scores = []
+    for gray in grays[:max_pages]:
+        g = gray.astype(np.float32)
+        hp = g - cv2.GaussianBlur(g, (0, 0), 4)
+        low = cv2.GaussianBlur(g, (0, 0), 6)
+        for y in range(0, g.shape[0] - T, T):
+            for x in range(0, g.shape[1] - T, T):
+                lt = low[y:y + T, x:x + T]
+                if not (70 < lt.mean() < 200 and lt.std() < 25):
+                    continue
+                f = np.abs(np.fft.fftshift(np.fft.fft2(hp[y:y + T, x:x + T] * win)))
+                c = T // 2
+                f[c - 4:c + 5, c - 4:c + 5] = 0
+                scores.append(float(f.max() / (np.median(f) + 1e-6)))
+    return float(np.median(scores)) if scores else 0.0
+
+
+TONE_RING = 14      # full-res px: Thai band around each patch that sets its brightness
+TONE_SIGMA = 18.0   # full-res px: how far the correction spreads into the patch
+TONE_MAX = 60       # |Thai - English| above this in the ring is different art, not a tone shift
+
+
+def tone_match(en_c, th, mask, valid, busy):
+    """Shift the pasted English pixels' brightness to the Thai print around them.
+
+    The two editions print screentone at different densities and the upscaler adds its own tone,
+    so a patch over art can read as a lighter or darker square. The low-frequency difference
+    (Thai minus English) is measured on a ring just outside the patch and spread into it by
+    normalized convolution; dots and letters keep their own detail. Inside a bubble the ring is
+    white paper on both sides, so nothing moves.
+    """
+    m = mask > 127
+    if not m.any():
+        return en_c
+    ring = cv2.dilate(m.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * TONE_RING + 1,) * 2)) > 0
+    ring &= ~m & (valid > 0) & ~busy
+    tg = cv2.GaussianBlur(cv2.cvtColor(th, cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), 3)
+    eg = cv2.GaussianBlur(cv2.cvtColor(en_c, cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), 3)
+    d = tg - eg
+    ring &= np.abs(d) < TONE_MAX
+    if not ring.any():
+        return en_c
+    ys, xs = np.nonzero(m)
+    pad = int(3 * TONE_SIGMA)
+    y0, y1 = max(0, ys.min() - pad), min(m.shape[0], ys.max() + pad + 1)
+    x0, x1 = max(0, xs.min() - pad), min(m.shape[1], xs.max() + pad + 1)
+    sl = np.s_[y0:y1, x0:x1]
+    w = ring[sl].astype(np.float32)
+    num = cv2.GaussianBlur(d[sl] * w, (0, 0), TONE_SIGMA)
+    den = cv2.GaussianBlur(w, (0, 0), TONE_SIGMA)
+    corr = np.where(den > 1e-3, num / np.maximum(den, 1e-3), 0)
+    # fade out where no ring is close enough to say anything
+    corr *= np.clip(den / 0.05, 0, 1)
+    out = en_c.copy()
+    # ink and paper (lettering, outlines, kept Japanese sound effects) stay put; only the grey
+    # screentone between them carries the shift
+    eg_sl = cv2.cvtColor(out[sl], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    mid = np.clip(1 - np.abs(eg_sl - 128) / 110, 0, 1)
+    sub = out[sl].astype(np.float32) + (corr * mid)[..., None]
+    out[sl] = np.where(m[sl][..., None], np.clip(sub, 0, 255), out[sl]).astype(np.uint8)
+    return out
+
+
+def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None, words=None,
+                    sr_everywhere=False, tone=True):
     """Composite the English lettering onto an already level-fixed Thai page.
 
     en_items: (en, en_sr, Wf, Ws, S, a) per English page, refined by main; en_sr is None without --sr.
@@ -644,7 +729,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             en_c = clean_lettering(en_w, sharpen=False)
             en_lc = clean_lettering(en_l, sharpen=True)
             n, lab = cv2.connectedComponents((mask > 127).astype(np.uint8))
-            use_sr = sr_region_choice(n, lab, cv2.cvtColor(en_l, cv2.COLOR_BGR2GRAY))
+            use_sr = (np.ones(max(n, 1), bool) if sr_everywhere
+                      else sr_region_choice(n, lab, cv2.cvtColor(en_l, cv2.COLOR_BGR2GRAY)))
             sr_regions[0] += int(np.count_nonzero(use_sr[1:]))
             sr_regions[1] += n - 1
             choice = use_sr[lab]
@@ -654,6 +740,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             sel = (v > 0) & choice
             en_all[sel] = en_c[sel]
         en_valid |= v
+        if tone:
+            en_c = tone_match(en_c, th, mask, v, full > 0)
         alpha = cv2.GaussianBlur(mask, (0, 0), 1.5 / S).astype(np.float32)[..., None] / 255
         out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
         full = np.maximum(full, mask)
@@ -758,6 +846,8 @@ def main(argv=None):
     ap.add_argument("--no-local-align", action="store_true",
                     help="skip the per-tile local translation on top of the global affine "
                          "(panels the Thai edition re-composed then get masked whole)")
+    ap.add_argument("--no-tone", action="store_true",
+                    help="don't match each patch's brightness to the Thai print around it")
     ap.add_argument("--no-words", action="store_true",
                     help="don't Lens-OCR the English pages for word boxes (small sound effects on "
                          "screentone may then lose letters); also off with --no-lens")
@@ -821,6 +911,16 @@ def main(argv=None):
     print(f"black point: {B} (source: {src}, {n} samples)")
     lut = levels_lut(B)
 
+    # A manga model redraws a regular halftone grid convincingly, so then it gets all lettering and
+    # each patch's brightness is matched to the Thai print. Random stipple it turns into fine soft
+    # dots, so there it only gets flat regions (bubbles), like the anime models.
+    regular = False
+    if sr and sr.screentone:
+        per = halftone_periodicity([cv2.cvtColor(f.img, cv2.COLOR_BGR2GRAY) for f in th_feats])
+        regular = per >= HALFTONE_REGULAR
+        print(f"screentone: {'regular halftone' if regular else 'random stipple'} (periodicity {per:.0f}): "
+              + ("model on all lettering, brightness matched" if regular else "model in bubbles only"))
+
     words = None
     if not (a.no_lens or a.no_words):
         used = sorted({i for k in prep for i, *_ in prep[k]})
@@ -848,7 +948,8 @@ def main(argv=None):
             res, en_all, en_valid, full, lstats, sregions = transplant_page(
                 th_l, items, dbg, local=not a.no_local_align,
                 stray=not a.no_stray, page=k,
-                words=[words[i] for i, *_ in prep[k]] if words else None)
+                words=[words[i] for i, *_ in prep[k]] if words else None,
+                sr_everywhere=regular, tone=regular and not a.no_tone)
             if lstats:
                 shift = max(s for s, _, _ in lstats)
                 ku, tt = sum(u for _, u, _ in lstats), sum(t for _, _, t in lstats)
