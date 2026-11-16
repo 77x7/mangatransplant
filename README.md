@@ -17,6 +17,8 @@ python3 -P mangatransplant.py 100274 -b 130 -e 139
 
 The argument is the **English** title ID (from `mangaplus.shueisha.co.jp/titles/<id>`). The Thai edition is found automatically. CBZ files go to `./transplanted` (`-o` to change).
 
+Lettering is upscaled with the `anime6b` AI model when `spandrel` is installed (`pip install --user spandrel`; uses the GPU when torch has CUDA, ~1 s per page). `--no-sr` turns it off.
+
 Requires `mloader` from **mloader-ng** (`pip install mloader-ng`; not the old `mloader` package), Python with `opencv-python` + `numpy`, and Node.js.
 
 Super-resolving the lettering (`--sr`, see below) additionally needs `pip install --user spandrel`; a CUDA build of `torch` makes it fast, and without one it falls back to the CPU.
