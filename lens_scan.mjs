@@ -47,7 +47,10 @@ async function scan(path) {
 }
 
 const paths = process.argv.slice(2), result = {};
-const CONC = 3;  // pages in flight; each page scans all its tiles at once
-for (let i = 0; i < paths.length; i += CONC)
-  await Promise.all(paths.slice(i, i + CONC).map(async p => { result[p] = await scan(p); }));
+// pages in flight (each scans all its tiles at once); a pool, so one slow page doesn't hold up a batch
+const CONC = Math.max(1, parseInt(process.env.LENS_CONC || '8', 10));
+let next = 0;
+await Promise.all(Array.from({ length: Math.min(CONC, paths.length) }, async () => {
+  while (next < paths.length) { const p = paths[next++]; result[p] = await scan(p); }
+}));
 process.stdout.write(JSON.stringify(result));

@@ -604,7 +604,10 @@ def warp_lettering(en, en_sr, Wf, S, size):
                               borderValue=(255, 255, 255))
     f = en_sr.shape[1] / en.shape[1]
     shrink = 1 / (f * S)
-    page = cv2.resize(en_sr, None, fx=shrink, fy=shrink, interpolation=cv2.INTER_AREA)
+    if abs(shrink - 1) < 0.02:  # main pre-shrinks the SR page to this scale
+        page, shrink = en_sr, 1.0
+    else:
+        page = cv2.resize(en_sr, None, fx=shrink, fy=shrink, interpolation=cv2.INTER_AREA)
     return cv2.warpAffine(page, sr_map(Wf, f, shrink), size,
                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=(255, 255, 255))
 
@@ -666,12 +669,16 @@ def tone_match(en_c, th, mask, valid, busy):
     y0, y1 = max(0, ys.min() - pad), min(m.shape[0], ys.max() + pad + 1)
     x0, x1 = max(0, xs.min() - pad), min(m.shape[1], xs.max() + pad + 1)
     sl = np.s_[y0:y1, x0:x1]
-    w = ring[sl].astype(np.float32)
-    num = cv2.GaussianBlur(d[sl] * w, (0, 0), TONE_SIGMA)
-    den = cv2.GaussianBlur(w, (0, 0), TONE_SIGMA)
+    # the correction is a smooth field: build it at 1/4 resolution, then scale it back up
+    hh, ww = y1 - y0, x1 - x0
+    sm = (max(1, ww // 4), max(1, hh // 4))
+    w = cv2.resize(ring[sl].astype(np.float32), sm, interpolation=cv2.INTER_AREA)
+    dd = cv2.resize(d[sl] * ring[sl], sm, interpolation=cv2.INTER_AREA)
+    num = cv2.GaussianBlur(dd, (0, 0), TONE_SIGMA / 4)
+    den = cv2.GaussianBlur(w, (0, 0), TONE_SIGMA / 4)
     corr = np.where(den > 1e-3, num / np.maximum(den, 1e-3), 0)
-    # fade out where no ring is close enough to say anything
-    corr *= np.clip(den / 0.05, 0, 1)
+    corr = cv2.resize(corr * np.clip(den / 0.05, 0, 1), (ww, hh), interpolation=cv2.INTER_LINEAR)
+    den = None
     out = en_c.copy()
     # ink and paper (lettering, outlines, kept Japanese sound effects) stay put; only the grey
     # screentone between them carries the shift
@@ -759,26 +766,41 @@ THAI = re.compile("[\u0e00-\u0e7f]")
 LENS = Path(__file__).with_name("lens_scan.mjs")
 
 
-def english_words(paths, scale=2):
+class EnglishWords:
     """Lens-OCR the English pages, upscaled `scale`x so small sound effects are read.
 
-    Returns {path: [Latin-script line boxes in EN px, with rotation r]}, or None if Lens fails.
+    Runs in the background (node subprocess) while the pages are upscaled; `result()` waits and
+    returns {path: [Latin-script line boxes in EN px, with rotation r]}, or None if Lens failed.
     """
-    import tempfile
-    with tempfile.TemporaryDirectory(prefix="mt_words_") as d:
-        ups = {}
+
+    def __init__(self, paths, scale=2):
+        import tempfile
+        self.scale = scale
+        self.dir = tempfile.TemporaryDirectory(prefix="mt_words_")
+        self.ups = {}
         for i, p in enumerate(paths):
-            up = str(Path(d) / f"{i:03d}.png")
+            up = str(Path(self.dir.name) / f"{i:03d}.png")
             cv2.imwrite(up, cv2.resize(read(p), None, fx=scale, fy=scale, interpolation=cv2.INTER_LANCZOS4))
-            ups[up] = p
-        r = subprocess.run(["node", str(LENS), *ups], capture_output=True, text=True, cwd=LENS.parent)
-        if r.returncode != 0:
-            print(f"lens word pass failed, skipping: {r.stderr.strip()[-300:]}", file=sys.stderr)
-            return None
-        data = json.loads(r.stdout)
-    return {ups[up]: [{"text": s["text"], "x": s["x"] / scale, "y": s["y"] / scale, "w": s["w"] / scale,
-                       "h": s["h"] / scale, "r": s.get("r", 0)} for s in segs if LATIN.search(s["text"])]
-            for up, segs in data.items()}
+            self.ups[up] = p
+        self.out = open(Path(self.dir.name) / "words.json", "w+")
+        self.proc = subprocess.Popen(["node", str(LENS), *self.ups], stdout=self.out,
+                                     stderr=subprocess.PIPE, text=True, cwd=LENS.parent)
+
+    def result(self):
+        _, err = self.proc.communicate()
+        try:
+            if self.proc.returncode != 0:
+                print(f"lens word pass failed, skipping: {err.strip()[-300:]}", file=sys.stderr)
+                return None
+            self.out.seek(0)
+            data = json.load(self.out)
+        finally:
+            self.out.close()
+            self.dir.cleanup()
+        sc = self.scale
+        return {self.ups[up]: [{"text": t["text"], "x": t["x"] / sc, "y": t["y"] / sc, "w": t["w"] / sc,
+                                "h": t["h"] / sc, "r": t.get("r", 0)} for t in segs if LATIN.search(t["text"])]
+                for up, segs in data.items()}
 
 
 def lens_residue(paths):
@@ -899,6 +921,10 @@ def main(argv=None):
         th = th_feats[k].img
         prep[k] = [(i, en, *refine(th, en, M)) for i, en, M in items]
 
+    used = sorted({i for k in prep for i, *_ in prep[k]})
+    # Lens reads the English pages in the background while the GPU upscales them
+    lens_words = EnglishWords([en_pages[i] for i in used]) if not (a.no_lens or a.no_words) else None
+
     samples = [black_samples(a, en, Ws) for k in sorted(prep) for _, en, Wf, Ws, S, a in prep[k]]
     if a.no_black_fix:
         B, src, n = 0, "none", 0
@@ -921,16 +947,38 @@ def main(argv=None):
         print(f"screentone: {'regular halftone' if regular else 'random stipple'} (periodicity {per:.0f}): "
               + ("model on all lettering, brightness matched" if regular else "model in bubbles only"))
 
+    # Upscale every English page once, already shrunk to the Thai scale (~1.8x), so the 4x output
+    # isn't kept around; spread halves share their English page.
+    # A worker thread runs the GPU while the main thread composites earlier pages (torch and
+    # OpenCV both release the GIL), so a chapter takes about as long as its upscaling alone.
+    sr_pages = {}
+    sr_stats = {"time": 0.0, "peak": 0}
+    if sr:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def upscale_one(i, en, S):
+            up = sr.upscale(en)
+            sr_stats["time"] += sr.last_time
+            sr_stats["peak"] = max(sr_stats["peak"], sr.peak)
+            print(f"sr: page {i:03d} upscaled in {sr.last_time:.2f}s, peak {sr.peak / 2**20:.0f} MiB")
+            shrink = en.shape[1] / up.shape[1] / S
+            return cv2.resize(up, None, fx=shrink, fy=shrink, interpolation=cv2.INTER_AREA)
+
+        sr_pool = ThreadPoolExecutor(max_workers=1)
+        for k in sorted(prep):
+            for i, en, Wf, Ws, S, asc in prep[k]:
+                if i not in sr_pages:
+                    sr_pages[i] = sr_pool.submit(upscale_one, i, en, S)
+        sr_pool.shutdown(wait=False)
+
     words = None
-    if not (a.no_lens or a.no_words):
-        used = sorted({i for k in prep for i, *_ in prep[k]})
-        found = english_words([en_pages[i] for i in used])
+    if lens_words is not None:
+        found = lens_words.result()
         if found is not None:
             words = {i: found.get(en_pages[i], []) for i in used}
             print(f"lens words: {sum(len(v) for v in words.values())} English line(s) on {len(used)} page(s)")
 
     clip_num = clip_den = 0
-    sr_time, sr_peak = 0.0, 0
     for k, p in enumerate(th_pages):
         th = th_feats[k].img
         th_l = cv2.LUT(th, lut)
@@ -939,11 +987,7 @@ def main(argv=None):
         if k in prep:
             items = []
             for i, en, Wf, Ws, S, asc in prep[k]:
-                en_sr = sr.upscale(en) if sr else None
-                if sr:
-                    sr_time += sr.last_time
-                    sr_peak = max(sr_peak, sr.peak)
-                    print(f"sr: page {i:03d} upscaled in {sr.last_time:.2f}s, peak {sr.peak / 2**20:.0f} MiB")
+                en_sr = sr_pages[i].result() if i in sr_pages else None
                 items.append((en, en_sr, Wf, Ws, S, cv2.LUT(asc, lut)))
             res, en_all, en_valid, full, lstats, sregions = transplant_page(
                 th_l, items, dbg, local=not a.no_local_align,
@@ -958,8 +1002,6 @@ def main(argv=None):
                 print(f"sr regions: page {k:03d}, {sregions[0]} of {sregions[1]} use the model")
             results[k] = (en_all, en_valid)
             del items
-            if sr:
-                sr.free()
         else:
             res = th_l
         if B > 0:
@@ -1003,8 +1045,8 @@ def main(argv=None):
                 print(f"verify: ignored {ignored} tiny detection(s)")
     print(f"wrote {len(th_pages)} pages to {out}")
     if sr:
-        print(f"sr: {sr.name} on {'cuda' if sr.cuda else 'cpu'}: {sr_time:.1f}s of upscaling "
-              f"for {sum(len(v) for v in prep.values())} pages, peak {sr_peak / 2**20:.0f} MiB VRAM")
+        print(f"sr: {sr.name} on {'cuda' if sr.cuda else 'cpu'}: {sr_stats['time']:.1f}s of upscaling "
+              f"for {sum(len(v) for v in prep.values())} pages, peak {sr_stats['peak'] / 2**20:.0f} MiB VRAM")
 
 
 if __name__ == "__main__":
