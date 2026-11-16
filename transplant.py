@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Transplant English lettering from a low-res MANGA Plus scan onto the high-res Thai scan.
 
-Usage: transplant.py EN_CHAPTER_DIR TH_CHAPTER_DIR OUT_DIR [--debug]
+Usage: transplant.py EN_CHAPTER_DIR TH_CHAPTER_DIR OUT_DIR [--debug] [--sr MODEL]
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+import time
+import urllib.request
 from pathlib import Path
 
 import cv2
@@ -15,6 +18,17 @@ import numpy as np
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 WORK_W = 900  # width used for feature matching
+
+# Anime/manga super-resolution models for --sr. Weights are downloaded on first use.
+MODEL_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "mangatransplant" / "models"
+MODELS = {
+    "anime6b": ("RealESRGAN_x4plus_anime_6B.pth",
+                "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth"),
+    "animevideov3": ("realesr-animevideov3.pth",
+                     "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-animevideov3.pth"),
+    "animesharp": ("4x-AnimeSharp.pth",
+                   "https://huggingface.co/Kim2091/AnimeSharp/resolve/main/4x-AnimeSharp.pth"),
+}
 
 
 def list_pages(d):
@@ -26,6 +40,107 @@ def read(p):
     if im is None:
         raise RuntimeError(f"cannot read {p}")
     return im
+
+
+def model_path(name):
+    """Local weight file for --sr NAME (a known model, a filename, or a path); downloads on first use."""
+    p = Path(name).expanduser()
+    if p.is_file():
+        return p
+    key = next((k for k in MODELS if k == name.lower()), None) or \
+        next((k for k, (fn, _) in MODELS.items() if fn.lower() == p.name.lower()), None)
+    if key is None:
+        known = ", ".join(MODELS)
+        raise SystemExit(f"--sr: unknown model {name!r} (known: {known}; or pass a .pth/.safetensors path)")
+    filename, url = MODELS[key]
+    dest = MODEL_DIR / filename
+    if not dest.is_file():
+        MODEL_DIR.mkdir(parents=True, exist_ok=True)
+        print(f"downloading {filename} to {dest} …")
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        urllib.request.urlretrieve(url, tmp)
+        tmp.rename(dest)
+    return dest
+
+
+class SuperRes:
+    """Anime super-resolution model (spandrel, fp16 on CUDA) for the lettering pixels.
+
+    Tiles the page so a full spread fits in a few GB of VRAM; tile borders are cropped off the
+    output, which is where upscalers put their edge artifacts.
+    """
+    TILE = 384  # input pixels per tile
+    PAD = 16    # input pixels of context kept around each tile
+
+    def __init__(self, name):
+        try:
+            import spandrel
+            import torch
+        except ImportError as e:
+            raise SystemExit(f"--sr needs spandrel and torch: pip install --user spandrel  ({e})")
+        self.torch = torch
+        self.path = model_path(name)
+        desc = spandrel.ModelLoader().load_from_file(str(self.path))
+        if desc.input_channels != 3 or desc.output_channels != 3:
+            raise SystemExit(f"--sr: {self.path.name} is a {desc.input_channels}-channel model, "
+                             f"this needs a 3-channel one")
+        self.scale = int(desc.scale)
+        self.cuda = torch.cuda.is_available()
+        self.device = "cuda" if self.cuda else "cpu"
+        self.dtype = torch.float16 if self.cuda else torch.float32
+        self.model = desc.model.eval().to(self.device, dtype=self.dtype)
+        self.name = Path(self.path).stem
+        self.peak = 0
+        print(f"sr: {self.name} x{self.scale} on {'cuda fp16' if self.cuda else 'cpu fp32'}")
+
+    def _tile(self, rgb):
+        t = self.torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1))).unsqueeze(0)
+        t = t.to(self.device, dtype=self.dtype).div_(255)
+        with self.torch.inference_mode():
+            o = self.model(t).clamp_(0, 1)[0]
+            return o.mul_(255).round_().to(self.torch.uint8).permute(1, 2, 0).cpu().numpy()
+
+    def upscale(self, img):
+        """Return a 3-channel image scaled by the model factor."""
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        h, w = img.shape[:2]
+        f = self.scale
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        out = np.empty((h * f, w * f, 3), np.uint8)
+        torch = self.torch
+        if self.cuda:
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+        t0 = time.time()
+        for y0 in range(0, h, self.TILE):
+            for x0 in range(0, w, self.TILE):
+                y1, x1 = min(y0 + self.TILE, h), min(x0 + self.TILE, w)
+                py0, px0 = max(0, y0 - self.PAD), max(0, x0 - self.PAD)
+                py1, px1 = min(h, y1 + self.PAD), min(w, x1 + self.PAD)
+                o = self._tile(rgb[py0:py1, px0:px1])
+                oy, ox = (y0 - py0) * f, (x0 - px0) * f
+                out[y0 * f:y1 * f, x0 * f:x1 * f] = o[oy:oy + (y1 - y0) * f, ox:ox + (x1 - x0) * f]
+        if self.cuda:
+            torch.cuda.synchronize()
+            self.peak = torch.cuda.max_memory_allocated()
+        self.last_time = time.time() - t0
+        return cv2.cvtColor(out, cv2.COLOR_RGB2BGR)
+
+    def free(self):
+        if self.cuda:
+            self.torch.cuda.empty_cache()
+
+
+def sr_map(W, f, shrink=1.0):
+    """Map coords in a page scaled by `shrink` from the SR page, given the TH full -> EN map.
+
+    The pixel-centre convention gives x_sr = f*x + (f-1)/2, then the resize gives
+    x_page = shrink*x_sr + (shrink-1)/2, so both scale the matrix and offset the translation.
+    """
+    M = np.float32(W) * (f * shrink)
+    M[:, 2] += (f - 1) / 2 * shrink + (shrink - 1) / 2
+    return M
 
 
 class Feat:
@@ -168,29 +283,53 @@ def text_mask_small(a, en, W, debug=False):
     return keep
 
 
-def clean_lettering(patch):
-    """Sharpen upscaled lettering: unsharp mask + push near-white to white, near-black to black."""
+def clean_lettering(patch, sharpen=True):
+    """Push near-white to white and near-black to black.
+
+    Without a super-resolution model the lettering also gets an unsharp mask, because Lanczos
+    upscaling is soft. Super-resolved lettering is sharp already: sharpening it only adds halos.
+    """
+    lut = np.clip((np.arange(256) - 30) * 255.0 / (225 - 30), 0, 255).astype(np.uint8)
+    if not sharpen:
+        return cv2.LUT(patch, lut)
     blur = cv2.GaussianBlur(patch, (0, 0), 2.0)
     sharp = cv2.addWeighted(patch, 1.8, blur, -0.8, 0)
-    lut = np.clip((np.arange(256) - 30) * 255.0 / (225 - 30), 0, 255).astype(np.uint8)
     return cv2.LUT(sharp, lut)
+
+
+def warp_lettering(en, en_sr, Wf, S, size):
+    """Warp the English page into TH full-res coords, from the super-resolved page when given one.
+
+    The SR page is `f` times the EN page and the result is only ~1/S (~1.83x) bigger, so shrinking
+    the SR page to the target scale with INTER_AREA first and then warping keeps more detail than
+    one LANCZOS resample from 4x.
+    """
+    if en_sr is None:
+        return cv2.warpAffine(en, Wf, size, flags=cv2.INTER_LANCZOS4 | cv2.WARP_INVERSE_MAP,
+                              borderValue=(255, 255, 255))
+    f = en_sr.shape[1] / en.shape[1]
+    shrink = 1 / (f * S)
+    page = cv2.resize(en_sr, None, fx=shrink, fy=shrink, interpolation=cv2.INTER_AREA)
+    return cv2.warpAffine(page, sr_map(Wf, f, shrink), size,
+                          flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=(255, 255, 255))
 
 
 def transplant_page(th, en_items, debug=None):
     """Composite the English lettering onto an already level-fixed Thai page.
 
-    en_items: (en, Wf, Ws, S, a) per English page, refined by main."""
+    en_items: (en, en_sr, Wf, Ws, S, a) per English page, refined by main; en_sr is None without --sr.
+    The mask always comes from the original English page, so it does not depend on --sr.
+    """
     out = th.copy()
     H, Wd = th.shape[:2]
     full = np.zeros((H, Wd), np.uint8)
     en_all = th.copy()
     en_valid = np.zeros((H, Wd), np.uint8)
-    for en, Wf, Ws, S, a in en_items:
+    for en, en_sr, Wf, Ws, S, a in en_items:
         ms = text_mask_small(a, en, Ws)
         mask = cv2.resize(ms, (Wd, H), interpolation=cv2.INTER_LINEAR)
-        en_w = cv2.warpAffine(en, Wf, (Wd, H), flags=cv2.INTER_LANCZOS4 | cv2.WARP_INVERSE_MAP,
-                              borderValue=(255, 255, 255))
-        en_c = clean_lettering(en_w)
+        en_w = warp_lettering(en, en_sr, Wf, S, (Wd, H))
+        en_c = clean_lettering(en_w, sharpen=en_sr is None)
         v = cv2.warpAffine(np.full(en.shape[:2], 255, np.uint8), Wf, (Wd, H),
                            flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
         en_all[v > 0] = en_c[v > 0]
@@ -238,6 +377,11 @@ def main(argv=None):
     ap.add_argument("--no-lens", action="store_true", help="skip the Google Lens leftover-Thai check")
     ap.add_argument("--black", type=int, metavar="N", help="Thai black point for the levels fix (default: measured)")
     ap.add_argument("--no-black-fix", action="store_true", help="leave Thai black levels untouched")
+    ap.add_argument("--sr", metavar="MODEL",
+                    help=f"super-resolve the English lettering with an anime model (default: off). "
+                         f"Recommended: anime6b. One of {', '.join(MODELS)}, or a spandrel "
+                         f".pth/.safetensors path; weights download to {MODEL_DIR} on first use. "
+                         f"Needs spandrel (+ torch for a GPU)")
     a = ap.parse_args(argv)
 
     en_pages, th_pages = list_pages(a.en_dir), list_pages(a.th_dir)
@@ -255,15 +399,17 @@ def main(argv=None):
         status = f"-> {th_pages[k].name} ({n} inliers)" if k is not None else f"UNMATCHED ({n})"
         print(f"{en_pages[i].name} {status}")
         if k is not None:
-            by_th.setdefault(k, []).append((en_feats[i].img, M))
+            by_th.setdefault(k, []).append((i, en_feats[i].img, M))
+
+    sr = SuperRes(a.sr) if a.sr else None
 
     results = {}
-    prep = {}  # th page index -> [(en, Wf, Ws, S, a)]
+    prep = {}  # th page index -> [(en index, en, Wf, Ws, S, a)]
     for k, items in by_th.items():
         th = th_feats[k].img
-        prep[k] = [(en, *refine(th, en, M)) for en, M in items]
+        prep[k] = [(i, en, *refine(th, en, M)) for i, en, M in items]
 
-    samples = [black_samples(it[4], it[0], it[2]) for k in sorted(prep) for it in prep[k]]
+    samples = [black_samples(a, en, Ws) for k in sorted(prep) for _, en, Wf, Ws, S, a in prep[k]]
     if a.no_black_fix:
         B, src, n = 0, "none", 0
     elif a.black is not None:
@@ -276,15 +422,26 @@ def main(argv=None):
     lut = levels_lut(B)
 
     clip_num = clip_den = 0
+    sr_time, sr_peak = 0.0, 0
     for k, p in enumerate(th_pages):
         th = th_feats[k].img
         th_l = cv2.LUT(th, lut)
         dbg = out / f"debug_{k:03d}.jpg" if a.debug else None
         full = None
         if k in prep:
-            items = [(en, Wf, Ws, S, cv2.LUT(asc, lut)) for en, Wf, Ws, S, asc in prep[k]]
+            items = []
+            for i, en, Wf, Ws, S, asc in prep[k]:
+                en_sr = sr.upscale(en) if sr else None
+                if sr:
+                    sr_time += sr.last_time
+                    sr_peak = max(sr_peak, sr.peak)
+                    print(f"sr: page {i:03d} upscaled in {sr.last_time:.2f}s, peak {sr.peak / 2**20:.0f} MiB")
+                items.append((en, en_sr, Wf, Ws, S, cv2.LUT(asc, lut)))
             res, en_all, en_valid, full = transplant_page(th_l, items, dbg)
             results[k] = (en_all, en_valid)
+            del items
+            if sr:
+                sr.free()
         else:
             res = th_l
         if B > 0:
@@ -316,6 +473,9 @@ def main(argv=None):
                 patch_residue(img, *results[k], boxes)
                 cv2.imwrite(f, img)
     print(f"wrote {len(th_pages)} pages to {out}")
+    if sr:
+        print(f"sr: {sr.name} on {'cuda' if sr.cuda else 'cpu'}: {sr_time:.1f}s of upscaling "
+              f"for {sum(len(v) for v in prep.values())} pages, peak {sr_peak / 2**20:.0f} MiB VRAM")
 
 
 if __name__ == "__main__":
