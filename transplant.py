@@ -420,10 +420,13 @@ def sr_region_choice(n, lab, gray):
     A speech bubble or caption box is near-white (or the lettering is solid black) around the text,
     so most Lanczos pixels sit at one extreme. Sound effects and captions drawn over screentone or
     stipple keep those midtones, and the anime model would smooth them into a flat blotch, so those
-    regions keep the Lanczos pixels. Returns a bool per label (index 0 unused).
+    regions keep the Lanczos pixels. Returns a bool per label; label 0 is the soft fringe of a
+    blurred mask edge, outside every component, and keeps the model so a page whose regions all
+    use it stays byte-identical to --sr without this split.
     """
-    choice = np.zeros(max(n, 1), bool)
+    choice = np.ones(max(n, 1), bool)
     for c in range(1, n):
+        choice[c] = False
         vals = gray[lab == c]
         if vals.size:
             flat = float(np.mean((vals > 225) | (vals < 40)))
