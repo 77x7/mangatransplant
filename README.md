@@ -17,44 +17,42 @@ python3 -P mangatransplant.py 100274 -b 130 -e 139
 
 The argument is the **English** title ID (from `mangaplus.shueisha.co.jp/titles/<id>`). The Thai edition is found automatically. CBZ files go to `./transplanted` (`-o` to change).
 
-Lettering is upscaled with the `anime6b` AI model when `spandrel` is installed (`pip install --user spandrel`; uses the GPU when torch has CUDA, ~1 s per page). `--no-sr` turns it off.
+### Requirements
 
-Requires `mloader` from **mloader-ng** (`pip install mloader-ng`; not the old `mloader` package), Python with `opencv-python` + `numpy`, and Node.js.
-
-Super-resolving the lettering (`--sr`, see below) additionally needs `pip install --user spandrel`; a CUDA build of `torch` makes it fast, and without one it falls back to the CPU.
-
-## Super-resolution (`--sr`)
-
-The English scan is only ~784 px wide, so its lettering is soft next to the Thai art. `--sr MODEL` runs the English pages through an anime super-resolution model first and pastes those pixels instead of Lanczos-upscaled ones:
-
-```bash
-python3 -P transplant.py EN_DIR TH_DIR OUT_DIR --sr anime6b
-```
-
-Weights download to `~/.cache/mangatransplant/models/` on first use. Only English pages that pair with a Thai page are upscaled, once each, at fp16 on CUDA (CPU fallback). The mask, the alignment and the black-point fix still come from the original English page, so `--debug` overlays and the non-`--sr` output are unchanged.
-
-| `--sr` | model | ~s per English page | peak VRAM |
-| --- | --- | --- | --- |
-| `anime6b` | RealESRGAN_x4plus_anime_6B | 1.0 | 1.4 GB |
-| `animevideov3` | realesr-animevideov3 | 0.2 | 0.1 GB |
-| `animesharp` | 4x-AnimeSharp | 2.9 | 1.4 GB |
-
-**Recommended: `anime6b`.** It gives the crispest lettering of the three (fewest mid-grey pixels along the strokes, cleanest thin italic strokes). `animevideov3` is 5x faster and close, `animesharp` is smoother but 3x slower for no visible gain. A `.pth`/`.safetensors` path also works, as long as spandrel can load it.
-
-Super-resolved lettering skips the unsharp mask in `clean_lettering` (the model is already sharp; sharpening it again only rings), and it is warped from a pre-shrunk copy of the 4x page rather than resampled in one Lanczos pass, which is measurably cleaner (no aliasing).
+- `mloader` from **mloader-ng** (`pip install mloader-ng`; not the old `mloader` package)
+- Python with `opencv-python` and `numpy`
+- Node.js (for the Google Lens check)
+- Optional, recommended: `pip install --user spandrel` for AI-upscaled lettering. A CUDA build of `torch` makes it fast (~1 s per page); without one it runs on the CPU. Without spandrel, `mangatransplant.py` falls back to plain upscaling; `--no-sr` turns the model off.
 
 ## How it works
 
 1. `mloader` downloads both editions as raw images.
 2. Each English page is matched to its Thai page with SIFT features (Thai double-page spreads take two English pages).
-3. The alignment is refined with ECC, then both are compared at the English resolution. Spots that differ strongly are lettering; art matches and is left alone.
-4. The area around each lettering spot is replaced with the upscaled, sharpened English pixels. With `--sr` those pixels come from an anime super-resolution model instead of Lanczos, and are not sharpened again.
-5. Safety net: Google Lens OCRs each finished page (`lens_scan.mjs`). Any line still containing Thai script gets the English pixels pasted over it. Skip with `--no-lens`.
+3. If the English pages are already about as large as the Thai ones (some series ship 2100 px English), there is nothing to gain: the English pages are used unchanged. `--min-gain` sets the threshold (default 1.25x).
+4. The alignment is refined with ECC, then locally per 128 px tile, so panels the Thai edition shifted by a few pixels still line up.
+5. Thai blacks are raised (solid black is ~22, not 0). The chapter's black point is measured against the English pages and fixed with a linear levels curve. `--black N` overrides it, `--no-black-fix` turns it off.
+6. Both pages are compared at English resolution. Spots that differ strongly are lettering; art matches and is left alone.
+7. The area around each lettering spot is replaced with English pixels, upscaled by the `anime6b` model (or Lanczos plus sharpening without it).
+8. Safety net: Google Lens OCRs each finished page (`lens_scan.mjs`). Any line still containing Thai script gets the English pixels pasted over it. Skip with `--no-lens`.
 
-`transplant.py EN_DIR TH_DIR OUT_DIR --debug` runs steps 2-5 on folders you already have and writes mask overlays.
+`transplant.py EN_DIR TH_DIR OUT_DIR --debug` runs steps 2-8 on folders you already have and writes mask overlays.
+
+## Super-resolution models (`--sr`)
+
+| `--sr` | model | ~s per English page | peak VRAM |
+| --- | --- | --- | --- |
+| `anime6b` (default) | RealESRGAN_x4plus_anime_6B | 1.0 | 1.4 GB |
+| `animevideov3` | realesr-animevideov3 | 0.2 | 0.1 GB |
+| `animesharp` | 4x-AnimeSharp | 2.9 | 1.4 GB |
+
+Weights download to `~/.cache/mangatransplant/models/` on first use. `anime6b` gives the crispest strokes; `animevideov3` is 5x faster and close. The mask always comes from the original English page, so the model only changes the pasted pixels.
+
+## Testing
+
+`python3 -P batch_test.py --count 30` downloads chapter 1 of each series (then chapter 2, 3, ...), runs the pipeline and writes `batch_out/report.md` plus a contact sheet of mask overlays per chapter. It never picks recent chapters.
 
 ## Limits
 
-- English lettering is upscaled from the low-res scan, so it is softer than the art. `--sr` (above) fixes most of the gap.
 - Where the English edition left text untranslated (signs, magazines), the result shows the English edition's version of that spot.
+- English pages with no Thai counterpart (front matter) are dropped; Thai-only pages (credits, ads) stay as they are.
 - Only chapters released in both languages can be transplanted.
