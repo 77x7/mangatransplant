@@ -690,8 +690,41 @@ def tone_match(en_c, th, mask, valid, busy):
     return out
 
 
+CURVE_STEP = 4        # sample every Nth pixel per axis when learning the curve
+CURVE_MIN = 150       # samples an English grey level needs before its median counts
+
+
+def tone_curve(th, en_c, valid, mask):
+    """LUT that maps the pasted English greys to the source print, learned from shared art.
+
+    Outside the patches both editions show the same art at the same spot, so each English grey
+    level's median source value there says how the source prints it. Upscaled English lines are
+    thin grey where the source has solid black, and its paper is a little grey: the curve fixes
+    both, whatever the patch contains (a bubble's paper and ink map to paper and ink).
+    Returns None when there is too little shared art to learn from.
+    """
+    near = cv2.dilate((mask > 127).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    sel = (valid > 0) & ~near
+    sel = sel[::CURVE_STEP, ::CURVE_STEP]
+    t = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY)[::CURVE_STEP, ::CURVE_STEP][sel]
+    e = cv2.cvtColor(en_c, cv2.COLOR_BGR2GRAY)[::CURVE_STEP, ::CURVE_STEP][sel]
+    if e.size < 20000:
+        return None
+    xs, ys = [], []
+    for lo in range(0, 256, 8):
+        b = (e >= lo) & (e < lo + 8)
+        if b.sum() >= CURVE_MIN:
+            xs.append(float(np.median(e[b])))
+            ys.append(float(np.median(t[b])))
+    if len(xs) < 6:
+        return None
+    ys = np.maximum.accumulate(np.array(ys))  # monotone: a darker English grey never prints lighter
+    lut = np.interp(np.arange(256), [0.0] + xs + [255.0], [min(ys[0], 0.0)] + list(ys) + [max(ys[-1], 255.0)])
+    return np.clip(lut, 0, 255).astype(np.uint8)
+
+
 def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None, words=None,
-                    sr_everywhere=False, tone=True):
+                    sr_everywhere=False, tone=True, curve=True):
     """Composite the English lettering onto an already level-fixed Thai page.
 
     en_items: (en, en_sr, Wf, Ws, S, a) per English page, refined by main; en_sr is None without --sr.
@@ -748,6 +781,10 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             sel = (v > 0) & choice
             en_all[sel] = en_c[sel]
         en_valid |= v
+        if curve:
+            lut = tone_curve(th, en_c, v, mask)
+            if lut is not None:
+                en_c = cv2.LUT(en_c, lut)
         if tone:
             en_c = tone_match(en_c, th, mask, v, full > 0)
         alpha = cv2.GaussianBlur(mask, (0, 0), 1.5 / S).astype(np.float32)[..., None] / 255
@@ -934,6 +971,9 @@ def main(argv=None):
                          "(panels the Thai edition re-composed then get masked whole)")
     ap.add_argument("--no-tone", action="store_true",
                     help="don't match each patch's brightness to the Thai print around it")
+    ap.add_argument("--no-curve", action="store_true",
+                    help="don't map the pasted English greys to the source print (a curve learned "
+                         "from art both editions share; upscaled lines stay grey and thin without it)")
     ap.add_argument("--no-words", action="store_true",
                     help="don't Lens-OCR the English pages for word boxes (small sound effects on "
                          "screentone may then lose letters); also off with --no-lens")
@@ -1061,7 +1101,7 @@ def main(argv=None):
                 th_l, items, dbg, local=not a.no_local_align,
                 stray=not a.no_stray, page=k,
                 words=[words[i] for i, *_ in prep[k]] if words else None,
-                sr_everywhere=regular, tone=regular and not a.no_tone)
+                sr_everywhere=regular, tone=regular and not a.no_tone, curve=not a.no_curve)
             if lstats:
                 shift = max(s for s, _, _ in lstats)
                 ku, tt = sum(u for _, u, _ in lstats), sum(t for _, _, t in lstats)
