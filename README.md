@@ -2,7 +2,7 @@
 
 # MangaTransplant
 
-Takes the high-resolution Thai scan of a MANGA Plus chapter and transplants the English lettering onto it.
+Takes a high-resolution scan of a MANGA Plus chapter (Thai, French or another edition) and transplants the English lettering onto it.
 
 ![English scan (left) vs transplanted result (right)](assets/before_after.png)
 
@@ -15,7 +15,15 @@ python3 -P mangatransplant.py 100274 -c 139   # one chapter (repeat -c for more)
 python3 -P mangatransplant.py 100274 -b 130 -e 139
 ```
 
-The argument is the **English** title ID (from `mangaplus.shueisha.co.jp/titles/<id>`). The Thai edition is found automatically. CBZ files go to `./transplanted` (`-o` to change).
+The argument is the **English** title ID (from `mangaplus.shueisha.co.jp/titles/<id>`). The source edition is found automatically. It is chosen per series, from measurements made on 2026-11-17 (`SOURCE` in `mangatransplant.py`):
+
+| Series | Source | Why |
+|---|---|---|
+| Ichi the Witch, Akane-banashi, One Piece | French | sharp, true black, keeps the Japanese sound effects with small labels |
+| Kagurabachi | Thai | sharpest edition; Thai keeps the Japanese sound effects on this series |
+| anything else | Thai | |
+
+The Thai edition of Ichi, Akane and One Piece erases the Japanese sound effects and draws large Thai ones; Spanish Ichi and Akane are softer than Thai; French Kagurabachi is the softest. These were measured on the latest chapters. Early chapters that came out in a French volume (Ichi and Akane chapter 1) use the volume's lettering, which redraws the big sound effects in French; there the pipeline pastes the English sound effect over a larger area. `--source es` keeps them intact at a softer resolution. `--source fr|es|th|...` overrides the choice. CBZ files go to `./transplanted` (`-o` to change).
 
 ### Requirements
 
@@ -33,7 +41,7 @@ The argument is the **English** title ID (from `mangaplus.shueisha.co.jp/titles/
 5. Thai blacks are raised (solid black is ~22, not 0). The chapter's black point is measured against the English pages and fixed with a linear levels curve. `--black N` overrides it, `--no-black-fix` turns it off.
 6. Both pages are compared at English resolution. Spots that differ strongly are lettering; art matches and is left alone. Google Lens also reads the English page (upscaled 2x) so every English word is taken whole, even small sound effects on screentone that barely differ from the Thai art (`--no-words` turns this off). A Thai line longer than its English one leaves its last glyphs just outside that mask, so small Thai-only ink blocks within 45 px of it are added too (glyph-sized: panel borders and art are skipped). `--no-stray` turns that off and reproduces the plain mask byte for byte.
 7. The area around each lettering spot is replaced with English pixels, upscaled by the `mangajanai` model (or Lanczos plus sharpening without it).
-8. Safety net: Google Lens OCRs each finished page (`lens_scan.mjs`). Any line still containing Thai script gets the English pixels pasted over it. Skip with `--no-lens`. `--verify` OCRs the patched pages once more and prints every Thai line that survived (`verify: page NNN: "<text>" at x,y,w,h`); one-glyph boxes under 20 px are counted as `ignored` because they are usually Lens reading an art shape.
+8. Safety net: Google Lens OCRs each finished page (`lens_scan.mjs`). Any line still containing Thai script gets the English pixels pasted over it. For a Latin-script source (French, Spanish) script can't tell it from English, so Lens reads the source pages too: a source line read again at the same spot on the finished page, and not also on the English page, counts as left over. Skip with `--no-lens`. `--verify` OCRs the patched pages once more and prints every Thai line that survived (`verify: page NNN: "<text>" at x,y,w,h`); one-glyph boxes under 20 px are counted as `ignored` because they are usually Lens reading an art shape.
 
 `transplant.py EN_DIR TH_DIR OUT_DIR --debug` runs steps 2-8 on folders you already have and writes mask overlays.
 

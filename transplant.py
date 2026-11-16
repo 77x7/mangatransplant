@@ -4,6 +4,7 @@
 Usage: transplant.py EN_CHAPTER_DIR TH_CHAPTER_DIR OUT_DIR [--debug] [--sr MODEL]
 """
 import argparse
+import difflib
 import json
 import os
 import re
@@ -803,14 +804,69 @@ class EnglishWords:
                 for up, segs in data.items()}
 
 
-def lens_residue(paths):
-    """OCR pages with Google Lens; return {path: [boxes of lines that still contain Thai]}."""
+def norm_text(s):
+    """Letters and digits only, lower case (accents kept): 'Tu es QUOI ?!' -> 'tuesquoi'."""
+    return re.sub(r"[\W_]", "", s.lower())
+
+
+LEFTOVER_SIM = 0.8  # a Latin-script source line read again this closely at its own spot is left over
+
+
+def latin_leftover(seg, src_segs, en_blob):
+    """A Latin-script source line (French, Spanish...) that Lens still reads on the output page.
+
+    Script can't tell French from English, so: the output line's text must match a source line that
+    sits at the same spot, and must not appear on the English page (names, 'ICHI!!').
+    """
+    t = norm_text(seg["text"])
+    if len(t) < 3 or t in en_blob:
+        return False
+    cx, cy = seg["x"] + seg["w"] / 2, seg["y"] + seg["h"] / 2
+    for s in src_segs:
+        g = max(s["h"], seg["h"]) / 2
+        if not (s["x"] - g < cx < s["x"] + s["w"] + g and s["y"] - g < cy < s["y"] + s["h"] + g):
+            continue
+        st = norm_text(s["text"])
+        if len(st) < 3 or st in en_blob:
+            continue
+        if (len(t) >= 4 and t in st) or difflib.SequenceMatcher(None, t, st).ratio() >= LEFTOVER_SIM:
+            return True
+    return False
+
+
+ART_DIFF = 50       # blurred grey difference that counts as "not the same art"
+ART_MIN_FRAC = 0.04  # a box where less than this fraction differs from the English page is shared art
+
+
+def shared_art(img, en_all, en_valid, seg):
+    """True when the page already matches the English page inside the box: Lens read the same art
+    (a row of triangles as 'AAA') on both editions, so it isn't leftover source text."""
+    x0, y0 = max(0, int(seg["x"])), max(0, int(seg["y"]))
+    x1, y1 = int(seg["x"] + seg["w"]) + 1, int(seg["y"] + seg["h"]) + 1
+    if x1 <= x0 or y1 <= y0:
+        return False
+    v = en_valid[y0:y1, x0:x1] > 0
+    if v.mean() < 0.5:
+        return False
+    g = lambda im: cv2.GaussianBlur(cv2.cvtColor(im[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), 2)
+    d = np.abs(g(img) - g(en_all)) > ART_DIFF
+    return float(d[v].mean()) < ART_MIN_FRAC
+
+
+def lens_residue(paths, latin=None):
+    """OCR pages with Google Lens; return {path: [boxes of lines that are still source text]}.
+
+    Thai source: lines containing Thai. Latin-script source: `latin` maps each path to
+    (source page Lens lines, normalized English page text) for `latin_leftover`.
+    """
     r = subprocess.run(["node", str(LENS), *map(str, paths)], capture_output=True, text=True,
                        cwd=LENS.parent)
     if r.returncode != 0:
         print(f"lens pass failed, skipping: {r.stderr.strip()[-300:]}", file=sys.stderr)
         return {}
     data = json.loads(r.stdout)
+    if latin is not None:
+        return {p: [s for s in segs if latin_leftover(s, *latin.get(p, ([], "")))] for p, segs in data.items()}
     return {p: [s for s in segs if THAI.search(s["text"])] for p, segs in data.items()}
 
 
@@ -822,19 +878,23 @@ def tiny_detection(seg, min_box=TINY_BOX):
     return len(THAI.findall(seg["text"])) == 1 and seg["w"] < min_box and seg["h"] < min_box
 
 
-def verify_pages(files, min_box=TINY_BOX):
+def verify_pages(files, min_box=TINY_BOX, latin=None, results=None):
     """Re-OCR the patched pages; return ([remaining line, ...], ignored tiny detection count).
 
     Lines are dicts with page/text/x/y/w/h, sorted by page and position. Returns (None, 0) when
     the Lens pass fails, so a failed OCR is never reported as "no Thai left".
     """
-    residue = lens_residue(list(files))
+    residue = lens_residue(list(files), latin)
     if not residue:
         return None, 0
     remaining, ignored = [], 0
     for f, boxes in residue.items():
+        img = cv2.imread(f) if latin is not None and results else None
         for b in boxes:
-            if tiny_detection(b, min_box):
+            if latin is None and tiny_detection(b, min_box):
+                ignored += 1
+                continue
+            if img is not None and shared_art(img, *results[files[f]], b):
                 ignored += 1
                 continue
             remaining.append({"page": files[f], "text": b["text"], "x": int(b["x"]),
@@ -857,6 +917,10 @@ def main(argv=None):
     ap.add_argument("th_dir")
     ap.add_argument("out_dir")
     ap.add_argument("--debug", action="store_true", help="also write mask overlays")
+    ap.add_argument("--src-lang", default="th",
+                    help="language of the high-res source edition (default: th). Any other value is "
+                         "treated as Latin script (fr, es...): leftover source text is then found by "
+                         "matching Lens lines on the source page instead of by script")
     ap.add_argument("--no-lens", action="store_true", help="skip the Google Lens leftover-Thai check")
     ap.add_argument("--verify", action="store_true",
                     help="re-OCR the patched pages with Lens and report Thai lines that are still "
@@ -924,6 +988,10 @@ def main(argv=None):
     used = sorted({i for k in prep for i, *_ in prep[k]})
     # Lens reads the English pages in the background while the GPU upscales them
     lens_words = EnglishWords([en_pages[i] for i in used]) if not (a.no_lens or a.no_words) else None
+    # A Latin-script source can't be told from English by script: read its own lines once, to
+    # recognise them later on the output
+    latin_src = a.src_lang != "th"
+    src_lines = EnglishWords([th_pages[k] for k in sorted(prep)], scale=1) if latin_src and not a.no_lens else None
 
     samples = [black_samples(a, en, Ws) for k in sorted(prep) for _, en, Wf, Ws, S, a in prep[k]]
     if a.no_black_fix:
@@ -1023,22 +1091,34 @@ def main(argv=None):
 
     if not a.no_lens and results:
         files = {str(out / f"{k:03d}.png"): k for k in results}
-        residue = lens_residue(list(files))
+        latin = None
+        if src_lines is not None:
+            found = src_lines.result() or {}
+            latin = {}
+            for f, k in files.items():
+                en_blob = "|".join(norm_text(w["text"]) for i, *_ in prep[k] for w in (words or {}).get(i, []))
+                latin[f] = (found.get(th_pages[k], []), en_blob)
+            print(f"lens source lines: {sum(len(v) for v in found.values())} on {len(found)} page(s)")
+        residue = lens_residue(list(files), latin)
+        if latin is not None:
+            for f in residue:
+                img = cv2.imread(f)
+                residue[f] = [b for b in residue[f] if not shared_art(img, *results[files[f]], b)]
         for f, boxes in residue.items():
             if boxes:
                 k = files[f]
-                print(f"page {k:03d}: patching {len(boxes)} leftover Thai line(s): "
+                print(f"page {k:03d}: patching {len(boxes)} leftover source line(s): "
                       + ", ".join(b["text"][:20] for b in boxes))
                 img = cv2.imread(f)
                 patch_residue(img, *results[k], boxes)
                 cv2.imwrite(f, img)
         if a.verify:
-            remaining, ignored = verify_pages(files)
+            remaining, ignored = verify_pages(files, latin=latin, results=results)
             if remaining is None:
                 print("verify: Lens pass failed, results unknown")
             else:
                 pages = len({r["page"] for r in remaining})
-                print(f"verify: {len(remaining)} Thai line(s) remain on {pages} page(s)")
+                print(f"verify: {len(remaining)} source line(s) remain on {pages} page(s)")
                 for r in remaining:
                     print(f'verify: page {r["page"]:03d}: "{r["text"]}" at '
                           f'{r["x"]},{r["y"]},{r["w"]},{r["h"]}')
