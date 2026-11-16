@@ -105,6 +105,42 @@ def refine(th, en, M):
     return Wf, W, S, a
 
 
+def black_samples(a, en, W):
+    """Thai-small grey values where the English page is solid black (for the black point)."""
+    h, w = a.shape
+    b = cv2.warpAffine(cv2.cvtColor(en, cv2.COLOR_BGR2GRAY), W, (w, h),
+                       flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255)
+    valid = cv2.warpAffine(np.full(en.shape[:2], 255, np.uint8), W, (w, h),
+                           flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
+    ab = cv2.GaussianBlur(a, (9, 9), 0)
+    bb = cv2.GaussianBlur(b, (9, 9), 0)
+    sel = (bb < 10) & (ab < 80) & (cv2.erode(valid, np.ones((7, 7), np.uint8)) > 0)
+    return ab[sel]
+
+
+def black_point(samples, grays):
+    """Chapter black point (0-60) from reference samples, else the dark histogram mode, else 0."""
+    n = int(samples.size)
+    if n >= 5000:
+        return int(round(float(np.median(samples)))), "reference", n
+    hist = np.zeros(256, np.int64)
+    for g in grays:
+        hist += np.bincount(g.ravel(), minlength=256)
+    total = int(hist.sum())
+    lo, hi = 8, 60
+    peak = lo + int(np.argmax(hist[lo:hi + 1]))
+    if total and hist[peak] >= 0.002 * total:
+        return peak, "histogram", n
+    return 0, "none", n
+
+
+def levels_lut(B):
+    """Linear levels fix: out = clip((v - B) * 255 / (255 - B)), identity for B = 0."""
+    if B <= 0:
+        return np.arange(256, dtype=np.uint8)
+    return np.clip((np.arange(256) - B) * 255.0 / (255 - B), 0, 255).astype(np.uint8)
+
+
 def text_mask_small(a, en, W, debug=False):
     """Lettering difference mask at EN resolution, in TH-small coordinates."""
     h, w = a.shape
@@ -140,14 +176,16 @@ def clean_lettering(patch):
     return cv2.LUT(sharp, lut)
 
 
-def transplant_page(th, en_list, debug=None):
+def transplant_page(th, en_items, debug=None):
+    """Composite the English lettering onto an already level-fixed Thai page.
+
+    en_items: (en, Wf, Ws, S, a) per English page, refined by main."""
     out = th.copy()
     H, Wd = th.shape[:2]
     full = np.zeros((H, Wd), np.uint8)
     en_all = th.copy()
     en_valid = np.zeros((H, Wd), np.uint8)
-    for en, M in en_list:
-        Wf, Ws, S, a = refine(th, en, M)
+    for en, Wf, Ws, S, a in en_items:
         ms = text_mask_small(a, en, Ws)
         mask = cv2.resize(ms, (Wd, H), interpolation=cv2.INTER_LINEAR)
         en_w = cv2.warpAffine(en, Wf, (Wd, H), flags=cv2.INTER_LANCZOS4 | cv2.WARP_INVERSE_MAP,
@@ -165,7 +203,7 @@ def transplant_page(th, en_list, debug=None):
         sel = full > 127
         dbg[sel] = (dbg[sel] * 0.5 + np.array([0, 0, 255]) * 0.5).astype(np.uint8)
         cv2.imwrite(str(debug), dbg, [cv2.IMWRITE_JPEG_QUALITY, 85])
-    return out, en_all, en_valid
+    return out, en_all, en_valid, full
 
 
 THAI = re.compile("[\u0e00-\u0e7f]")
@@ -198,6 +236,8 @@ def main(argv=None):
     ap.add_argument("out_dir")
     ap.add_argument("--debug", action="store_true", help="also write mask overlays")
     ap.add_argument("--no-lens", action="store_true", help="skip the Google Lens leftover-Thai check")
+    ap.add_argument("--black", type=int, metavar="N", help="Thai black point for the levels fix (default: measured)")
+    ap.add_argument("--no-black-fix", action="store_true", help="leave Thai black levels untouched")
     a = ap.parse_args(argv)
 
     en_pages, th_pages = list_pages(a.en_dir), list_pages(a.th_dir)
@@ -218,15 +258,47 @@ def main(argv=None):
             by_th.setdefault(k, []).append((en_feats[i].img, M))
 
     results = {}
+    prep = {}  # th page index -> [(en, Wf, Ws, S, a)]
+    for k, items in by_th.items():
+        th = th_feats[k].img
+        prep[k] = [(en, *refine(th, en, M)) for en, M in items]
+
+    samples = [black_samples(it[4], it[0], it[2]) for k in sorted(prep) for it in prep[k]]
+    if a.no_black_fix:
+        B, src, n = 0, "none", 0
+    elif a.black is not None:
+        B, src, n = max(0, min(254, a.black)), "override", 0
+    else:
+        B, src, n = black_point(np.concatenate(samples) if samples else np.zeros(0, np.uint8),
+                                [cv2.cvtColor(f.img, cv2.COLOR_BGR2GRAY) for f in th_feats])
+        B = max(0, min(60, B))
+    print(f"black point: {B} (source: {src}, {n} samples)")
+    lut = levels_lut(B)
+
+    clip_num = clip_den = 0
     for k, p in enumerate(th_pages):
         th = th_feats[k].img
+        th_l = cv2.LUT(th, lut)
         dbg = out / f"debug_{k:03d}.jpg" if a.debug else None
-        if k in by_th:
-            res, en_all, en_valid = transplant_page(th, by_th[k], dbg)
+        full = None
+        if k in prep:
+            items = [(en, Wf, Ws, S, cv2.LUT(asc, lut)) for en, Wf, Ws, S, asc in prep[k]]
+            res, en_all, en_valid, full = transplant_page(th_l, items, dbg)
             results[k] = (en_all, en_valid)
         else:
-            res = th
+            res = th_l
+        if B > 0:
+            g = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY)
+            outside = full == 0 if full is not None else np.ones(g.shape, bool)
+            clip_num += int(np.count_nonzero(outside & (g < B)))
+            clip_den += int(np.count_nonzero(outside))
         cv2.imwrite(str(out / f"{k:03d}.png"), res)  # lossless; packing step can recompress
+
+    clip = 100.0 * clip_num / clip_den if (B > 0 and clip_den) else 0.0
+    print(f"black clip: {clip:.2f}% of non-lettering pixels")
+    if clip > 0.5:
+        print(f"WARNING: black point {B} clips {clip:.2f}% of non-lettering pixels "
+              f"({clip_num} px outside the lettering mask)")
 
     if not a.no_lens and results:
         files = {str(out / f"{k:03d}.png"): k for k in results}
