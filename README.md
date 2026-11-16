@@ -33,7 +33,7 @@ The argument is the **English** title ID (from `mangaplus.shueisha.co.jp/titles/
 5. Thai blacks are raised (solid black is ~22, not 0). The chapter's black point is measured against the English pages and fixed with a linear levels curve. `--black N` overrides it, `--no-black-fix` turns it off.
 6. Both pages are compared at English resolution. Spots that differ strongly are lettering; art matches and is left alone.
 7. The area around each lettering spot is replaced with English pixels, upscaled by the `anime6b` model (or Lanczos plus sharpening without it).
-8. Safety net: Google Lens OCRs each finished page (`lens_scan.mjs`). Any line still containing Thai script gets the English pixels pasted over it. Skip with `--no-lens`.
+8. Safety net: Google Lens OCRs each finished page (`lens_scan.mjs`). Any line still containing Thai script gets the English pixels pasted over it. Skip with `--no-lens`. `--verify` OCRs the patched pages once more and prints every Thai line that survived (`verify: page NNN: "<text>" at x,y,w,h`); one-glyph boxes under 20 px are counted as `ignored` because they are usually Lens reading an art shape.
 
 `transplant.py EN_DIR TH_DIR OUT_DIR --debug` runs steps 2-8 on folders you already have and writes mask overlays.
 
@@ -49,7 +49,7 @@ Weights download to `~/.cache/mangatransplant/models/` on first use. `anime6b` g
 
 ## Testing
 
-`python3 -P batch_test.py --count 30` downloads chapter 1 of each series (then chapter 2, 3, ...), runs the pipeline and writes `batch_out/report.md` plus a contact sheet of mask overlays per chapter. It never picks recent chapters.
+`python3 -P batch_test.py --count 30` downloads chapter 1 of each series (then chapter 2, 3, ...), runs the pipeline and writes `batch_out/report.md` plus a contact sheet of mask overlays per chapter. It never picks recent chapters. Every chapter runs with `--verify`: the report's "Thai left" column counts the Thai lines still on the patched pages, each one is cropped to `<chapter>/verify_NNN_K.png`, and they are listed under "Remaining Thai" with a verdict column. `--sr MODEL` passes a super-resolution model through to `transplant.py`.
 
 ## Limits
 

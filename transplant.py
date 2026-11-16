@@ -498,6 +498,35 @@ def lens_residue(paths):
     return {p: [s for s in segs if THAI.search(s["text"])] for p, segs in data.items()}
 
 
+TINY_BOX = 20  # px; a one-glyph box smaller than this on both sides is art, not lettering
+
+
+def tiny_detection(seg, min_box=TINY_BOX):
+    """One Thai character in a box under `min_box` px on both sides: Lens read an art shape as a glyph."""
+    return len(THAI.findall(seg["text"])) == 1 and seg["w"] < min_box and seg["h"] < min_box
+
+
+def verify_pages(files, min_box=TINY_BOX):
+    """Re-OCR the patched pages; return ([remaining line, ...], ignored tiny detection count).
+
+    Lines are dicts with page/text/x/y/w/h, sorted by page and position. Returns (None, 0) when
+    the Lens pass fails, so a failed OCR is never reported as "no Thai left".
+    """
+    residue = lens_residue(list(files))
+    if not residue:
+        return None, 0
+    remaining, ignored = [], 0
+    for f, boxes in residue.items():
+        for b in boxes:
+            if tiny_detection(b, min_box):
+                ignored += 1
+                continue
+            remaining.append({"page": files[f], "text": b["text"], "x": int(b["x"]),
+                              "y": int(b["y"]), "w": int(b["w"]), "h": int(b["h"])})
+    remaining.sort(key=lambda r: (r["page"], r["y"], r["x"]))
+    return remaining, ignored
+
+
 def patch_residue(out, en_all, en_valid, boxes, pad=8):
     for b in boxes:
         x0, y0 = max(0, int(b["x"]) - pad), max(0, int(b["y"]) - pad)
@@ -513,6 +542,9 @@ def main(argv=None):
     ap.add_argument("out_dir")
     ap.add_argument("--debug", action="store_true", help="also write mask overlays")
     ap.add_argument("--no-lens", action="store_true", help="skip the Google Lens leftover-Thai check")
+    ap.add_argument("--verify", action="store_true",
+                    help="re-OCR the patched pages with Lens and report Thai lines that are still "
+                         "there (implies the Lens step; skipped with --no-lens)")
     ap.add_argument("--black", type=int, metavar="N", help="Thai black point for the levels fix (default: measured)")
     ap.add_argument("--min-gain", type=float, default=1.25,
                     help="skip the transplant when Thai is less than this many times the English resolution")
@@ -633,6 +665,17 @@ def main(argv=None):
                 img = cv2.imread(f)
                 patch_residue(img, *results[k], boxes)
                 cv2.imwrite(f, img)
+        if a.verify:
+            remaining, ignored = verify_pages(files)
+            if remaining is None:
+                print("verify: Lens pass failed, results unknown")
+            else:
+                pages = len({r["page"] for r in remaining})
+                print(f"verify: {len(remaining)} Thai line(s) remain on {pages} page(s)")
+                for r in remaining:
+                    print(f'verify: page {r["page"]:03d}: "{r["text"]}" at '
+                          f'{r["x"]},{r["y"]},{r["w"]},{r["h"]}')
+                print(f"verify: ignored {ignored} tiny detection(s)")
     print(f"wrote {len(th_pages)} pages to {out}")
     if sr:
         print(f"sr: {sr.name} on {'cuda' if sr.cuda else 'cpu'}: {sr_time:.1f}s of upscaling "
