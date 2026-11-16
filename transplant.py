@@ -445,7 +445,60 @@ def grow_stray(d, b, valid, keep):
     return added
 
 
-def text_mask_small(a, en, W, debug=False, local=True, stray=True):
+WORD_DIFF = 40        # inside an English word box, any pixel differing this much is lettering
+WORD_PAD_LONG = 0.25  # box growth along the text line, in text heights (outline, clipped ends)
+WORD_PAD_SHORT = 0.45  # box growth across the line, in text heights (outline, accents, descenders)
+LATIN = re.compile("[A-Za-z]")
+
+
+def word_boxes_small(boxes, W, field=None):
+    """English Lens boxes (EN px, with rotation r) -> rotated rects ((cx, cy), (w, h), deg) in TH-small px.
+
+    `W` maps TH-small to EN (it is used with WARP_INVERSE_MAP), so the boxes go through its inverse.
+    The local field pulled the English page by (dx, dy) at each point, so each box moves back by it.
+    """
+    inv = cv2.invertAffineTransform(W)
+    out = []
+    for b in boxes:
+        c = (b["x"] + b["w"] / 2, b["y"] + b["h"] / 2)
+        pts = cv2.boxPoints((c, (b["w"], b["h"]), float(np.degrees(b.get("r", 0)))))
+        (cx, cy), (w, h), ang = cv2.minAreaRect(cv2.transform(pts[None], inv)[0])
+        if field is not None:
+            fdx, fdy = field[0], field[1]
+            iy = int(np.clip(round(cy), 0, fdx.shape[0] - 1))
+            ix = int(np.clip(round(cx), 0, fdx.shape[1] - 1))
+            cx, cy = cx - float(fdx[iy, ix]), cy - float(fdy[iy, ix])
+        out.append(((cx, cy), (w, h), ang))
+    return out
+
+
+def word_mask(diff, rects, valid):
+    """Letter pixels inside each English word box.
+
+    Lens says a word is there, so a weaker difference than the seed threshold counts. Small sound
+    effects on screentone differ only a little from the Thai art, and their letters fall apart into
+    pieces too small to be seeds ("GONG" came out as "GO").
+    """
+    out = np.zeros(diff.shape, np.uint8)
+    for (cx, cy), (w, h), ang in rects:
+        short = min(w, h)
+        grow = (w + 2 * WORD_PAD_LONG * short, h + 2 * WORD_PAD_SHORT * short) if w >= h else \
+               (w + 2 * WORD_PAD_SHORT * short, h + 2 * WORD_PAD_LONG * short)
+        poly = np.zeros(diff.shape, np.uint8)
+        cv2.fillPoly(poly, [cv2.boxPoints(((cx, cy), grow, ang)).astype(np.int32)], 255)
+        if not poly.any():
+            continue
+        x, y, bw, bh = cv2.boundingRect(cv2.findNonZero(poly))
+        sl = np.s_[y:y + bh, x:x + bw]
+        letters = ((diff[sl] > WORD_DIFF) & (poly[sl] > 0)).astype(np.uint8) * 255
+        letters = cv2.morphologyEx(letters, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        letters = cv2.dilate(letters, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        out[sl] |= letters & poly[sl]
+    out[valid == 0] = 0
+    return out
+
+
+def text_mask_small(a, en, W, debug=False, local=True, stray=True, words=None):
     """Lettering difference mask at EN resolution, in TH-small coordinates.
 
     With `local`, the warped English page (and its valid mask) is first pulled into place by the
@@ -478,6 +531,8 @@ def text_mask_small(a, en, W, debug=False, local=True, stray=True):
         x, y, bw, bh, area = stats[c]
         if area >= 120 and max(bw, bh) >= 12:
             seeds[lab == c] = 255
+    if words:
+        seeds |= word_mask(diff, word_boxes_small(words, W, field), valid)
     # replace the whole neighbourhood of each text block, so faint Thai marks (tone marks, AA) can't survive
     keep = cv2.dilate(seeds, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
     keep = cv2.morphologyEx(keep, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
@@ -543,7 +598,7 @@ def warp_lettering(en, en_sr, Wf, S, size):
                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=(255, 255, 255))
 
 
-def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None):
+def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None, words=None):
     """Composite the English lettering onto an already level-fixed Thai page.
 
     en_items: (en, en_sr, Wf, Ws, S, a) per English page, refined by main; en_sr is None without --sr.
@@ -562,8 +617,9 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None)
     stats = []
     stray_added = 0
     sr_regions = [0, 0] if any(it[1] is not None for it in en_items) else None
-    for en, en_sr, Wf, Ws, S, a in en_items:
-        ms, field, n_stray = text_mask_small(a, en, Ws, local=local, stray=stray)
+    for j, (en, en_sr, Wf, Ws, S, a) in enumerate(en_items):
+        ms, field, n_stray = text_mask_small(a, en, Ws, local=local, stray=stray,
+                                             words=words[j] if words else None)
         stray_added += n_stray
         mask = cv2.resize(ms, (Wd, H), interpolation=cv2.INTER_LINEAR)
         en_w = warp_lettering(en, en_sr, Wf, S, (Wd, H))
@@ -613,6 +669,28 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None)
 
 THAI = re.compile("[\u0e00-\u0e7f]")
 LENS = Path(__file__).with_name("lens_scan.mjs")
+
+
+def english_words(paths, scale=2):
+    """Lens-OCR the English pages, upscaled `scale`x so small sound effects are read.
+
+    Returns {path: [Latin-script line boxes in EN px, with rotation r]}, or None if Lens fails.
+    """
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="mt_words_") as d:
+        ups = {}
+        for i, p in enumerate(paths):
+            up = str(Path(d) / f"{i:03d}.png")
+            cv2.imwrite(up, cv2.resize(read(p), None, fx=scale, fy=scale, interpolation=cv2.INTER_LANCZOS4))
+            ups[up] = p
+        r = subprocess.run(["node", str(LENS), *ups], capture_output=True, text=True, cwd=LENS.parent)
+        if r.returncode != 0:
+            print(f"lens word pass failed, skipping: {r.stderr.strip()[-300:]}", file=sys.stderr)
+            return None
+        data = json.loads(r.stdout)
+    return {ups[up]: [{"text": s["text"], "x": s["x"] / scale, "y": s["y"] / scale, "w": s["w"] / scale,
+                       "h": s["h"] / scale, "r": s.get("r", 0)} for s in segs if LATIN.search(s["text"])]
+            for up, segs in data.items()}
 
 
 def lens_residue(paths):
@@ -680,6 +758,9 @@ def main(argv=None):
     ap.add_argument("--no-local-align", action="store_true",
                     help="skip the per-tile local translation on top of the global affine "
                          "(panels the Thai edition re-composed then get masked whole)")
+    ap.add_argument("--no-words", action="store_true",
+                    help="don't Lens-OCR the English pages for word boxes (small sound effects on "
+                         "screentone may then lose letters); also off with --no-lens")
     ap.add_argument("--no-stray", action="store_true",
                     help="don't extend the lettering mask to Thai glyphs that stick out beyond the "
                          "English text's area (a longer Thai line's last glyphs survive then)")
@@ -740,6 +821,14 @@ def main(argv=None):
     print(f"black point: {B} (source: {src}, {n} samples)")
     lut = levels_lut(B)
 
+    words = None
+    if not (a.no_lens or a.no_words):
+        used = sorted({i for k in prep for i, *_ in prep[k]})
+        found = english_words([en_pages[i] for i in used])
+        if found is not None:
+            words = {i: found.get(en_pages[i], []) for i in used}
+            print(f"lens words: {sum(len(v) for v in words.values())} English line(s) on {len(used)} page(s)")
+
     clip_num = clip_den = 0
     sr_time, sr_peak = 0.0, 0
     for k, p in enumerate(th_pages):
@@ -758,7 +847,8 @@ def main(argv=None):
                 items.append((en, en_sr, Wf, Ws, S, cv2.LUT(asc, lut)))
             res, en_all, en_valid, full, lstats, sregions = transplant_page(
                 th_l, items, dbg, local=not a.no_local_align,
-                stray=not a.no_stray, page=k)
+                stray=not a.no_stray, page=k,
+                words=[words[i] for i, *_ in prep[k]] if words else None)
             if lstats:
                 shift = max(s for s, _, _ in lstats)
                 ku, tt = sum(u for _, u, _ in lstats), sum(t for _, _, t in lstats)

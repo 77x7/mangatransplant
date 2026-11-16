@@ -1,8 +1,23 @@
 // Usage: node lens_scan.mjs IMAGE... > out.json
 // Prints {path: [{text, x, y, w, h}, ...]} using Google Lens OCR, scanning in overlapping tiles
 // because Lens downsizes inputs to ~1000px and would lose small lettering.
-import Lens from 'chrome-lens-ocr';
+import Lens, { BoundingBox } from 'chrome-lens-ocr';
 import sharp from 'sharp';
+import { createRequire } from 'module';
+
+// chrome-lens-ocr drops each line's rotation. Its parser reads the proto box's centre just before
+// building a BoundingBox for that line (synchronously), so remember the rotation there and attach it
+// when the BoundingBox stores its pixel coordinates. `r` is in radians, 0 for upright text.
+const require = createRequire(import.meta.url);
+const geo = require(require.resolve('chrome-lens-ocr').replace(/src[\/\\]index\.js$/, 'src/utils/proto_generated/lens_overlay_geometry_pb.cjs'));
+let lastRotation = 0;
+const getCenterX = geo.CenterRotatedBox.prototype.getCenterX;
+geo.CenterRotatedBox.prototype.getCenterX = function () { lastRotation = this.getRotationZ(); return getCenterX.call(this); };
+Object.defineProperty(BoundingBox.prototype, 'pixelCoords', {
+  configurable: true,
+  get() { return this._px; },
+  set(v) { this._px = v; this.rotation = lastRotation; lastRotation = 0; },
+});
 
 const TILE = 1000, STEP = 800;
 const lens = new Lens();
@@ -25,7 +40,7 @@ async function scan(path) {
     }
     for (const s of res.segments) {
       const p = s.boundingBox.pixelCoords;
-      out.push({ text: s.text, x: x0 + p.x, y: y0 + p.y, w: p.width, h: p.height });
+      out.push({ text: s.text, x: x0 + p.x, y: y0 + p.y, w: p.width, h: p.height, r: s.boundingBox.rotation || 0 });
     }
   }));
   return out;
