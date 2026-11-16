@@ -379,26 +379,30 @@ STRAY_MAX_AREA = 4000  # px; art misalignment blobs are much bigger than a glyph
 STRAY_MAX_SIDE = 60  # px; longest side of a glyph block (a panel border runs for hundreds)
 STRAY_MIN_SIDE = 4   # px; shortest side (a 1-2 px band along a frame line is not a glyph)
 STRAY_MAX_GAP = 45   # px; how far outside the lettering mask a stray glyph may sit
-STRAY_SIGN = 0.70    # share of a component whose Thai-vs-English difference keeps one sign
+STRAY_SIGN = 0.70    # share of a block whose Thai-vs-English difference keeps one sign
+STRAY_PAPER = 150    # px; the English page must be paper there: a stray glyph is Thai-only ink
 STRAY_DILATE = 9     # px; padding round a stray glyph, like the seeds get
 STRAY_PASSES = 2     # a row of stray glyphs extends one glyph per pass
 
 
-def grow_stray(d, valid, keep):
+def grow_stray(d, b, valid, keep):
     """Add small Thai-only ink blocks that sit just outside the lettering mask to `keep`.
 
     A Thai line longer than its English counterpart leaves its last glyphs beyond the masked
     area. They are weak in the normal diff (they sit on stipple) and too small for the OCR check,
-    so catch them here: a component of the sensitive diff counts as a stray glyph when it is a
-    glyph-sized block within STRAY_MAX_GAP of the mask and the Thai side differs from the English
-    side by one sign over most of its pixels (ink, not edge jitter, which flips sign).
+    so catch them here: a block of the sensitive diff counts as a stray glyph when it is
+    glyph-sized, within STRAY_MAX_GAP of the mask, and the English page has paper where it sits.
 
-    The side limits keep art out. Panel borders, bubble outlines and panel-interior art pass the
-    diff, gap and sign tests as well (a frame line differs from the English frame along its whole
-    length, one sign); masking one pastes the English frame a couple of px off its Thai one and
-    doubles it. A glyph at EN resolution is 8-25 px on its longest side, a frame fragment is a
-    1-5 px band running for 50-500 px, so the sides separate the two.
-    `d` is the signed 3x3-blurred Thai-minus-English difference, int16. Returns components added.
+    That last test is what separates lettering from art. A frame line, a bubble outline or a speed
+    line is on the same spot in both editions, so only its shifted edge differs; there the English
+    ink is the darker side, or both sides are dark. A stray Thai glyph is ink that only the Thai
+    edition has: the Thai side dark over most of the block, the English side light. Panel borders
+    that do satisfy that (a Thai frame whose English counterpart is offset by a px) are then
+    caught by the size limits: a glyph is 8-25 px on its longest side, a frame fragment is a 1-5 px
+    band running for 50-500 px, and masking one pastes the English frame a couple of px off its
+    Thai one and doubles it.
+    `d` is the signed 3x3-blurred Thai-minus-English difference and `b` the blurred English page,
+    both int16 in the TH-small grid. Returns components added.
     """
     m = (np.abs(d) > STRAY_DIFF).astype(np.uint8)
     m[cv2.erode(valid, np.ones((7, 7), np.uint8)) == 0] = 0
@@ -428,9 +432,11 @@ def grow_stray(d, valid, keep):
             if float(dist[y:y + bh, x:x + bw][pix].min()) > STRAY_MAX_GAP:
                 continue
             dv = d[y:y + bh, x:x + bw][pix]
-            pos, neg = int(np.count_nonzero(dv > 0)), int(np.count_nonzero(dv < 0))
-            if max(pos, neg) < STRAY_SIGN * (pos + neg):
-                continue
+            neg = int(np.count_nonzero(dv < 0))
+            if neg < STRAY_SIGN * dv.size:
+                continue  # Thai side not darker over most of the block: not Thai-only ink
+            if float(b[y:y + bh, x:x + bw][pix].mean()) < STRAY_PAPER:
+                continue  # English has ink of its own there (art), so this is not stray lettering
             grown[y:y + bh, x:x + bw][pix] = 255
             added += 1
         if added == before:
@@ -478,7 +484,7 @@ def text_mask_small(a, en, W, debug=False, local=True, stray=True):
     keep[valid == 0] = 0
     added = 0
     if stray:
-        added = grow_stray(da - db, valid, keep)
+        added = grow_stray(da - db, db, valid, keep)
         keep[valid == 0] = 0
     return keep, field, added
 
