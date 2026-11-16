@@ -376,6 +376,8 @@ def shift_remap(img, dx, dy, interp=cv2.INTER_LINEAR, value=0):
 STRAY_DIFF = 55      # sensitive diff threshold for stray-glyph pixels
 STRAY_MIN_AREA = 25  # px; a Thai glyph at EN resolution is ~40 px of ink
 STRAY_MAX_AREA = 4000  # px; art misalignment blobs are much bigger than a glyph
+STRAY_MAX_SIDE = 60  # px; longest side of a glyph block (a panel border runs for hundreds)
+STRAY_MIN_SIDE = 4   # px; shortest side (a 1-2 px band along a frame line is not a glyph)
 STRAY_MAX_GAP = 45   # px; how far outside the lettering mask a stray glyph may sit
 STRAY_SIGN = 0.70    # share of a component whose Thai-vs-English difference keeps one sign
 STRAY_DILATE = 9     # px; padding round a stray glyph, like the seeds get
@@ -390,13 +392,21 @@ def grow_stray(d, valid, keep):
     so catch them here: a component of the sensitive diff counts as a stray glyph when it is a
     glyph-sized block within STRAY_MAX_GAP of the mask and the Thai side differs from the English
     side by one sign over most of its pixels (ink, not edge jitter, which flips sign).
+
+    The side limits keep art out. Panel borders, bubble outlines and panel-interior art pass the
+    diff, gap and sign tests as well (a frame line differs from the English frame along its whole
+    length, one sign); masking one pastes the English frame a couple of px off its Thai one and
+    doubles it. A glyph at EN resolution is 8-25 px on its longest side, a frame fragment is a
+    1-5 px band running for 50-500 px, so the sides separate the two.
     `d` is the signed 3x3-blurred Thai-minus-English difference, int16. Returns components added.
     """
     m = (np.abs(d) > STRAY_DIFF).astype(np.uint8)
     m[cv2.erode(valid, np.ones((7, 7), np.uint8)) == 0] = 0
-    # No 2x2 open here: it eats one-pixel-wide strokes, and a Thai glyph at EN resolution is
-    # 1-2 px wide (the "ว" of the Kagurabachi 139 title drops from 41 px to 10 px and would then
-    # fall under STRAY_MIN_AREA). Specks are rejected by the area floor instead.
+    # The 2x2 open drops one-pixel-wide stipple noise. A Thai glyph at EN resolution is 1-2 px
+    # wide though, so the open also thins a real glyph (the "ว" of the Kagurabachi 139 title goes
+    # from 41 px to 23 px, under STRAY_MIN_AREA): areas are measured on the un-opened mask and the
+    # open only decides which blocks are noise.
+    opened = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
     n, lab, stats, _ = cv2.connectedComponentsWithStats(m)
     added = 0
     ellipse = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (STRAY_DILATE, STRAY_DILATE))
@@ -408,7 +418,11 @@ def grow_stray(d, valid, keep):
             x, y, bw, bh, area = stats[c]
             if area < STRAY_MIN_AREA or area > STRAY_MAX_AREA:
                 continue
+            if max(bw, bh) > STRAY_MAX_SIDE or min(bw, bh) < STRAY_MIN_SIDE:
+                continue
             pix = lab[y:y + bh, x:x + bw] == c
+            if not np.any(opened[y:y + bh, x:x + bw][pix]):
+                continue  # pure stipple noise: nothing of it survived the 2x2 open
             if not np.any(keep[y:y + bh, x:x + bw][pix] == 0):
                 continue  # already masked by an earlier pass
             if float(dist[y:y + bh, x:x + bw][pix].min()) > STRAY_MAX_GAP:
