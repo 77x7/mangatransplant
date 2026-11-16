@@ -411,6 +411,29 @@ def text_mask_small(a, en, W, debug=False, local=True):
     return keep, field
 
 
+SR_FLAT = 0.80  # share of near-white/near-black Lanczos pixels that means a flat background
+
+
+def sr_region_choice(n, lab, gray):
+    """Per mask component: is the lettering on a flat background (use the model) or on art?
+
+    A speech bubble or caption box is near-white (or the lettering is solid black) around the text,
+    so most Lanczos pixels sit at one extreme. Sound effects and captions drawn over screentone or
+    stipple keep those midtones, and the anime model would smooth them into a flat blotch, so those
+    regions keep the Lanczos pixels. Returns a bool per label; label 0 is the soft fringe of a
+    blurred mask edge, outside every component, and keeps the model so a page whose regions all
+    use it stays byte-identical to --sr without this split.
+    """
+    choice = np.ones(max(n, 1), bool)
+    for c in range(1, n):
+        choice[c] = False
+        vals = gray[lab == c]
+        if vals.size:
+            flat = float(np.mean((vals > 225) | (vals < 40)))
+            choice[c] = flat >= SR_FLAT
+    return choice
+
+
 def clean_lettering(patch, sharpen=True):
     """Push near-white to white and near-black to black.
 
@@ -447,7 +470,10 @@ def transplant_page(th, en_items, debug=None, local=True):
 
     en_items: (en, en_sr, Wf, Ws, S, a) per English page, refined by main; en_sr is None without --sr.
     The mask always comes from the original English page, so it does not depend on --sr.
-    Returns (out, en_all, en_valid, mask, stats) with stats = [(max shift, tiles used, tiles)].
+    With --sr, each mask region uses the super-resolved pixels only where the lettering sits on a
+    flat background; textured art keeps the Lanczos pixels, which still have its screentone.
+    Returns (out, en_all, en_valid, mask, stats, sr_regions) with stats = [(max shift, tiles used,
+    tiles)] and sr_regions = (regions using the model, regions) or None without --sr.
     """
     out = th.copy()
     H, Wd = th.shape[:2]
@@ -455,10 +481,13 @@ def transplant_page(th, en_items, debug=None, local=True):
     en_all = th.copy()
     en_valid = np.zeros((H, Wd), np.uint8)
     stats = []
+    sr_regions = [0, 0] if any(it[1] is not None for it in en_items) else None
     for en, en_sr, Wf, Ws, S, a in en_items:
         ms, field = text_mask_small(a, en, Ws, local=local)
         mask = cv2.resize(ms, (Wd, H), interpolation=cv2.INTER_LINEAR)
         en_w = warp_lettering(en, en_sr, Wf, S, (Wd, H))
+        # without --sr en_w already is the Lanczos page; with it, keep a Lanczos copy as well
+        en_l = warp_lettering(en, None, Wf, S, (Wd, H)) if en_sr is not None else None
         v = cv2.warpAffine(np.full(en.shape[:2], 255, np.uint8), Wf, (Wd, H),
                            flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
         if field is not None:
@@ -467,10 +496,26 @@ def transplant_page(th, en_items, debug=None, local=True):
             dx = cv2.resize(fdx, (Wd, H), interpolation=cv2.INTER_CUBIC) / S
             dy = cv2.resize(fdy, (Wd, H), interpolation=cv2.INTER_CUBIC) / S
             en_w = shift_remap(en_w, dx, dy, value=(255, 255, 255))
+            if en_l is not None:
+                en_l = shift_remap(en_l, dx, dy, value=(255, 255, 255))
             v = shift_remap(v, dx, dy, interp=cv2.INTER_NEAREST)
             stats.append((mx, used, total))
-        en_c = clean_lettering(en_w, sharpen=en_sr is None)
-        en_all[v > 0] = en_c[v > 0]
+        if en_l is None:
+            en_c = clean_lettering(en_w, sharpen=True)
+            en_all[v > 0] = en_c[v > 0]
+        else:
+            en_c = clean_lettering(en_w, sharpen=False)
+            en_lc = clean_lettering(en_l, sharpen=True)
+            n, lab = cv2.connectedComponents((mask > 127).astype(np.uint8))
+            use_sr = sr_region_choice(n, lab, cv2.cvtColor(en_l, cv2.COLOR_BGR2GRAY))
+            sr_regions[0] += int(np.count_nonzero(use_sr[1:]))
+            sr_regions[1] += n - 1
+            choice = use_sr[lab]
+            en_c = np.where(choice[..., None], en_c, en_lc)
+            # the Lens patch reads en_all: Lanczos everywhere, the model only inside flat regions
+            en_all[v > 0] = en_lc[v > 0]
+            sel = (v > 0) & choice
+            en_all[sel] = en_c[sel]
         en_valid |= v
         alpha = cv2.GaussianBlur(mask, (0, 0), 1.5 / S).astype(np.float32)[..., None] / 255
         out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
@@ -480,7 +525,7 @@ def transplant_page(th, en_items, debug=None, local=True):
         sel = full > 127
         dbg[sel] = (dbg[sel] * 0.5 + np.array([0, 0, 255]) * 0.5).astype(np.uint8)
         cv2.imwrite(str(debug), dbg, [cv2.IMWRITE_JPEG_QUALITY, 85])
-    return out, en_all, en_valid, full, stats
+    return out, en_all, en_valid, full, stats, (tuple(sr_regions) if sr_regions else None)
 
 
 THAI = re.compile("[\u0e00-\u0e7f]")
@@ -625,12 +670,14 @@ def main(argv=None):
                     sr_peak = max(sr_peak, sr.peak)
                     print(f"sr: page {i:03d} upscaled in {sr.last_time:.2f}s, peak {sr.peak / 2**20:.0f} MiB")
                 items.append((en, en_sr, Wf, Ws, S, cv2.LUT(asc, lut)))
-            res, en_all, en_valid, full, lstats = transplant_page(th_l, items, dbg,
-                                                                  local=not a.no_local_align)
+            res, en_all, en_valid, full, lstats, sregions = transplant_page(
+                th_l, items, dbg, local=not a.no_local_align)
             if lstats:
                 shift = max(s for s, _, _ in lstats)
                 ku, tt = sum(u for _, u, _ in lstats), sum(t for _, _, t in lstats)
                 print(f"local align: page {k:03d}, max shift {shift:.1f} px, {ku}/{tt} tiles used")
+            if sregions:
+                print(f"sr regions: page {k:03d}, {sregions[0]} of {sregions[1]} use the model")
             results[k] = (en_all, en_valid)
             del items
             if sr:

@@ -45,7 +45,7 @@ The argument is the **English** title ID (from `mangaplus.shueisha.co.jp/titles/
 | `animevideov3` | realesr-animevideov3 | 0.2 | 0.1 GB |
 | `animesharp` | 4x-AnimeSharp | 2.9 | 1.4 GB |
 
-Weights download to `~/.cache/mangatransplant/models/` on first use. `anime6b` gives the crispest strokes; `animevideov3` is 5x faster and close. The mask always comes from the original English page, so the model only changes the pasted pixels.
+Weights download to `~/.cache/mangatransplant/models/` on first use. `anime6b` gives the crispest strokes; `animevideov3` is 5x faster and close. The mask always comes from the original English page, so the model only changes the pasted pixels. The model is used per mask region, only where the Lanczos pixels inside it are at least 80% near-white (>225) or near-black (<40); lettering over screentone, stipple or hatching keeps the Lanczos pixels, because the model smooths that texture into a flat blotch (`sr regions: page NNN, K of N use the model`).
 
 ## Testing
 
