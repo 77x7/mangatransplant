@@ -373,12 +373,66 @@ def shift_remap(img, dx, dy, interp=cv2.INTER_LINEAR, value=0):
     return cv2.remap(img, gx + dx, gy + dy, interp, borderMode=cv2.BORDER_CONSTANT, borderValue=value)
 
 
-def text_mask_small(a, en, W, debug=False, local=True):
+STRAY_DIFF = 55      # sensitive diff threshold for stray-glyph pixels
+STRAY_MIN_AREA = 25  # px; a Thai glyph at EN resolution is ~40 px of ink
+STRAY_MAX_AREA = 4000  # px; art misalignment blobs are much bigger than a glyph
+STRAY_MAX_GAP = 45   # px; how far outside the lettering mask a stray glyph may sit
+STRAY_SIGN = 0.70    # share of a component whose Thai-vs-English difference keeps one sign
+STRAY_DILATE = 9     # px; padding round a stray glyph, like the seeds get
+STRAY_PASSES = 2     # a row of stray glyphs extends one glyph per pass
+
+
+def grow_stray(d, valid, keep):
+    """Add small Thai-only ink blocks that sit just outside the lettering mask to `keep`.
+
+    A Thai line longer than its English counterpart leaves its last glyphs beyond the masked
+    area. They are weak in the normal diff (they sit on stipple) and too small for the OCR check,
+    so catch them here: a component of the sensitive diff counts as a stray glyph when it is a
+    glyph-sized block within STRAY_MAX_GAP of the mask and the Thai side differs from the English
+    side by one sign over most of its pixels (ink, not edge jitter, which flips sign).
+    `d` is the signed 3x3-blurred Thai-minus-English difference, int16. Returns components added.
+    """
+    m = (np.abs(d) > STRAY_DIFF).astype(np.uint8)
+    m[cv2.erode(valid, np.ones((7, 7), np.uint8)) == 0] = 0
+    # No 2x2 open here: it eats one-pixel-wide strokes, and a Thai glyph at EN resolution is
+    # 1-2 px wide (the "ว" of the Kagurabachi 139 title drops from 41 px to 10 px and would then
+    # fall under STRAY_MIN_AREA). Specks are rejected by the area floor instead.
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(m)
+    added = 0
+    ellipse = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (STRAY_DILATE, STRAY_DILATE))
+    for _ in range(STRAY_PASSES):
+        dist = cv2.distanceTransform((keep == 0).astype(np.uint8), cv2.DIST_L2, 5)
+        grown = np.zeros_like(keep)
+        before = added
+        for c in range(1, n):
+            x, y, bw, bh, area = stats[c]
+            if area < STRAY_MIN_AREA or area > STRAY_MAX_AREA:
+                continue
+            pix = lab[y:y + bh, x:x + bw] == c
+            if not np.any(keep[y:y + bh, x:x + bw][pix] == 0):
+                continue  # already masked by an earlier pass
+            if float(dist[y:y + bh, x:x + bw][pix].min()) > STRAY_MAX_GAP:
+                continue
+            dv = d[y:y + bh, x:x + bw][pix]
+            pos, neg = int(np.count_nonzero(dv > 0)), int(np.count_nonzero(dv < 0))
+            if max(pos, neg) < STRAY_SIGN * (pos + neg):
+                continue
+            grown[y:y + bh, x:x + bw][pix] = 255
+            added += 1
+        if added == before:
+            break
+        keep |= cv2.dilate(grown, ellipse)
+    return added
+
+
+def text_mask_small(a, en, W, debug=False, local=True, stray=True):
     """Lettering difference mask at EN resolution, in TH-small coordinates.
 
     With `local`, the warped English page (and its valid mask) is first pulled into place by the
     per-tile translation field, so a locally re-composed panel matches instead of being masked.
-    Returns (mask, field) where field is (dx, dy, used, total, max shift) in TH-small px, or None.
+    With `stray`, glyphs of a longer Thai line that stick out beyond the mask are added to it.
+    Returns (mask, field, stray components added) where field is (dx, dy, used, total, max shift)
+    in TH-small px, or None.
     """
     h, w = a.shape
     b = cv2.warpAffine(cv2.cvtColor(en, cv2.COLOR_BGR2GRAY), W, (w, h),
@@ -408,7 +462,11 @@ def text_mask_small(a, en, W, debug=False, local=True):
     keep = cv2.dilate(seeds, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
     keep = cv2.morphologyEx(keep, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
     keep[valid == 0] = 0
-    return keep, field
+    added = 0
+    if stray:
+        added = grow_stray(da - db, valid, keep)
+        keep[valid == 0] = 0
+    return keep, field, added
 
 
 def clean_lettering(patch, sharpen=True):
@@ -442,11 +500,12 @@ def warp_lettering(en, en_sr, Wf, S, size):
                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=(255, 255, 255))
 
 
-def transplant_page(th, en_items, debug=None, local=True):
+def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None):
     """Composite the English lettering onto an already level-fixed Thai page.
 
     en_items: (en, en_sr, Wf, Ws, S, a) per English page, refined by main; en_sr is None without --sr.
     The mask always comes from the original English page, so it does not depend on --sr.
+    `page` is the output page number, used in the stray-glyph report.
     Returns (out, en_all, en_valid, mask, stats) with stats = [(max shift, tiles used, tiles)].
     """
     out = th.copy()
@@ -455,8 +514,10 @@ def transplant_page(th, en_items, debug=None, local=True):
     en_all = th.copy()
     en_valid = np.zeros((H, Wd), np.uint8)
     stats = []
+    stray_added = 0
     for en, en_sr, Wf, Ws, S, a in en_items:
-        ms, field = text_mask_small(a, en, Ws, local=local)
+        ms, field, n_stray = text_mask_small(a, en, Ws, local=local, stray=stray)
+        stray_added += n_stray
         mask = cv2.resize(ms, (Wd, H), interpolation=cv2.INTER_LINEAR)
         en_w = warp_lettering(en, en_sr, Wf, S, (Wd, H))
         v = cv2.warpAffine(np.full(en.shape[:2], 255, np.uint8), Wf, (Wd, H),
@@ -480,6 +541,8 @@ def transplant_page(th, en_items, debug=None, local=True):
         sel = full > 127
         dbg[sel] = (dbg[sel] * 0.5 + np.array([0, 0, 255]) * 0.5).astype(np.uint8)
         cv2.imwrite(str(debug), dbg, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if stray and page is not None:
+        print(f"stray glyphs: page {page:03d}, {stray_added} added")
     return out, en_all, en_valid, full, stats
 
 
@@ -520,6 +583,9 @@ def main(argv=None):
     ap.add_argument("--no-local-align", action="store_true",
                     help="skip the per-tile local translation on top of the global affine "
                          "(panels the Thai edition re-composed then get masked whole)")
+    ap.add_argument("--no-stray", action="store_true",
+                    help="don't extend the lettering mask to Thai glyphs that stick out beyond the "
+                         "English text's area (a longer Thai line's last glyphs survive then)")
     ap.add_argument("--sr", metavar="MODEL",
                     help=f"super-resolve the English lettering with an anime model (default: off). "
                          f"Recommended: anime6b. One of {', '.join(MODELS)}, or a spandrel "
@@ -594,7 +660,8 @@ def main(argv=None):
                     print(f"sr: page {i:03d} upscaled in {sr.last_time:.2f}s, peak {sr.peak / 2**20:.0f} MiB")
                 items.append((en, en_sr, Wf, Ws, S, cv2.LUT(asc, lut)))
             res, en_all, en_valid, full, lstats = transplant_page(th_l, items, dbg,
-                                                                  local=not a.no_local_align)
+                                                                  local=not a.no_local_align,
+                                                                  stray=not a.no_stray, page=k)
             if lstats:
                 shift = max(s for s, _, _ in lstats)
                 ku, tt = sum(u for _, u, _ in lstats), sum(t for _, _, t in lstats)
