@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import warnings
 from pathlib import Path
 
 import cv2
@@ -18,6 +19,15 @@ import numpy as np
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 WORK_W = 900  # width used for feature matching
+
+# Local alignment on top of the global affine. A panel the Thai edition re-composed sits a few px
+# off the affine, so every edge in it differs and the whole panel gets masked. Estimate a per-tile
+# translation at English resolution (the TH-small grid) and use it for the diff and the paste.
+LOCAL_TILE = 128        # tile size, TH-small px
+LOCAL_STEP = 64         # ~50% overlap between tiles
+LOCAL_MIN_STD = 8.0     # nearly blank Thai tile: nothing to correlate
+LOCAL_MIN_RESPONSE = 0.15
+LOCAL_MAX_SHIFT = 15.0  # px; a panel offset is a few px, more than this is a bad match
 
 # Anime/manga super-resolution models for --sr. Weights are downloaded on first use.
 MODEL_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "mangatransplant" / "models"
@@ -256,13 +266,131 @@ def levels_lut(B):
     return np.clip((np.arange(256) - B) * 255.0 / (255 - B), 0, 255).astype(np.uint8)
 
 
-def text_mask_small(a, en, W, debug=False):
-    """Lettering difference mask at EN resolution, in TH-small coordinates."""
+def _hann(h, w):
+    return cv2.createHanningWindow((w, h), cv2.CV_32F)
+
+
+def _tile_centres(n, length):
+    """Uniform tile centres `(i + 0.5) * length / n` and their spacing (length / n).
+
+    Putting the centres at pixel centres of an n-wide grid makes `cv2.resize(grid, (length, ...))`
+    map grid sample i+0.5 exactly onto centre i, so the upsample needs no extra offset.
+    """
+    step = length / n
+    return (np.arange(n, dtype=np.float64) + 0.5) * step, step
+
+
+def _median3(g):
+    """3x3 median filter, edge-padded (scipy is not a dependency)."""
+    h, w = g.shape
+    p = cv2.copyMakeBorder(g, 1, 1, 1, 1, cv2.BORDER_REPLICATE)
+    return np.median(np.stack([p[j:j + h, i:i + w] for j in range(3) for i in range(3)]), axis=0)
+
+
+def _fill_unknown(*grids):
+    """Replace NaN tiles with the median of their known 8 neighbours, iterating outwards; then 0."""
+    known = ~np.isnan(grids[0])
+    nan = np.nan
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN neighbourhoods
+        for _ in range(sum(known.shape)):
+            if known.all():
+                break
+            got = np.zeros_like(known)
+            for g in grids:
+                h, w = g.shape
+                p = cv2.copyMakeBorder(g, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=nan)
+                vals = np.stack([p[j:j + h, i:i + w] for j in range(3) for i in range(3)])
+                med = np.nanmedian(vals, axis=0)
+                fill = ~known & ~np.isnan(med)
+                g[fill] = med[fill]
+                got |= fill
+            known |= got
+            if not got.any():
+                break
+    for g in grids:
+        g[np.isnan(g)] = 0.0
+    return grids
+
+
+def local_shift_grid(a, b):
+    """Per-tile translation that moves the warped English page onto the Thai page, TH-small px.
+
+    a: Thai grayscale, b: English warped into Thai coordinates (both TH-small). Tiles are
+    LOCAL_TILE px with ~50% overlap; a tile stays unknown when the Thai tile is nearly blank, its
+    phase-correlation response is low, or the shift is over LOCAL_MAX_SHIFT. Unknown tiles are
+    filled from their neighbours and the grid is 3x3 median-filtered afterwards.
+    Returns float32 (dx, dy) grids and (used, total) tile counts.
+    """
+    h, w = a.shape
+    nx = max(1, int(round(w / LOCAL_STEP)))
+    ny = max(1, int(round(h / LOCAL_STEP)))
+    cx, _ = _tile_centres(nx, w)
+    cy, _ = _tile_centres(ny, h)
+    ga = cv2.GaussianBlur(a.astype(np.float32), (0, 0), 1.5)
+    gb = cv2.GaussianBlur(b.astype(np.float32), (0, 0), 1.5)
+    dx = np.full((ny, nx), np.nan, np.float32)
+    dy = np.full((ny, nx), np.nan, np.float32)
+    windows = {}
+    used = 0
+    for j, yc in enumerate(cy):
+        y0 = int(round(yc - LOCAL_TILE / 2))
+        y0 = min(max(y0, 0), max(0, h - LOCAL_TILE))
+        y1 = min(h, y0 + LOCAL_TILE)
+        for i, xc in enumerate(cx):
+            x0 = int(round(xc - LOCAL_TILE / 2))
+            x0 = min(max(x0, 0), max(0, w - LOCAL_TILE))
+            x1 = min(w, x0 + LOCAL_TILE)
+            ta = ga[y0:y1, x0:x1]
+            if ta.std() < LOCAL_MIN_STD:
+                continue
+            key = ta.shape
+            if key not in windows:
+                windows[key] = _hann(*key)
+            win = windows[key]
+            (sx, sy), r = cv2.phaseCorrelate(ta * win, gb[y0:y1, x0:x1] * win)
+            if r < LOCAL_MIN_RESPONSE or np.hypot(sx, sy) > LOCAL_MAX_SHIFT:
+                continue
+            dx[j, i], dy[j, i] = sx, sy
+            used += 1
+    dx, dy = _fill_unknown(dx, dy)
+    return _median3(dx).astype(np.float32), _median3(dy).astype(np.float32), used, ny * nx
+
+
+def local_field(a, b):
+    """Dense per-pixel sampling displacement for b (TH-small px), plus (used, total, max tile shift)."""
+    h, w = a.shape
+    dx, dy, used, total = local_shift_grid(a, b)
+    fdx = cv2.resize(dx, (w, h), interpolation=cv2.INTER_CUBIC)
+    fdy = cv2.resize(dy, (w, h), interpolation=cv2.INTER_CUBIC)
+    return fdx, fdy, used, total, float(np.hypot(dx, dy).max())
+
+
+def shift_remap(img, dx, dy, interp=cv2.INTER_LINEAR, value=0):
+    """Sample `img` at (x + dx, y + dy)."""
+    h, w = img.shape[:2]
+    gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    return cv2.remap(img, gx + dx, gy + dy, interp, borderMode=cv2.BORDER_CONSTANT, borderValue=value)
+
+
+def text_mask_small(a, en, W, debug=False, local=True):
+    """Lettering difference mask at EN resolution, in TH-small coordinates.
+
+    With `local`, the warped English page (and its valid mask) is first pulled into place by the
+    per-tile translation field, so a locally re-composed panel matches instead of being masked.
+    Returns (mask, field) where field is (dx, dy, used, total, max shift) in TH-small px, or None.
+    """
     h, w = a.shape
     b = cv2.warpAffine(cv2.cvtColor(en, cv2.COLOR_BGR2GRAY), W, (w, h),
                        flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255)
     valid = cv2.warpAffine(np.full(en.shape[:2], 255, np.uint8), W, (w, h),
                            flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
+    field = None
+    if local:
+        fdx, fdy, used, total, mx = local_field(a, b)
+        b = shift_remap(b, fdx, fdy, value=255)
+        valid = shift_remap(valid, fdx, fdy, interp=cv2.INTER_NEAREST)
+        field = (fdx, fdy, used, total, mx)
     da = cv2.GaussianBlur(a, (3, 3), 0).astype(np.int16)
     db = cv2.GaussianBlur(b, (3, 3), 0).astype(np.int16)
     diff = np.abs(da - db).astype(np.uint8)
@@ -280,7 +408,7 @@ def text_mask_small(a, en, W, debug=False):
     keep = cv2.dilate(seeds, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
     keep = cv2.morphologyEx(keep, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
     keep[valid == 0] = 0
-    return keep
+    return keep, field
 
 
 def clean_lettering(patch, sharpen=True):
@@ -314,24 +442,34 @@ def warp_lettering(en, en_sr, Wf, S, size):
                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=(255, 255, 255))
 
 
-def transplant_page(th, en_items, debug=None):
+def transplant_page(th, en_items, debug=None, local=True):
     """Composite the English lettering onto an already level-fixed Thai page.
 
     en_items: (en, en_sr, Wf, Ws, S, a) per English page, refined by main; en_sr is None without --sr.
     The mask always comes from the original English page, so it does not depend on --sr.
+    Returns (out, en_all, en_valid, mask, stats) with stats = [(max shift, tiles used, tiles)].
     """
     out = th.copy()
     H, Wd = th.shape[:2]
     full = np.zeros((H, Wd), np.uint8)
     en_all = th.copy()
     en_valid = np.zeros((H, Wd), np.uint8)
+    stats = []
     for en, en_sr, Wf, Ws, S, a in en_items:
-        ms = text_mask_small(a, en, Ws)
+        ms, field = text_mask_small(a, en, Ws, local=local)
         mask = cv2.resize(ms, (Wd, H), interpolation=cv2.INTER_LINEAR)
         en_w = warp_lettering(en, en_sr, Wf, S, (Wd, H))
-        en_c = clean_lettering(en_w, sharpen=en_sr is None)
         v = cv2.warpAffine(np.full(en.shape[:2], 255, np.uint8), Wf, (Wd, H),
                            flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
+        if field is not None:
+            # the field lives in TH-small coords: /S gives TH full-res px, so it lands on en_w
+            fdx, fdy, used, total, mx = field
+            dx = cv2.resize(fdx, (Wd, H), interpolation=cv2.INTER_CUBIC) / S
+            dy = cv2.resize(fdy, (Wd, H), interpolation=cv2.INTER_CUBIC) / S
+            en_w = shift_remap(en_w, dx, dy, value=(255, 255, 255))
+            v = shift_remap(v, dx, dy, interp=cv2.INTER_NEAREST)
+            stats.append((mx, used, total))
+        en_c = clean_lettering(en_w, sharpen=en_sr is None)
         en_all[v > 0] = en_c[v > 0]
         en_valid |= v
         alpha = cv2.GaussianBlur(mask, (0, 0), 1.5 / S).astype(np.float32)[..., None] / 255
@@ -342,7 +480,7 @@ def transplant_page(th, en_items, debug=None):
         sel = full > 127
         dbg[sel] = (dbg[sel] * 0.5 + np.array([0, 0, 255]) * 0.5).astype(np.uint8)
         cv2.imwrite(str(debug), dbg, [cv2.IMWRITE_JPEG_QUALITY, 85])
-    return out, en_all, en_valid, full
+    return out, en_all, en_valid, full, stats
 
 
 THAI = re.compile("[\u0e00-\u0e7f]")
@@ -379,6 +517,9 @@ def main(argv=None):
     ap.add_argument("--min-gain", type=float, default=1.25,
                     help="skip the transplant when Thai is less than this many times the English resolution")
     ap.add_argument("--no-black-fix", action="store_true", help="leave Thai black levels untouched")
+    ap.add_argument("--no-local-align", action="store_true",
+                    help="skip the per-tile local translation on top of the global affine "
+                         "(panels the Thai edition re-composed then get masked whole)")
     ap.add_argument("--sr", metavar="MODEL",
                     help=f"super-resolve the English lettering with an anime model (default: off). "
                          f"Recommended: anime6b. One of {', '.join(MODELS)}, or a spandrel "
@@ -452,7 +593,12 @@ def main(argv=None):
                     sr_peak = max(sr_peak, sr.peak)
                     print(f"sr: page {i:03d} upscaled in {sr.last_time:.2f}s, peak {sr.peak / 2**20:.0f} MiB")
                 items.append((en, en_sr, Wf, Ws, S, cv2.LUT(asc, lut)))
-            res, en_all, en_valid, full = transplant_page(th_l, items, dbg)
+            res, en_all, en_valid, full, lstats = transplant_page(th_l, items, dbg,
+                                                                  local=not a.no_local_align)
+            if lstats:
+                shift = max(s for s, _, _ in lstats)
+                ku, tt = sum(u for _, u, _ in lstats), sum(t for _, _, t in lstats)
+                print(f"local align: page {k:03d}, max shift {shift:.1f} px, {ku}/{tt} tiles used")
             results[k] = (en_all, en_valid)
             del items
             if sr:
