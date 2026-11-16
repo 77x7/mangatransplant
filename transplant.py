@@ -290,15 +290,19 @@ def main(argv=None):
         if B > 0:
             g = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY)
             outside = full == 0 if full is not None else np.ones(g.shape, bool)
-            clip_num += int(np.count_nonzero(outside & (g < B)))
+            # Only solid areas clearly darker than the black point count: 1-2 px specks below B are
+            # JPEG noise and line edges around the flat black fill, which clipping cannot harm.
+            dark = ((cv2.GaussianBlur(g, (5, 5), 0) < B - 6) & outside).astype(np.uint8)
+            dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+            clip_num += int(np.count_nonzero(dark))
             clip_den += int(np.count_nonzero(outside))
         cv2.imwrite(str(out / f"{k:03d}.png"), res)  # lossless; packing step can recompress
 
     clip = 100.0 * clip_num / clip_den if (B > 0 and clip_den) else 0.0
-    print(f"black clip: {clip:.2f}% of non-lettering pixels")
+    print(f"black clip: {clip:.2f}% of non-lettering pixels are solid areas darker than the black point")
     if clip > 0.5:
-        print(f"WARNING: black point {B} clips {clip:.2f}% of non-lettering pixels "
-              f"({clip_num} px outside the lettering mask)")
+        print(f"WARNING: black point {B} may crush shadow detail: {clip:.2f}% of non-lettering pixels "
+              f"({clip_num} px) are solid areas darker than it")
 
     if not a.no_lens and results:
         files = {str(out / f"{k:03d}.png"): k for k in results}
