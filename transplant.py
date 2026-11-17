@@ -458,7 +458,8 @@ def grow_stray(d, b, valid, keep):
 
 
 WORD_DIFF = 40        # inside an English word box, any pixel differing this much is lettering
-WORD_PAD_LONG = 0.25  # box growth along the text line, in text heights (outline, clipped ends)
+WORD_PAD_LONG = 1.2   # box growth along the text line, in text heights (outline, clipped ends, an
+                      # ellipsis Lens leaves out of the line)
 WORD_PAD_SHORT = 0.45  # box growth across the line, in text heights (outline, accents, descenders)
 LATIN = re.compile("[A-Za-z]")
 
@@ -755,6 +756,23 @@ LA_GROW = int(os.environ.get("LA_GROW", 6))          # full-res px added round e
 LA_FEATHER = float(os.environ.get("LA_FEATHER", 6))  # full-res px over which the patch fades into the source
 
 
+def english_only_ink(tg, eg):
+    """Solid English ink blobs (punctuation, small letters) where the source has no solid ink.
+
+    A blurred comparison misses an ellipsis dot on screentone, and screentone dots are too small
+    to survive an opening that keeps a punctuation dot.
+    """
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    e = cv2.morphologyEx((eg < SOLID_INK).astype(np.uint8), cv2.MORPH_OPEN, k)
+    t = cv2.morphologyEx((tg < SOLID_INK).astype(np.uint8), cv2.MORPH_OPEN, k)
+    # punctuation sits on light print; on dark stipple the upscaled English art itself is solid
+    light = cv2.GaussianBlur(tg.astype(np.float32), (0, 0), 4) > 150
+    return (e > 0) & ~(cv2.dilate(t, k) > 0) & light
+
+
+SOLID_INK = 70  # grey below which a pixel is solid ink
+
+
 def local_alpha(th, en_c, mask, valid):
     """Blend weight that replaces only where the editions differ, fading into the source print.
 
@@ -776,6 +794,9 @@ def local_alpha(th, en_c, mask, valid):
     eg = cv2.GaussianBlur(cv2.cvtColor(en_c[sl], cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), LA_SIGMA)
     diff = ((np.abs(tg - eg) > LA_DIFF) & m[sl]).astype(np.uint8)
     diff = cv2.morphologyEx(diff, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    raw_t = cv2.cvtColor(th[sl], cv2.COLOR_BGR2GRAY)
+    raw_e = cv2.cvtColor(en_c[sl], cv2.COLOR_BGR2GRAY)
+    diff |= (english_only_ink(raw_t, raw_e) & m[sl]).astype(np.uint8)
     g = int(LA_GROW + LA_FEATHER)
     r = cv2.dilate(diff, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * g + 1,) * 2))
     a = cv2.GaussianBlur(r.astype(np.float32), (0, 0), LA_FEATHER / 2)
@@ -791,7 +812,9 @@ SY_STEP = int(os.environ.get("SY_STEP", 8))       # full-res px: grid step, so n
 SY_SEARCH = int(os.environ.get("SY_SEARCH", 120))  # full-res px: how far from a square its replacement may come
 SY_GUIDE = float(os.environ.get("SY_GUIDE", 4))    # weight of matching the English page's tone vs continuing the pixels already there
 SY_PLAIN = float(os.environ.get("SY_PLAIN", 14))  # grey std below which the English page is plain paper/black
-SY_PAPER = float(os.environ.get("SY_PAPER", 0.12))  # source grey share round a hole below which it sits on paper
+SY_CHECK = float(os.environ.get("SY_CHECK", 2.5)) # full-res px blur when checking a rebuilt area against the English art
+SY_FALLBACK = float(os.environ.get("SY_FALLBACK", 18))  # mean blurred grey gap above which the English page is used
+SY_PAPER = float(os.environ.get("SY_PAPER", 0.7))  # source paper share round a hole above which it sits on paper
 SY_FLAT = float(os.environ.get("SY_FLAT", 0.25))  # share of grey pixels below which an English area is flat
 SY_TEX = float(os.environ.get("SY_TEX", 0.35))  # share of grey pixels round a pixel that means screentone
 SY_DIFF = float(os.environ.get("SY_DIFF", 30))  # blurred difference left in the mask that is source lettering
@@ -829,10 +852,12 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None):
     sink = cv2.morphologyEx(((tb < eb - SY_INK) & (tb < 140)).astype(np.uint8), cv2.MORPH_OPEN, k3)
     if src_words is not None:
         sink |= src_words.astype(np.uint8)
+    eink |= english_only_ink(tg.astype(np.uint8), eg.astype(np.uint8)).astype(np.uint8)
     if words is not None:
         # inside an English box: its ink and paper, and whatever a white outline encloses (the
         # black stroke of an outlined letter can match dark art)
-        wl = (words & (np.abs(eb - tb) > SY_INK) & (eb > 190)).astype(np.uint8)
+        # (true paper: light upscaled screentone is near 200 and not an outline)
+        wl = (words & (np.abs(eb - tb) > SY_INK) & (eb > 225)).astype(np.uint8)
         wl = cv2.morphologyEx(wl, cv2.MORPH_CLOSE, k3)
         cs, _ = cv2.findContours(wl, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         cv2.drawContours(wl, cs, -1, 1, cv2.FILLED)
@@ -873,7 +898,8 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None):
     hole &= ~keep_en
     # a source glyph sitting on paper (a bubble) has nothing round it to rebuild from: the English
     # page is pasted there. Judge each hole by the source print in a ring round it
-    stex = ((tg > 60) & (tg < 200)) & ~(cv2.dilate(sink, np.ones((5, 5), np.uint8)) > 0)
+    # (paper, not just "no grey": a glyph half on solid black and half on halftone is not on paper)
+    spaper = (tg > 200) & ~(cv2.dilate(sink, np.ones((5, 5), np.uint8)) > 0)
     n_, lab_, st_, _ = cv2.connectedComponentsWithStats(hole.astype(np.uint8))
     ring_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
     for c in range(1, n_):
@@ -881,7 +907,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None):
         y0, y1, x0, x1 = max(0, y - 14), min(H, y + h + 14), max(0, x - 14), min(W, x + w + 14)
         comp = (lab_[y0:y1, x0:x1] == c).astype(np.uint8)
         ring = (cv2.dilate(comp, ring_k) > 0) & (comp == 0)
-        if ring.sum() and stex[y0:y1, x0:x1][ring].mean() < SY_PAPER:
+        if ring.sum() and spaper[y0:y1, x0:x1][ring].mean() > SY_PAPER:
             hole[y0:y1, x0:x1][comp > 0] = False
             letter[y0:y1, x0:x1][comp > 0] = True
     # source squares with any of the source's own lettering in them are no use as fill
@@ -933,6 +959,22 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None):
                 out[win][todo] = th[src][todo]
                 cur[win][todo] = tk[src][todo]
                 known[win] |= todo
+    # a rebuilt area must still look like the English art there at low detail; where it doesn't
+    # (hatching or lines the source squares can't continue) the English page is pasted instead
+    fb = cv2.GaussianBlur(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), SY_CHECK)
+    ebb = cv2.GaussianBlur(eg, (0, 0), SY_CHECK)
+    n2, lab2, st2, _ = cv2.connectedComponentsWithStats(hole.astype(np.uint8))
+    for c in range(1, n2):
+        x, y, w, h, _ = st2[c]
+        sl2 = np.s_[y:y + h, x:x + w]
+        comp = lab2[sl2] == c
+        # the two prints' tone levels differ a little (that is what the rebuild fixes), so only the
+        # structure left after removing the area's overall offset counts
+        dd = (fb[sl2] - ebb[sl2])[comp]
+        if np.abs(dd - np.median(dd)).mean() > SY_FALLBACK:
+            hole[sl2][comp] = False
+            flat_letter[sl2][comp] = True
+            out[sl2][comp] = th[sl2][comp]
     soft = cv2.GaussianBlur(hole.astype(np.float32), (0, 0), 1.0)
     return out, np.maximum(soft, hole.astype(np.float32)), flat_letter
 
@@ -1016,7 +1058,10 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 out = (out * (1 - hole[..., None]) + filled * hole[..., None]).astype(np.uint8)
                 # elsewhere the English page only brings its lettering; the rest stays source print
                 letter = cv2.GaussianBlur(letter.astype(np.float32), (0, 0), 1.0)
-                alpha = alpha * np.maximum(letter, 0) * (1 - hole) if os.environ.get("SY_ONLYLET", "1") == "1" else alpha * (1 - hole)
+                # English letters take the whole (soft) mask, not only where the blurred editions
+                # differ: an ellipsis dot on screentone barely moves the blurred average
+                msoft = cv2.GaussianBlur(mask, (0, 0), 1.5 / S).astype(np.float32) / 255
+                alpha = np.maximum(alpha, msoft) * letter * (1 - hole)
             alpha = alpha[..., None]
         out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
         full = np.maximum(full, mask)
