@@ -510,7 +510,8 @@ def word_mask(diff, rects, valid):
     return out
 
 
-def text_mask_small(a, en, W, debug=False, local=True, stray=True, words=None):
+def text_mask_small(a, en, W, debug=False, local=True, stray=True, words=None, want_words=False,
+                    src_rects=None, exclude=None):
     """Lettering difference mask at EN resolution, in TH-small coordinates.
 
     With `local`, the warped English page (and its valid mask) is first pulled into place by the
@@ -543,8 +544,15 @@ def text_mask_small(a, en, W, debug=False, local=True, stray=True, words=None):
         x, y, bw, bh, area = stats[c]
         if area >= 120 and max(bw, bh) >= 12:
             seeds[lab == c] = 255
+    wm = None
     if words:
-        seeds |= word_mask(diff, word_boxes_small(words, W, field), valid)
+        wm = word_mask(diff, word_boxes_small(words, W, field), valid)
+        seeds |= wm
+    swm = None
+    if src_rects:
+        # lines Lens read on the source page: their letters go even where they differ only a little
+        swm = word_mask(diff, src_rects, valid)
+        seeds |= swm
     # replace the whole neighbourhood of each text block, so faint Thai marks (tone marks, AA) can't survive
     keep = cv2.dilate(seeds, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
     keep = cv2.morphologyEx(keep, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
@@ -553,6 +561,24 @@ def text_mask_small(a, en, W, debug=False, local=True, stray=True, words=None):
     if stray:
         added = grow_stray(da - db, db, valid, keep)
         keep[valid == 0] = 0
+    if exclude:
+        # English-only page furniture (the end-of-chapter plate): never pasted
+        inv = cv2.invertAffineTransform(W)
+        for x, y, w_, h_ in exclude:
+            pts = np.float32([[x, y], [x + w_, y], [x + w_, y + h_], [x, y + h_]])
+            if field is not None:
+                c = cv2.transform(pts[None], inv)[0].mean(0)
+                iy = int(np.clip(round(c[1]), 0, field[0].shape[0] - 1))
+                ix = int(np.clip(round(c[0]), 0, field[0].shape[1] - 1))
+                shift = np.float32([field[0][iy, ix], field[1][iy, ix]])
+            else:
+                shift = np.float32([0, 0])
+            poly = (cv2.transform(pts[None], inv)[0] - shift).astype(np.int32)
+            for m_ in (keep, wm, swm):
+                if m_ is not None:
+                    cv2.fillPoly(m_, [poly], 0)
+    if want_words:
+        return keep, field, added, wm, swm
     return keep, field, added
 
 
@@ -723,8 +749,196 @@ def tone_curve(th, en_c, valid, mask):
     return np.clip(lut, 0, 255).astype(np.uint8)
 
 
+LA_SIGMA = float(os.environ.get("LA_SIGMA", 3.0))    # full-res px: blur before comparing, so stipple averages out
+LA_DIFF = float(os.environ.get("LA_DIFF", 35))       # blurred grey difference that marks lettering (either edition's)
+LA_GROW = int(os.environ.get("LA_GROW", 6))          # full-res px added round each differing pixel
+LA_FEATHER = float(os.environ.get("LA_FEATHER", 6))  # full-res px over which the patch fades into the source
+
+
+def local_alpha(th, en_c, mask, valid):
+    """Blend weight that replaces only where the editions differ, fading into the source print.
+
+    The lettering mask covers whole text blocks plus a wide margin, so pasting all of it swaps
+    sharp source screentone for the softer upscaled English one in a visible block. Inside the
+    mask only pixels where the (blurred) editions differ, i.e. either edition's lettering, take
+    the English page; the rest keeps the source, with a soft fade between the two.
+    """
+    m = mask > 127
+    out = np.zeros(mask.shape, np.float32)
+    if not m.any():
+        return out
+    ys, xs = np.nonzero(m)
+    pad = int(3 * (LA_GROW + LA_FEATHER + LA_SIGMA))
+    y0, y1 = max(0, ys.min() - pad), min(m.shape[0], ys.max() + pad + 1)
+    x0, x1 = max(0, xs.min() - pad), min(m.shape[1], xs.max() + pad + 1)
+    sl = np.s_[y0:y1, x0:x1]
+    tg = cv2.GaussianBlur(cv2.cvtColor(th[sl], cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), LA_SIGMA)
+    eg = cv2.GaussianBlur(cv2.cvtColor(en_c[sl], cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), LA_SIGMA)
+    diff = ((np.abs(tg - eg) > LA_DIFF) & m[sl]).astype(np.uint8)
+    diff = cv2.morphologyEx(diff, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    g = int(LA_GROW + LA_FEATHER)
+    r = cv2.dilate(diff, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * g + 1,) * 2))
+    a = cv2.GaussianBlur(r.astype(np.float32), (0, 0), LA_FEATHER / 2)
+    # never reach past the lettering mask, which itself has a soft edge
+    a *= cv2.GaussianBlur(mask[sl], (0, 0), 1.5).astype(np.float32) / 255
+    a[valid[sl] == 0] = 0
+    out[sl] = a
+    return out
+
+
+SY_PATCH = int(os.environ.get("SY_PATCH", 16))     # full-res px: square copied from the source print per step
+SY_STEP = int(os.environ.get("SY_STEP", 8))       # full-res px: grid step, so neighbouring squares overlap by half
+SY_SEARCH = int(os.environ.get("SY_SEARCH", 120))  # full-res px: how far from a square its replacement may come
+SY_GUIDE = float(os.environ.get("SY_GUIDE", 4))    # weight of matching the English page's tone vs continuing the pixels already there
+SY_PLAIN = float(os.environ.get("SY_PLAIN", 14))  # grey std below which the English page is plain paper/black
+SY_PAPER = float(os.environ.get("SY_PAPER", 0.12))  # source grey share round a hole below which it sits on paper
+SY_FLAT = float(os.environ.get("SY_FLAT", 0.25))  # share of grey pixels below which an English area is flat
+SY_TEX = float(os.environ.get("SY_TEX", 0.35))  # share of grey pixels round a pixel that means screentone
+SY_DIFF = float(os.environ.get("SY_DIFF", 30))  # blurred difference left in the mask that is source lettering
+SY_INK = float(os.environ.get("SY_INK", 40))  # blurred grey gap that makes a pixel one edition's ink
+SY_OUTLINE = int(os.environ.get("SY_OUTLINE", 2))  # full-res px of outline kept round English letters
+SY_GROW = int(os.environ.get("SY_GROW", 6))  # full-res px: hole reaches this far past differing source pixels
+SY_SIGMA = float(os.environ.get("SY_SIGMA", 2.0))    # full-res px: blur that turns dots into tone for the English guide
+
+
+def synth_holes(th, en_c, alpha, words=None, src_words=None):
+    """Where the source has its own lettering and the English page shows art, rebuild that art
+    from the source print itself instead of pasting the softer upscaled English pixels.
+
+    A hole pixel is one the English page would replace (alpha) where the English page is not
+    lettering: lettering is ink or paper with no texture, art is grey or textured. Each square of a
+    hole is filled with the nearby source square that best continues the pixels already there and
+    whose blurred tone best matches the English page at that spot, so screentone keeps the source
+    grain and art keeps the English shapes. Returns (filled source image, hole as float 0..1).
+    """
+    H, W = alpha.shape
+    eg = cv2.cvtColor(en_c, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    tg = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    tl = cv2.GaussianBlur(tg, (0, 0), SY_SIGMA)
+    # Which edition carries the lettering at a differing pixel: the one with ink there. Light blur
+    # first, so the two editions' screentone dots don't count as each other's ink.
+    tb = cv2.GaussianBlur(tg, (0, 0), 1.5)
+    eb = cv2.GaussianBlur(eg, (0, 0), 1.5)
+    k3 = np.ones((3, 3), np.uint8)
+    # Upscaled screentone is grey blobs; lettering is ink and paper with thin grey edges
+    etex = cv2.boxFilter(((eg > 60) & (eg < 200)).astype(np.float32), -1, (7, 7)) > SY_TEX
+    # English ink where the source is light: punctuation and sound effects Lens missed, and every
+    # letter in a bubble. Never textured: that is the English page's softer screentone
+    eink = ((eb < tb - SY_INK) & (eb < 80) & (tb > 140) & ~etex).astype(np.uint8)
+    eink = cv2.morphologyEx(eink, cv2.MORPH_OPEN, k3)
+    sink = cv2.morphologyEx(((tb < eb - SY_INK) & (tb < 140)).astype(np.uint8), cv2.MORPH_OPEN, k3)
+    if src_words is not None:
+        sink |= src_words.astype(np.uint8)
+    if words is not None:
+        # inside an English box: its ink and paper, and whatever a white outline encloses (the
+        # black stroke of an outlined letter can match dark art)
+        wl = (words & (np.abs(eb - tb) > SY_INK) & (eb > 190)).astype(np.uint8)
+        wl = cv2.morphologyEx(wl, cv2.MORPH_CLOSE, k3)
+        cs, _ = cv2.findContours(wl, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        cv2.drawContours(wl, cs, -1, 1, cv2.FILLED)
+        wl |= (words & ~etex & ((eb < 100) | (eb > 190))).astype(np.uint8)
+        eink |= wl & words.astype(np.uint8)
+    # each edition's letters with their outline; English wins where they meet
+    letter = cv2.dilate(eink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_OUTLINE + 1,) * 2)) > 0
+    sink &= (~letter).astype(np.uint8)
+    hole = cv2.dilate(sink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_GROW + 1,) * 2)) > 0
+    # whatever else differs inside the mask is the source's lettering too (an outlined glyph on dark
+    # art is neither clearly darker nor lighter than the English art at every pixel)
+    dz = np.abs(cv2.GaussianBlur(tg, (0, 0), 2) - cv2.GaussianBlur(eg, (0, 0), 2)) > SY_DIFF
+    dz = cv2.morphologyEx(dz.astype(np.uint8), cv2.MORPH_OPEN, k3)
+    hole |= cv2.dilate(dz, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 0
+    hole &= (alpha > 0.05) & ~letter
+    # where the English page is plain paper or solid black there is no grain to rebuild: it is
+    # pasted as is (a bubble's paper), and only holes over textured art are rebuilt from the source
+    m1 = cv2.GaussianBlur(eg, (0, 0), 3)
+    sd = np.sqrt(np.maximum(cv2.GaussianBlur(eg * eg, (0, 0), 3) - m1 * m1, 0))
+    plain = (sd < SY_PLAIN) & ((m1 > 200) | (m1 < 50))
+    # flat English areas (a bubble: paper and ink, little grey) are pasted whole, with their
+    # punctuation and the letters' antialiased edges
+    flat = cv2.boxFilter(((eg > 60) & (eg < 200)).astype(np.float32), -1, (21, 21)) < SY_FLAT
+    flat &= cv2.boxFilter((eg > 200).astype(np.float32), -1, (21, 21)) > 0.5
+    # letters' thick strokes inside a bubble are not white, but the bubble encloses them
+    flat = cv2.morphologyEx(flat.astype(np.uint8), cv2.MORPH_CLOSE,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))) > 0
+    # only screentone (grey texture on the English page) is rebuilt from the source; clean line
+    # art such as speed lines upscales well, and pasting it keeps the lines continuous
+    tex = cv2.dilate(etex.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    # paper or solid ink on the English page (blurred) has no grain either: a white letter face, a
+    # black stroke. Only mid greys, screentone on average, are rebuilt
+    eg2 = cv2.GaussianBlur(eg, (0, 0), 2.5)
+    grey = (eg2 > 45) & (eg2 < 215)
+    grey = cv2.morphologyEx(grey.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)) > 0
+    keep_en = (hole & plain) | ((alpha > 0.05) & flat) | (hole & ~tex) | (hole & ~grey)
+    letter = letter | keep_en
+    hole &= ~keep_en
+    # a source glyph sitting on paper (a bubble) has nothing round it to rebuild from: the English
+    # page is pasted there. Judge each hole by the source print in a ring round it
+    stex = ((tg > 60) & (tg < 200)) & ~(cv2.dilate(sink, np.ones((5, 5), np.uint8)) > 0)
+    n_, lab_, st_, _ = cv2.connectedComponentsWithStats(hole.astype(np.uint8))
+    ring_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+    for c in range(1, n_):
+        x, y, w, h, _ = st_[c]
+        y0, y1, x0, x1 = max(0, y - 14), min(H, y + h + 14), max(0, x - 14), min(W, x + w + 14)
+        comp = (lab_[y0:y1, x0:x1] == c).astype(np.uint8)
+        ring = (cv2.dilate(comp, ring_k) > 0) & (comp == 0)
+        if ring.sum() and stex[y0:y1, x0:x1][ring].mean() < SY_PAPER:
+            hole[y0:y1, x0:x1][comp > 0] = False
+            letter[y0:y1, x0:x1][comp > 0] = True
+    # source squares with any of the source's own lettering in them are no use as fill
+    # (the whole lettering mask: a source glyph's white outline is not "source ink", but copying
+    # it brings a piece of the glyph back)
+    forbid = cv2.dilate(sink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_GROW + 1,) * 2)) > 0
+    forbid |= alpha > 0.02
+    flat_letter = letter
+    if os.environ.get("MT_DBG"):
+        dbg = th.copy()
+        dbg[letter & (alpha > 0.05)] = (dbg[letter & (alpha > 0.05)] * 0.5 + np.array([255, 0, 0]) * 0.5).astype(np.uint8)
+        dbg[hole] = (dbg[hole] * 0.5 + np.array([0, 0, 255]) * 0.5).astype(np.uint8)
+        rest = (alpha > 0.05) & ~letter & ~hole
+        dbg[rest] = (dbg[rest] * 0.6 + np.array([0, 200, 0]) * 0.4).astype(np.uint8)
+        cv2.imwrite(os.environ["MT_DBG"], dbg)
+    out = th.copy()
+    if not hole.any():
+        return out, np.zeros((H, W), np.float32), flat_letter
+    gl = cv2.GaussianBlur(eg, (0, 0), SY_SIGMA)
+    bad = (forbid | hole).astype(np.float32)
+    known = ~hole
+    tk = cv2.GaussianBlur(tg, (0, 0), 1.0)  # continuity on lightly blurred pixels: lines, not single dots
+    cur = tk.copy()
+    P, B, R = SY_PATCH, SY_STEP, SY_SEARCH
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(hole.astype(np.uint8))
+    for c in range(1, n):
+        x, y, w, h, _ = stats[c]
+        for by in range(max(0, y - B), min(H - P, y + h) + 1, B):
+            for bx in range(max(0, x - B), min(W - P, x + w) + 1, B):
+                win = np.s_[by:by + P, bx:bx + P]
+                todo = hole[win] & ~known[win]
+                if not todo.any():
+                    continue
+                sy0, sy1 = max(0, by - R), min(H, by + P + R)
+                sx0, sx1 = max(0, bx - R), min(W, bx + P + R)
+                kn = known[win].astype(np.float32)
+                ho = hole[win].astype(np.float32)
+                cost = np.zeros((sy1 - sy0 - P + 1, sx1 - sx0 - P + 1), np.float32)
+                if kn.sum() >= 8:
+                    cost += cv2.matchTemplate(tk[sy0:sy1, sx0:sx1], cur[win], cv2.TM_SQDIFF, mask=kn) / kn.sum()
+                cost += SY_GUIDE * cv2.matchTemplate(tl[sy0:sy1, sx0:sx1], gl[win], cv2.TM_SQDIFF, mask=ho) / max(ho.sum(), 1)
+                # candidates touching any lettering or hole are not clean source print
+                bsum = cv2.boxFilter(bad[sy0:sy1, sx0:sx1], -1, (P, P), normalize=False, anchor=(0, 0))
+                cost[bsum[:cost.shape[0], :cost.shape[1]] > 0] = np.inf
+                if not np.isfinite(cost).any():
+                    continue
+                cy, cx = np.unravel_index(int(np.argmin(cost)), cost.shape)
+                src = np.s_[sy0 + cy:sy0 + cy + P, sx0 + cx:sx0 + cx + P]
+                out[win][todo] = th[src][todo]
+                cur[win][todo] = tk[src][todo]
+                known[win] |= todo
+    soft = cv2.GaussianBlur(hole.astype(np.float32), (0, 0), 1.0)
+    return out, np.maximum(soft, hole.astype(np.float32)), flat_letter
+
+
 def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None, words=None,
-                    sr_everywhere=False, tone=True, curve=True):
+                    sr_everywhere=False, tone=True, curve=True, src_words=None, exclude=None, rebuild=True):
     """Composite the English lettering onto an already level-fixed Thai page.
 
     en_items: (en, en_sr, Wf, Ws, S, a) per English page, refined by main; en_sr is None without --sr.
@@ -744,8 +958,12 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
     stray_added = 0
     sr_regions = [0, 0] if any(it[1] is not None for it in en_items) else None
     for j, (en, en_sr, Wf, Ws, S, a) in enumerate(en_items):
-        ms, field, n_stray = text_mask_small(a, en, Ws, local=local, stray=stray,
-                                             words=words[j] if words else None)
+        src_rects = [((S * (b["x"] + b["w"] / 2), S * (b["y"] + b["h"] / 2)), (S * b["w"], S * b["h"]),
+                      float(np.degrees(b.get("r", 0)))) for b in src_words] if src_words else None
+        ms, field, n_stray, wm, swm = text_mask_small(a, en, Ws, local=local, stray=stray,
+                                                 words=words[j] if words else None, want_words=True,
+                                                 src_rects=src_rects,
+                                                 exclude=exclude[j] if exclude else None)
         stray_added += n_stray
         mask = cv2.resize(ms, (Wd, H), interpolation=cv2.INTER_LINEAR)
         en_w = warp_lettering(en, en_sr, Wf, S, (Wd, H))
@@ -787,7 +1005,19 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 en_c = cv2.LUT(en_c, lut)
         if tone:
             en_c = tone_match(en_c, th, mask, v, full > 0)
-        alpha = cv2.GaussianBlur(mask, (0, 0), 1.5 / S).astype(np.float32)[..., None] / 255
+        compose = os.environ.get("MT_COMPOSE") or ("synth" if rebuild else "old")
+        if compose == "old":
+            alpha = cv2.GaussianBlur(mask, (0, 0), 1.5 / S).astype(np.float32)[..., None] / 255
+        else:
+            alpha = local_alpha(th, en_c, mask, v)
+            if compose == "synth":
+                up = lambda m_: (cv2.resize(m_, (Wd, H), interpolation=cv2.INTER_LINEAR) > 127) if m_ is not None else None
+                filled, hole, letter = synth_holes(out, en_c, alpha, up(wm), up(swm))
+                out = (out * (1 - hole[..., None]) + filled * hole[..., None]).astype(np.uint8)
+                # elsewhere the English page only brings its lettering; the rest stays source print
+                letter = cv2.GaussianBlur(letter.astype(np.float32), (0, 0), 1.0)
+                alpha = alpha * np.maximum(letter, 0) * (1 - hole) if os.environ.get("SY_ONLYLET", "1") == "1" else alpha * (1 - hole)
+            alpha = alpha[..., None]
         out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
         full = np.maximum(full, mask)
     if debug is not None:
@@ -811,9 +1041,11 @@ class EnglishWords:
     returns {path: [Latin-script line boxes in EN px, with rotation r]}, or None if Lens failed.
     """
 
-    def __init__(self, paths, scale=2):
+    def __init__(self, paths, scale=2, script=LATIN):
         import tempfile
         self.scale = scale
+        self.script = script
+        self.found = None
         self.dir = tempfile.TemporaryDirectory(prefix="mt_words_")
         self.ups = {}
         for i, p in enumerate(paths):
@@ -825,6 +1057,12 @@ class EnglishWords:
                                      stderr=subprocess.PIPE, text=True, cwd=LENS.parent)
 
     def result(self):
+        if self.found is not None:
+            return self.found or None
+        self.found = self._result() or {}
+        return self.found or None
+
+    def _result(self):
         _, err = self.proc.communicate()
         try:
             if self.proc.returncode != 0:
@@ -837,8 +1075,43 @@ class EnglishWords:
             self.dir.cleanup()
         sc = self.scale
         return {self.ups[up]: [{"text": t["text"], "x": t["x"] / sc, "y": t["y"] / sc, "w": t["w"] / sc,
-                                "h": t["h"] / sc, "r": t.get("r", 0)} for t in segs if LATIN.search(t["text"])]
+                                "h": t["h"] / sc, "r": t.get("r", 0)} for t in segs if self.script.search(t["text"])]
                 for up, segs in data.items()}
+
+
+END_PLATE = re.compile(r"to be continued|next chapter|continued|final chapter|the end", re.I)
+# the source edition's own end line ("À suivre !"), which the English plate used to cover
+SRC_END = re.compile(r"suivre|continuar|continua|fortsetzung|ติดตาม|bersambung|продолжение|còn tiếp", re.I)
+
+
+
+def end_plate(en, segs):
+    """EN-px rects of the end-of-chapter plate ("To be continued!") on an English last page.
+
+    MANGA Plus adds it to the English page only; where it sits and how it looks varies by series,
+    so it is found by its text: the Lens line plus the dark plate behind it.
+    """
+    g = cv2.cvtColor(en, cv2.COLOR_BGR2GRAY)
+    n, lab = cv2.connectedComponents((g < 70).astype(np.uint8))
+    out = []
+    for sg in segs:
+        if not END_PLATE.search(sg["text"]):
+            continue
+        x, y, w, h = (int(round(sg[k])) for k in ("x", "y", "w", "h"))
+        th_ = max(h, 8)
+        x0, y0 = max(0, x - 2 * th_), max(0, y - th_)
+        x1, y1 = min(g.shape[1], x + w + 2 * th_), min(g.shape[0], y + h + th_)
+        ids = np.unique(lab[y:y + h, x:x + w])
+        ids = ids[ids > 0]
+        reg = np.isin(lab[y0:y1, x0:x1], ids)
+        bx0, by0, bx1, by1 = x, y, x + w, y + h
+        if reg.any():
+            ys, xs = np.nonzero(reg)
+            bx0, by0 = min(bx0, x0 + xs.min()), min(by0, y0 + ys.min())
+            bx1, by1 = max(bx1, x0 + xs.max() + 1), max(by1, y0 + ys.max() + 1)
+        pad = max(4, th_ // 3)  # the plate's white rim
+        out.append((bx0 - pad, by0 - pad, bx1 - bx0 + 2 * pad, by1 - by0 + 2 * pad))
+    return out
 
 
 def norm_text(s):
@@ -971,6 +1244,9 @@ def main(argv=None):
                          "(panels the Thai edition re-composed then get masked whole)")
     ap.add_argument("--no-tone", action="store_true",
                     help="don't match each patch's brightness to the Thai print around it")
+    ap.add_argument("--no-rebuild", action="store_true",
+                    help="paste the whole lettering mask from the English page (old behaviour) instead of "
+                         "only its letters, with the source's own lettering rebuilt from its print")
     ap.add_argument("--no-curve", action="store_true",
                     help="don't map the pasted English greys to the source print (a curve learned "
                          "from art both editions share; upscaled lines stay grey and thin without it)")
@@ -1031,7 +1307,10 @@ def main(argv=None):
     # A Latin-script source can't be told from English by script: read its own lines once, to
     # recognise them later on the output
     latin_src = a.src_lang != "th"
-    src_lines = EnglishWords([th_pages[k] for k in sorted(prep)], scale=1) if latin_src and not a.no_lens else None
+    # Every source page is read too: its own lines join the lettering mask, so letters too faint
+    # to differ much from the English page (small sound effects on screentone) still go
+    src_lines = (EnglishWords([th_pages[k] for k in sorted(prep)], scale=1, script=LATIN if latin_src else THAI)
+                 if not a.no_lens else None)
 
     samples = [black_samples(a, en, Ws) for k in sorted(prep) for _, en, Wf, Ws, S, a in prep[k]]
     if a.no_black_fix:
@@ -1085,7 +1364,17 @@ def main(argv=None):
         if found is not None:
             words = {i: found.get(en_pages[i], []) for i in used}
             print(f"lens words: {sum(len(v) for v in words.values())} English line(s) on {len(used)} page(s)")
+    plates = {}
+    last = len(en_pages) - 1
+    if words and last in words:
+        plates[last] = end_plate(en_feats[last].img, words[last])
+        words[last] = [w for w in words[last] if not END_PLATE.search(w["text"])]
+        if plates[last]:
+            print(f"end plate: {len(plates[last])} on English page {last:03d}, left out")
 
+    src_found = (src_lines.result() or {}) if src_lines is not None else {}
+    if src_lines is not None:
+        print(f"lens source lines: {sum(len(v) for v in src_found.values())} on {len(src_found)} page(s)")
     clip_num = clip_den = 0
     for k, p in enumerate(th_pages):
         th = th_feats[k].img
@@ -1093,15 +1382,27 @@ def main(argv=None):
         dbg = out / f"debug_{k:03d}.jpg" if a.debug else None
         full = None
         if k in prep:
+            # where the source prints its own end line ("À suivre !"), the English plate covers it
+            src_end = any(SRC_END.search(sg["text"]) for sg in src_found.get(th_pages[k], []))
+            if src_end and any(plates.get(i) for i, *_ in prep[k]):
+                print(f"end plate: page {k:03d} has the source's own end line, English plate kept over it")
             items = []
             for i, en, Wf, Ws, S, asc in prep[k]:
                 en_sr = sr_pages[i].result() if i in sr_pages else None
                 items.append((en, en_sr, Wf, Ws, S, cv2.LUT(asc, lut)))
+            if os.environ.get("MT_DUMP"):  # dev: save one page's compositing inputs
+                import pickle
+                with open(Path(os.environ["MT_DUMP"]) / f"page_{k:03d}.pkl", "wb") as fh:
+                    pickle.dump((th_l, items, [words[i] for i, *_ in prep[k]] if words else None,
+                                 regular, th_pages[k].name, src_found.get(th_pages[k], []),
+                                 [plates.get(i) for i, *_ in prep[k]]), fh)
             res, en_all, en_valid, full, lstats, sregions = transplant_page(
                 th_l, items, dbg, local=not a.no_local_align,
                 stray=not a.no_stray, page=k,
                 words=[words[i] for i, *_ in prep[k]] if words else None,
-                sr_everywhere=regular, tone=regular and not a.no_tone, curve=not a.no_curve)
+                sr_everywhere=regular, tone=regular and not a.no_tone, curve=not a.no_curve,
+                src_words=None if a.no_words else src_found.get(th_pages[k]),
+                exclude=[None if src_end else plates.get(i) for i, *_ in prep[k]], rebuild=not a.no_rebuild)
             if lstats:
                 shift = max(s for s, _, _ in lstats)
                 ku, tt = sum(u for _, u, _ in lstats), sum(t for _, _, t in lstats)
@@ -1132,13 +1433,12 @@ def main(argv=None):
     if not a.no_lens and results:
         files = {str(out / f"{k:03d}.png"): k for k in results}
         latin = None
-        if src_lines is not None:
-            found = src_lines.result() or {}
+        if latin_src and src_lines is not None:
+            found = src_found
             latin = {}
             for f, k in files.items():
                 en_blob = "|".join(norm_text(w["text"]) for i, *_ in prep[k] for w in (words or {}).get(i, []))
                 latin[f] = (found.get(th_pages[k], []), en_blob)
-            print(f"lens source lines: {sum(len(v) for v in found.values())} on {len(found)} page(s)")
         residue = lens_residue(list(files), latin)
         if latin is not None:
             for f in residue:
