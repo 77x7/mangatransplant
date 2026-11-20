@@ -1035,6 +1035,7 @@ DN_SHARP = float(os.environ.get("DN_SHARP", 0.9))  # donor fine detail vs the so
 DN_CORR = float(os.environ.get("DN_CORR", 0.85))   # donor/source fine-detail correlation: the same print
 DN_TOL = float(os.environ.get("DN_TOL", 22))       # 2 px blurred grey gap to the English art a donor may show
 DN_CONS = float(os.environ.get("DN_CONS", 70))     # ... and when two other editions agree with it (the English odd one out)
+DN_SHARP_EDS_MIN = int(os.environ.get("DN_SHARP_EDS_MIN", 3))  # sharp editions above which soft ones are not aligned as voters
 
 
 class Donors:
@@ -1066,7 +1067,7 @@ class Donors:
         def one(e):
             pages, sh = self.eds[e], self.sharp[e]
             sharp_eds = sum(len(x) >= 2 and max(x) >= DN_SHARP - 0.03 for x in self.sharp)
-            if len(sh) >= 2 and max(sh) < DN_SHARP - 0.03 and sharp_eds >= 3:
+            if len(sh) >= 2 and max(sh) < DN_SHARP - 0.03 and sharp_eds >= DN_SHARP_EDS_MIN:
                 # a softer print than the source is only a voter (see donor_usable); with three
                 # sharp editions those vote among themselves, so it is not aligned at all
                 return None
@@ -1091,13 +1092,19 @@ class Donors:
             don = cv2.imread(str(best[0]), cv2.IMREAD_GRAYSCALE)
             w = cv2.warpPerspective(don, best[1], (W, H), flags=cv2.INTER_CUBIC, borderValue=0)
             valid = cv2.warpPerspective(np.ones_like(don), best[1], (W, H), flags=cv2.INTER_NEAREST) > 0
+            # a known-soft edition only votes (3 px blur): ECC at half resolution is enough for it
+            f = 0.5 if len(sh) >= 2 and max(sh) < DN_SHARP - 0.03 else 1.0
             try:
                 warp = np.eye(3, dtype=np.float32)
-                _, warp = cv2.findTransformECC(cv2.GaussianBlur(src_g, (0, 0), 2).astype(np.float32),
-                                               cv2.GaussianBlur(w, (0, 0), 2).astype(np.float32), warp,
+                rs = (lambda a: cv2.resize(a, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)) if f < 1 else (lambda a: a)
+                _, warp = cv2.findTransformECC(rs(cv2.GaussianBlur(src_g, (0, 0), 2)).astype(np.float32),
+                                               rs(cv2.GaussianBlur(w, (0, 0), 2)).astype(np.float32), warp,
                                                cv2.MOTION_HOMOGRAPHY,
                                                (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-5),
-                                               valid.astype(np.uint8), 5)
+                                               rs(valid.astype(np.uint8)), 5)
+                if f < 1:
+                    S_ = np.diag([f, f, 1]).astype(np.float32)
+                    warp = np.linalg.inv(S_) @ warp @ S_
                 w = cv2.warpPerspective(w, warp, (W, H), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP, borderValue=0)
                 valid = cv2.warpPerspective(valid.astype(np.uint8), warp, (W, H),
                                             flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
