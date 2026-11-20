@@ -814,6 +814,8 @@ SY_GUIDE = float(os.environ.get("SY_GUIDE", 4))    # weight of matching the Engl
 SY_PLAIN = float(os.environ.get("SY_PLAIN", 14))  # grey std below which the English page is plain paper/black
 SY_CHECK = float(os.environ.get("SY_CHECK", 2.5)) # full-res px blur when checking a rebuilt area against the English art
 SY_FALLBACK = float(os.environ.get("SY_FALLBACK", 18))  # mean blurred grey gap above which the English page is used
+SY_FAKE = float(os.environ.get("SY_FAKE", 7.5))  # false strokes (blurred gradient over the English page's, beyond
+#                                                 # what the print round the hole shows) above which too
 SY_PAPER = float(os.environ.get("SY_PAPER", 0.7))  # source paper share round a hole above which it sits on paper
 SY_FLAT = float(os.environ.get("SY_FLAT", 0.25))  # share of grey pixels below which an English area is flat
 SY_TEX = float(os.environ.get("SY_TEX", 0.35))  # share of grey pixels round a pixel that means screentone
@@ -1133,6 +1135,10 @@ def donor_usable(don, eg, target, tg):
     db, eb, sb = (cv2.GaussianBlur(x, (0, 0), 2) for x in (d, eg, tg))
     ok = cv2.erode((np.abs(db - eb) < DN_TOL).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
     own = ((np.abs(db - sb) > 30) & (np.abs(db - eb) > 30)).astype(np.uint8)
+    # a logo's soft white glow fades the art under it by less than that: a donor lighter than both
+    # other editions over a wider blur is its own lettering too
+    d4, e4, s4 = (cv2.GaussianBlur(x, (0, 0), 4) for x in (d, eg, tg))
+    own |= ((d4 - np.maximum(e4, s4)) > 12).astype(np.uint8)
     own = cv2.dilate(cv2.morphologyEx(own, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)),
                      cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))) > 0
     # on paper the donor must be paper too: the faint grey fringe of its own lettering (a few grey
@@ -1278,6 +1284,9 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     # (hatching or lines the source squares can't continue) the English page is pasted instead
     fb = cv2.GaussianBlur(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), SY_CHECK)
     ebb = cv2.GaussianBlur(eg, (0, 0), SY_CHECK)
+    tb_ = cv2.GaussianBlur(tg, (0, 0), SY_CHECK)
+    gfb, gebb, gtb = (np.hypot(cv2.Sobel(a_, cv2.CV_32F, 1, 0), cv2.Sobel(a_, cv2.CV_32F, 0, 1)) for a_ in (fb, ebb, tb_))
+    hole0 = hole.copy()
     n2, lab2, st2, _ = cv2.connectedComponentsWithStats(hole.astype(np.uint8))
     for c in range(1, n2):
         x, y, w, h, _ = st2[c]
@@ -1286,9 +1295,19 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
         # the two prints' tone levels differ a little (that is what the rebuild fixes), so only the
         # structure left after removing the area's overall offset counts
         dd = (fb[sl2] - ebb[sl2])[comp]
+        # lines the rebuild drew that the English art doesn't have (speed-line pieces copied into a
+        # dot bubble): gradient of the blurred fill above the English page's
+        fake = float(np.maximum(gfb[sl2] - gebb[sl2], 0)[comp].mean())
+        # the same excess measured on clean print round the hole: what this print normally shows
+        # over the softer English page (stipple keeps grain at this blur, a dot screen doesn't)
+        y0r, y1r, x0r, x1r = max(0, y - 30), min(H, y + h + 30), max(0, x - 30), min(W, x + w + 30)
+        cm = np.zeros((y1r - y0r, x1r - x0r), np.uint8)
+        cm[y - y0r:y - y0r + h, x - x0r:x - x0r + w] = comp
+        ringm = (cv2.dilate(cm, np.ones((41, 41), np.uint8)) > 0) & ~(forbid | hole0)[y0r:y1r, x0r:x1r]
+        base = float(np.maximum(gtb[y0r:y1r, x0r:x1r] - gebb[y0r:y1r, x0r:x1r], 0)[ringm].mean()) if ringm.sum() > 200 else fake
         if os.environ.get("MT_FBDBG"):
-            print(f"fallback: comp at {x},{y} {w}x{h} px {int(comp.sum())} drift {np.abs(dd - np.median(dd)).mean():.1f}", flush=True)
-        if np.abs(dd - np.median(dd)).mean() > SY_FALLBACK:
+            print(f"fallback: comp at {x},{y} {w}x{h} px {int(comp.sum())} drift {np.abs(dd - np.median(dd)).mean():.1f} fake {fake:.2f} base {base:.2f}", flush=True)
+        if np.abs(dd - np.median(dd)).mean() > SY_FALLBACK or fake - base > SY_FAKE:
             hole[sl2][comp] = False
             flat_letter[sl2][comp] = True
             out[sl2][comp] = th[sl2][comp]
