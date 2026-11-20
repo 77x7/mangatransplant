@@ -831,6 +831,12 @@ SY_LOCK_TOL = float(os.environ.get("SY_LOCK_TOL", 0.3))  # px a donor offset may
 SY_LOCK_GUARD = float(os.environ.get("SY_LOCK_GUARD", 30))  # blurred grey gap to the English art where the
 #                                                           # locked fill gives way to the plain rebuild
 SL_R = 24  # px: longest screen period looked for
+# guided inpainting network (ginp.py) that fills holes from the English page's shapes and the print
+# round the hole; "" turns it off. It ranks above the dot-grid lock and the patch rebuild on the
+# held-out benchmark, so it fills first and they only get the holes it fails the checks on
+SY_MODEL = os.environ.get("SY_MODEL", str(Path(__file__).resolve().parent / "models" / "ginp.pt"))
+SY_MODEL_TONE = float(os.environ.get("SY_MODEL_TONE", 3))  # full-res px blur of the model's tone correction
+SY_MODEL_PAD = int(os.environ.get("SY_MODEL_PAD", 96))  # full-res px of print round a hole the model sees
 
 
 def _masked_acorr(x, m):
@@ -1148,6 +1154,123 @@ def donor_usable(don, eg, target, tg):
     return target & ok & ~own & ~(paper & ink)
 
 
+_GINP = {}
+CAPTURE = None  # a list to collect synth_holes' real holes with donor truth (benchmarks only)
+
+
+def ginp_model():
+    """The guided inpainter on the best device, or None (no weights, no torch)."""
+    if not SY_MODEL or not os.path.exists(SY_MODEL):
+        return None
+    if SY_MODEL not in _GINP:
+        try:
+            import torch
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from ginp import GInp
+        except ImportError as e:
+            print(f"rebuild model off: {e}", flush=True)
+            _GINP[SY_MODEL] = None
+            return None
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        ck = torch.load(SY_MODEL, map_location=dev, weights_only=True)
+        G = GInp(**ck["cfg"]).to(dev).eval()
+        G.load_state_dict(ck["sd"])
+        _GINP[SY_MODEL] = (torch, G, dev)
+    return _GINP[SY_MODEL]
+
+
+def model_fill(tg, eg, hole, pad=SY_MODEL_PAD):
+    """Grey source page with `hole` filled by the guided inpainter, one crop per group of holes;
+    None without the model."""
+    m = ginp_model()
+    if m is None:
+        return None
+    torch, G, dev = m
+    out = tg.copy()
+    H, W = hole.shape
+    n, lab, st, _ = cv2.connectedComponentsWithStats(cv2.dilate(hole.astype(np.uint8), np.ones((49, 49), np.uint8)))
+    t = lambda a: torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32)).to(dev)[None, None]
+    for c in range(1, n):
+        x, y, w, h, _ = st[c]
+        y0, x0 = max(0, y - pad), max(0, x - pad)
+        y1, x1 = min(H, y + h + pad), min(W, x + w + pad)
+        # sizes the network can halve twice
+        y1, x1 = y0 + (y1 - y0) // 4 * 4, x0 + (x1 - x0) // 4 * 4
+        sl = np.s_[y0:y1, x0:x1]
+        hm = hole[sl] & (lab[sl] == c)
+        if not hm.any():
+            continue
+        with torch.no_grad():
+            p = G(t(eg[sl]) / 255, t(tg[sl]) / 255, t(hm))[0, 0].float().cpu().numpy() * 255
+        # the network's grey level drifts a little: move its low frequencies onto the English
+        # page's (blurred offset spread over the hole only); the fine detail stays the network's
+        hf = hm.astype(np.float32)
+        num = cv2.GaussianBlur((eg[sl] - p) * hf, (0, 0), SY_MODEL_TONE)
+        den = cv2.GaussianBlur(hf, (0, 0), SY_MODEL_TONE)
+        p = p + num / np.maximum(den, 1e-3)
+        out[sl][hm] = p[hm].round().clip(0, 255)
+    return out
+
+
+def rebuild_ok(fill_g, eg, tg, hole, avoid):
+    """Hole pixels whose connected area passes both rebuild checks: at 2.5 px blur the fill still
+    shows the English art's structure (drift), and it draws no lines the English art lacks beyond
+    what this print shows over the English page on clean print round the hole (`avoid`: not clean)."""
+    H, W = hole.shape
+    fb = cv2.GaussianBlur(fill_g.astype(np.float32), (0, 0), SY_CHECK)
+    ebb = cv2.GaussianBlur(eg, (0, 0), SY_CHECK)
+    tb_ = cv2.GaussianBlur(tg, (0, 0), SY_CHECK)
+    gfb, gebb, gtb = (np.hypot(cv2.Sobel(a_, cv2.CV_32F, 1, 0), cv2.Sobel(a_, cv2.CV_32F, 0, 1)) for a_ in (fb, ebb, tb_))
+    ok = np.zeros((H, W), bool)
+    n2, lab2, st2, _ = cv2.connectedComponentsWithStats(hole.astype(np.uint8))
+    for c in range(1, n2):
+        x, y, w, h, _ = st2[c]
+        sl2 = np.s_[y:y + h, x:x + w]
+        comp = lab2[sl2] == c
+        # the two prints' tone levels differ a little (that is what the rebuild fixes), so only the
+        # structure left after removing the area's overall offset counts
+        dd = (fb[sl2] - ebb[sl2])[comp]
+        drift = float(np.abs(dd - np.median(dd)).mean())
+        # lines the fill drew that the English art doesn't have (speed-line pieces copied into a
+        # dot bubble): gradient of the blurred fill above the English page's
+        fake = float(np.maximum(gfb[sl2] - gebb[sl2], 0)[comp].mean())
+        # the same excess measured on clean print round the hole: what this print normally shows
+        # over the softer English page (stipple keeps grain at this blur, a dot screen doesn't)
+        y0r, y1r, x0r, x1r = max(0, y - 30), min(H, y + h + 30), max(0, x - 30), min(W, x + w + 30)
+        cm = np.zeros((y1r - y0r, x1r - x0r), np.uint8)
+        cm[y - y0r:y - y0r + h, x - x0r:x - x0r + w] = comp
+        ringm = (cv2.dilate(cm, np.ones((41, 41), np.uint8)) > 0) & ~avoid[y0r:y1r, x0r:x1r]
+        base = float(np.maximum(gtb[y0r:y1r, x0r:x1r] - gebb[y0r:y1r, x0r:x1r], 0)[ringm].mean()) if ringm.sum() > 200 else fake
+        if os.environ.get("MT_FBDBG"):
+            print(f"check: comp at {x},{y} {w}x{h} px {int(comp.sum())} drift {drift:.1f} fake {fake:.2f} base {base:.2f}", flush=True)
+        if drift <= SY_FALLBACK and fake - base <= SY_FAKE:
+            ok[sl2][comp] = True
+    return ok
+
+
+def fill_tiers(th, tg, eg, hole, forbid, ink=None, use_model=True):
+    """Rebuild `hole` by preference, best first by the real-hole benchmark (bench_real: holes where
+    a donor edition shows the real print): the model, then the dot-grid lock / patch rebuild; each
+    must pass the rebuild checks. Returns (filled image, hole
+    pixels no fill passed for, which get the English page)."""
+    avoid = forbid | hole
+    out = th.copy()
+    pf, _ = fill_patches(th, tg, eg, hole, forbid)
+    if SY_LOCK:
+        pf = lock_screens(th, tg, eg, hole, forbid, pf, ink)
+    pg = cv2.cvtColor(pf, cv2.COLOR_BGR2GRAY)
+    okp = rebuild_ok(pg, eg, tg, hole, avoid)
+    use_p = okp.copy()
+    okm = np.zeros_like(hole)
+    mf = model_fill(tg, eg, hole) if use_model else None
+    if mf is not None:
+        okm = rebuild_ok(mf, eg, tg, hole, avoid)
+        out[okm] = cv2.cvtColor(mf.clip(0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)[okm]
+        use_p &= ~okm
+    out[use_p] = pf[use_p]
+    return out, hole & ~use_p & ~okm
+
+
 def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     """Where the source has its own lettering and the English page shows art, rebuild that art
     from the source print itself instead of pasting the softer upscaled English pixels.
@@ -1261,6 +1384,9 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
             th[u] = cv2.cvtColor(dm, cv2.COLOR_GRAY2BGR)[u]
             donor |= u
         if donor.any():
+            if CAPTURE is not None:  # benchmarks: real holes with real print (the donor) as truth
+                CAPTURE.append(dict(tg=tg.copy(), eg=eg.copy(), hole=hole.copy(), forbid=forbid.copy(),
+                                    donor=donor.copy(), truth=cv2.cvtColor(th, cv2.COLOR_BGR2GRAY)))
             tg = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY).astype(np.float32)
             hole &= ~donor
             letter &= ~donor
@@ -1275,42 +1401,15 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     if not hole.any():
         whole = donor.astype(np.float32)
         return th.copy(), np.maximum(cv2.GaussianBlur(whole, (0, 0), 1.0), whole), flat_letter
-    out, _ = fill_patches(th, tg, eg, hole, forbid)
-    if SY_LOCK:
-        grow = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_GROW + 1,) * 2)
-        ink = (cv2.dilate(sink, grow) > 0) | (cv2.dilate(flat_letter.astype(np.uint8), grow) > 0)
-        out = lock_screens(th, tg, eg, hole, forbid, out, ink if os.environ.get("SY_LOCK_INK", "1") == "1" else None)
-    # a rebuilt area must still look like the English art there at low detail; where it doesn't
-    # (hatching or lines the source squares can't continue) the English page is pasted instead
-    fb = cv2.GaussianBlur(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), SY_CHECK)
-    ebb = cv2.GaussianBlur(eg, (0, 0), SY_CHECK)
-    tb_ = cv2.GaussianBlur(tg, (0, 0), SY_CHECK)
-    gfb, gebb, gtb = (np.hypot(cv2.Sobel(a_, cv2.CV_32F, 1, 0), cv2.Sobel(a_, cv2.CV_32F, 0, 1)) for a_ in (fb, ebb, tb_))
-    hole0 = hole.copy()
-    n2, lab2, st2, _ = cv2.connectedComponentsWithStats(hole.astype(np.uint8))
-    for c in range(1, n2):
-        x, y, w, h, _ = st2[c]
-        sl2 = np.s_[y:y + h, x:x + w]
-        comp = lab2[sl2] == c
-        # the two prints' tone levels differ a little (that is what the rebuild fixes), so only the
-        # structure left after removing the area's overall offset counts
-        dd = (fb[sl2] - ebb[sl2])[comp]
-        # lines the rebuild drew that the English art doesn't have (speed-line pieces copied into a
-        # dot bubble): gradient of the blurred fill above the English page's
-        fake = float(np.maximum(gfb[sl2] - gebb[sl2], 0)[comp].mean())
-        # the same excess measured on clean print round the hole: what this print normally shows
-        # over the softer English page (stipple keeps grain at this blur, a dot screen doesn't)
-        y0r, y1r, x0r, x1r = max(0, y - 30), min(H, y + h + 30), max(0, x - 30), min(W, x + w + 30)
-        cm = np.zeros((y1r - y0r, x1r - x0r), np.uint8)
-        cm[y - y0r:y - y0r + h, x - x0r:x - x0r + w] = comp
-        ringm = (cv2.dilate(cm, np.ones((41, 41), np.uint8)) > 0) & ~(forbid | hole0)[y0r:y1r, x0r:x1r]
-        base = float(np.maximum(gtb[y0r:y1r, x0r:x1r] - gebb[y0r:y1r, x0r:x1r], 0)[ringm].mean()) if ringm.sum() > 200 else fake
-        if os.environ.get("MT_FBDBG"):
-            print(f"fallback: comp at {x},{y} {w}x{h} px {int(comp.sum())} drift {np.abs(dd - np.median(dd)).mean():.1f} fake {fake:.2f} base {base:.2f}", flush=True)
-        if np.abs(dd - np.median(dd)).mean() > SY_FALLBACK or fake - base > SY_FAKE:
-            hole[sl2][comp] = False
-            flat_letter[sl2][comp] = True
-            out[sl2][comp] = th[sl2][comp]
+    # preference per hole, best first by the held-out benchmark: donor art (above), the model, the
+    # dot-grid lock / patch rebuild, the English page. Each fill must pass the rebuild checks
+    grow = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_GROW + 1,) * 2)
+    ink = (cv2.dilate(sink, grow) > 0) | (cv2.dilate(flat_letter.astype(np.uint8), grow) > 0)
+    out, bad = fill_tiers(th, tg, eg, hole, forbid, ink if os.environ.get("SY_LOCK_INK", "1") == "1" else None)
+    # no fill looks like the English art there (hatching or lines the source squares can't
+    # continue): the English page is pasted instead
+    hole &= ~bad
+    flat_letter = flat_letter | bad
     hole |= donor
     soft = cv2.GaussianBlur(hole.astype(np.float32), (0, 0), 1.0)
     return out, np.maximum(soft, hole.astype(np.float32)), flat_letter
