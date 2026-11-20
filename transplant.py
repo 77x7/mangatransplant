@@ -1034,6 +1034,7 @@ def lock_screens(th, tg, eg, hole, forbid, plain, ink=None, pad=200):
 DN_SHARP = float(os.environ.get("DN_SHARP", 0.9))  # donor fine detail vs the source's, below which it is too soft
 DN_CORR = float(os.environ.get("DN_CORR", 0.85))   # donor/source fine-detail correlation: the same print
 DN_TOL = float(os.environ.get("DN_TOL", 22))       # 2 px blurred grey gap to the English art a donor may show
+DN_CONS = float(os.environ.get("DN_CONS", 70))     # ... and when two other editions agree with it (the English odd one out)
 
 
 class Donors:
@@ -1064,8 +1065,11 @@ class Donors:
 
         def one(e):
             pages, sh = self.eds[e], self.sharp[e]
-            if len(sh) >= 2 and max(sh) < DN_SHARP - 0.03:
-                return None  # a softer print than the source: never used, so not aligned either
+            sharp_eds = sum(len(x) >= 2 and max(x) >= DN_SHARP - 0.03 for x in self.sharp)
+            if len(sh) >= 2 and max(sh) < DN_SHARP - 0.03 and sharp_eds >= 3:
+                # a softer print than the source is only a voter (see donor_usable); with three
+                # sharp editions those vote among themselves, so it is not aligned at all
+                return None
             bf = cv2.BFMatcher()
             best = None
             for i in sorted(range(len(pages)), key=lambda i: abs(i - k))[:6]:
@@ -1133,7 +1137,7 @@ def donor_quality(don, tg, mask):
     return float(hf(a) / max(hf(b), 1e-3)), float(np.corrcoef(ha[same], hb[same])[0, 1])
 
 
-def donor_usable(don, eg, target, tg):
+def donor_usable(don, eg, target, tg, voters=()):
     """Target pixels where the donor shows the art the English page shows (2 px blur, agreeing over
     7x7 so a letter's antialiased edge doesn't pass), away from the donor's own lettering: where
     it differs from both the source and the English page, grown by its outline's width."""
@@ -1151,10 +1155,22 @@ def donor_usable(don, eg, target, tg):
     # levels on a 2 px blur) would otherwise come along as specks
     paper = cv2.GaussianBlur(eg, (0, 0), 1.5) > 235
     ink = cv2.dilate((d < 225).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-    return target & ok & ~own & ~(paper & ink)
+    use = ok & ~own
+    if len(voters) >= 2:
+        # where the English page is the odd one out (a removed credit's ghost, a retouch) and two
+        # other editions show what this donor shows (3 px blur), the donor's print is the art:
+        # every edition letters differently, so agreement is never their lettering. Not over English
+        # ink, which is its own lettering
+        d3 = cv2.GaussianBlur(d, (0, 0), 3)
+        agree = sum(((np.abs(d3 - cv2.GaussianBlur(v.astype(np.float32), (0, 0), 3)) < DN_TOL) & vv).astype(np.uint8)
+                    for v, vv in voters)
+        cons = (agree >= 2) & (np.abs(db - eb) < DN_CONS)
+        use |= cv2.erode(cons.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    return target & use & ~(paper & ink)
 
 
 _GINP = {}
+LAST_TIERS = {}  # the last fill_tiers call's masks per tier (debug maps)
 CAPTURE = None  # a list to collect synth_holes' real holes with donor truth (benchmarks only)
 
 
@@ -1268,6 +1284,7 @@ def fill_tiers(th, tg, eg, hole, forbid, ink=None, use_model=True):
         out[okm] = cv2.cvtColor(mf.clip(0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)[okm]
         use_p &= ~okm
     out[use_p] = pf[use_p]
+    LAST_TIERS.update(model=okm, patch=use_p)
     return out, hole & ~use_p & ~okm
 
 
@@ -1373,14 +1390,17 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
         # its own lettering: only art with grey or texture is taken
         target &= cv2.boxFilter((eg > 235).astype(np.float32), -1, (15, 15)) < 0.85
         shared = ~(cv2.dilate((alpha > 0.02).astype(np.uint8), np.ones((15, 15), np.uint8)) > 0) & ~hole
-        good = []
+        good, same = [], []
         for dg, valid in donors:
             dm = donor_tone(dg, tg, valid & shared)
             sharp, corr = donor_quality(dm, tg, valid & shared)
-            if sharp >= DN_SHARP and corr >= DN_CORR:
-                good.append((sharp, dm, valid))
+            if corr >= DN_CORR:  # the same print, soft or not: it can vote
+                same.append((dm, valid))
+                if sharp >= DN_SHARP:
+                    good.append((sharp, dm, valid))
         for sharp, dm, valid in sorted(good, key=lambda t: -t[0]):
-            u = donor_usable(dm, eg, target, tg) & valid & ~donor
+            voters = [(v, vv) for v, vv in same if v is not dm]
+            u = donor_usable(dm, eg, target, tg, voters) & valid & ~donor
             th[u] = cv2.cvtColor(dm, cv2.COLOR_GRAY2BGR)[u]
             donor |= u
         if donor.any():
@@ -1410,6 +1430,13 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     # continue): the English page is pasted instead
     hole &= ~bad
     flat_letter = flat_letter | bad
+    if os.environ.get("MT_SRCMAP"):
+        # which tier wrote each pixel: donor cyan, model magenta, source squares yellow, English blue
+        sm = (th * 0.4).astype(np.uint8)
+        for msk, col in ((donor, (255, 255, 0)), (LAST_TIERS.get("model", donor & False), (255, 0, 255)),
+                         (LAST_TIERS.get("patch", donor & False), (0, 255, 255)), (bad, (255, 0, 0))):
+            sm[msk] = (sm[msk] * 0.4 + np.array(col) * 0.6).astype(np.uint8)
+        cv2.imwrite(os.environ["MT_SRCMAP"], sm)
     hole |= donor
     soft = cv2.GaussianBlur(hole.astype(np.float32), (0, 0), 1.0)
     return out, np.maximum(soft, hole.astype(np.float32)), flat_letter
