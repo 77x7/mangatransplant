@@ -1023,7 +1023,113 @@ def lock_screens(th, tg, eg, hole, forbid, plain, ink=None, pad=200):
     return out
 
 
-def synth_holes(th, en_c, alpha, words=None, src_words=None):
+DN_SHARP = float(os.environ.get("DN_SHARP", 0.9))  # donor fine detail vs the source's, below which it is too soft
+DN_CORR = float(os.environ.get("DN_CORR", 0.85))   # donor/source fine-detail correlation: the same print
+DN_TOL = float(os.environ.get("DN_TOL", 22))       # 2 px blurred grey gap to the English art a donor may show
+
+
+class Donors:
+    """Other-language editions of the source chapter: same master art, other lettering.
+
+    for_page(src_grey, k) finds each edition's page showing the source page (SIFT, homography,
+    then ECC on a 2 px blur) and returns [(donor grey warped onto the source, valid mask)].
+    """
+
+    def __init__(self, dirs):
+        self.sift = cv2.SIFT_create(4000)
+        self.eds = [list_pages(d) for d in dirs]
+        self.feat = {}
+
+    def _feat(self, p):
+        if p not in self.feat:
+            g = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+            small = cv2.resize(g, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+            self.feat[p] = self.sift.detectAndCompute(small, None)
+        return self.feat[p]
+
+    def for_page(self, src_g, k):
+        H, W = src_g.shape
+        ks, ds = self.sift.detectAndCompute(cv2.resize(src_g, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA), None)
+        if ds is None:
+            return []
+        bf = cv2.BFMatcher()
+        res = []
+        for pages in self.eds:
+            best = None
+            for i in sorted(range(len(pages)), key=lambda i: abs(i - k))[:6]:
+                kd, dd = self._feat(pages[i])
+                if dd is None:
+                    continue
+                m = [a for a, b in bf.knnMatch(dd, ds, k=2) if a.distance < 0.75 * b.distance]
+                if len(m) < 30:
+                    continue
+                p = np.float32([kd[a.queryIdx].pt for a in m]) * 2
+                q = np.float32([ks[a.trainIdx].pt for a in m]) * 2
+                Hm, inl = cv2.findHomography(p, q, cv2.RANSAC, 3.0)
+                if Hm is not None and (best is None or inl.sum() > best[2]):
+                    best = (pages[i], Hm, int(inl.sum()))
+                if best is not None and best[2] > 400:
+                    break
+            if best is None or best[2] < 60:
+                continue
+            don = cv2.imread(str(best[0]), cv2.IMREAD_GRAYSCALE)
+            w = cv2.warpPerspective(don, best[1], (W, H), flags=cv2.INTER_CUBIC, borderValue=0)
+            valid = cv2.warpPerspective(np.ones_like(don), best[1], (W, H), flags=cv2.INTER_NEAREST) > 0
+            try:
+                warp = np.eye(3, dtype=np.float32)
+                _, warp = cv2.findTransformECC(cv2.GaussianBlur(src_g, (0, 0), 2).astype(np.float32),
+                                               cv2.GaussianBlur(w, (0, 0), 2).astype(np.float32), warp,
+                                               cv2.MOTION_HOMOGRAPHY,
+                                               (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-5),
+                                               valid.astype(np.uint8), 5)
+                w = cv2.warpPerspective(w, warp, (W, H), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP, borderValue=0)
+                valid = cv2.warpPerspective(valid.astype(np.uint8), warp, (W, H),
+                                            flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
+            except cv2.error:
+                pass
+            res.append((w, cv2.erode(valid.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0))
+        return res
+
+
+def donor_tone(don, tg, mask):
+    """Donor greys mapped onto the source's by a monotone curve fitted on shared art."""
+    if mask.sum() < 1000:
+        return don
+    qs = np.linspace(1, 99, 16)
+    a = np.maximum.accumulate(np.percentile(don[mask], qs) + np.arange(16) * 1e-3)
+    return np.interp(don.astype(np.float32), a, np.percentile(tg[mask], qs)).clip(0, 255).astype(np.uint8)
+
+
+def donor_quality(don, tg, mask):
+    """(sharpness ratio, fine-detail correlation) of a donor against the source on shared art:
+    about (1, 0.95) for the same print at the same resolution."""
+    a, b = don.astype(np.float32), tg.astype(np.float32)
+    same = mask & (np.abs(cv2.GaussianBlur(a, (0, 0), 2) - cv2.GaussianBlur(b, (0, 0), 2)) < 15)
+    if same.sum() < 5000:
+        return 0.0, 0.0
+    ha, hb = a - cv2.GaussianBlur(a, (0, 0), 2), b - cv2.GaussianBlur(b, (0, 0), 2)
+    hf = lambda x: np.abs(x - cv2.GaussianBlur(x, (0, 0), 1.0))[same].mean()
+    return float(hf(a) / max(hf(b), 1e-3)), float(np.corrcoef(ha[same], hb[same])[0, 1])
+
+
+def donor_usable(don, eg, target, tg):
+    """Target pixels where the donor shows the art the English page shows (2 px blur, agreeing over
+    7x7 so a letter's antialiased edge doesn't pass), away from the donor's own lettering: where
+    it differs from both the source and the English page, grown by its outline's width."""
+    d = don.astype(np.float32)
+    db, eb, sb = (cv2.GaussianBlur(x, (0, 0), 2) for x in (d, eg, tg))
+    ok = cv2.erode((np.abs(db - eb) < DN_TOL).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    own = ((np.abs(db - sb) > 30) & (np.abs(db - eb) > 30)).astype(np.uint8)
+    own = cv2.dilate(cv2.morphologyEx(own, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)),
+                     cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))) > 0
+    # on paper the donor must be paper too: the faint grey fringe of its own lettering (a few grey
+    # levels on a 2 px blur) would otherwise come along as specks
+    paper = cv2.GaussianBlur(eg, (0, 0), 1.5) > 235
+    ink = cv2.dilate((d < 225).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    return target & ok & ~own & ~(paper & ink)
+
+
+def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     """Where the source has its own lettering and the English page shows art, rebuild that art
     from the source print itself instead of pasting the softer upscaled English pixels.
 
@@ -1064,6 +1170,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None):
         eink |= wl & words.astype(np.uint8)
     # each edition's letters with their outline; English wins where they meet
     letter = cv2.dilate(eink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_OUTLINE + 1,) * 2)) > 0
+    eletter = letter.copy()  # the English letters with their outline: never replaced by a donor
     sink &= (~letter).astype(np.uint8)
     hole = cv2.dilate(sink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_GROW + 1,) * 2)) > 0
     # whatever else differs inside the mask is the source's lettering too (an outlined glyph on dark
@@ -1114,6 +1221,30 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None):
     # it brings a piece of the glyph back)
     forbid = cv2.dilate(sink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_GROW + 1,) * 2)) > 0
     forbid |= alpha > 0.02
+    # other editions of the page (same master art, other lettering): wherever one shows the art the
+    # English page shows, its real full-res pixels replace both the rebuild and the English paste
+    donor = np.zeros((H, W), bool)
+    if donors:
+        th = th.copy()
+        target = (hole | letter) & ~eletter & (alpha > 0.05)
+        # plain paper (a bubble's inside) gains nothing from a donor and risks the faint ghost of
+        # its own lettering: only art with grey or texture is taken
+        target &= cv2.boxFilter((eg > 235).astype(np.float32), -1, (15, 15)) < 0.85
+        shared = ~(cv2.dilate((alpha > 0.02).astype(np.uint8), np.ones((15, 15), np.uint8)) > 0) & ~hole
+        good = []
+        for dg, valid in donors:
+            dm = donor_tone(dg, tg, valid & shared)
+            sharp, corr = donor_quality(dm, tg, valid & shared)
+            if sharp >= DN_SHARP and corr >= DN_CORR:
+                good.append((sharp, dm, valid))
+        for sharp, dm, valid in sorted(good, key=lambda t: -t[0]):
+            u = donor_usable(dm, eg, target, tg) & valid & ~donor
+            th[u] = cv2.cvtColor(dm, cv2.COLOR_GRAY2BGR)[u]
+            donor |= u
+        if donor.any():
+            tg = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            hole &= ~donor
+            letter &= ~donor
     flat_letter = letter
     if os.environ.get("MT_DBG"):
         dbg = th.copy()
@@ -1123,7 +1254,8 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None):
         dbg[rest] = (dbg[rest] * 0.6 + np.array([0, 200, 0]) * 0.4).astype(np.uint8)
         cv2.imwrite(os.environ["MT_DBG"], dbg)
     if not hole.any():
-        return th.copy(), np.zeros((H, W), np.float32), flat_letter
+        whole = donor.astype(np.float32)
+        return th.copy(), np.maximum(cv2.GaussianBlur(whole, (0, 0), 1.0), whole), flat_letter
     out, _ = fill_patches(th, tg, eg, hole, forbid)
     if SY_LOCK:
         grow = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_GROW + 1,) * 2)
@@ -1141,23 +1273,28 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None):
         # the two prints' tone levels differ a little (that is what the rebuild fixes), so only the
         # structure left after removing the area's overall offset counts
         dd = (fb[sl2] - ebb[sl2])[comp]
+        if os.environ.get("MT_FBDBG"):
+            print(f"fallback: comp at {x},{y} {w}x{h} px {int(comp.sum())} drift {np.abs(dd - np.median(dd)).mean():.1f}", flush=True)
         if np.abs(dd - np.median(dd)).mean() > SY_FALLBACK:
             hole[sl2][comp] = False
             flat_letter[sl2][comp] = True
             out[sl2][comp] = th[sl2][comp]
+    hole |= donor
     soft = cv2.GaussianBlur(hole.astype(np.float32), (0, 0), 1.0)
     return out, np.maximum(soft, hole.astype(np.float32)), flat_letter
 
 
 def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None, words=None,
-                    sr_everywhere=False, tone=True, curve=True, src_words=None, exclude=None, rebuild=True):
+                    sr_everywhere=False, tone=True, curve=True, src_words=None, exclude=None, rebuild=True,
+                    donors=None):
     """Composite the English lettering onto an already level-fixed Thai page.
 
     en_items: (en, en_sr, Wf, Ws, S, a) per English page, refined by main; en_sr is None without --sr.
     The mask always comes from the original English page, so it does not depend on --sr.
     With --sr, each mask region uses the super-resolved pixels only where the lettering sits on a
     flat background; textured art keeps the Lanczos pixels, which still have its screentone.
-    `page` is the output page number, used in the stray-glyph report.
+    `page` is the output page number, used in the stray-glyph report. `donors`: Donors.for_page
+    output (other editions of this page), for the art under the source's lettering.
     Returns (out, en_all, en_valid, mask, stats, sr_regions) with stats = [(max shift, tiles used,
     tiles)] and sr_regions = (regions using the model, regions) or None without --sr.
     """
@@ -1224,7 +1361,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             alpha = local_alpha(th, en_c, mask, v)
             if compose == "synth":
                 up = lambda m_: (cv2.resize(m_, (Wd, H), interpolation=cv2.INTER_LINEAR) > 127) if m_ is not None else None
-                filled, hole, letter = synth_holes(out, en_c, alpha, up(wm), up(swm))
+                filled, hole, letter = synth_holes(out, en_c, alpha, up(wm), up(swm), donors)
                 out = (out * (1 - hole[..., None]) + filled * hole[..., None]).astype(np.uint8)
                 # elsewhere the English page only brings its lettering; the rest stays source print
                 letter = cv2.GaussianBlur(letter.astype(np.float32), (0, 0), 1.0)
@@ -1471,6 +1608,9 @@ def main(argv=None):
     ap.add_argument("--no-stray", action="store_true",
                     help="don't extend the lettering mask to Thai glyphs that stick out beyond the "
                          "English text's area (a longer Thai line's last glyphs survive then)")
+    ap.add_argument("--donor", action="append", default=[], metavar="DIR",
+                    help="another language edition of the source chapter (repeatable): where it shows "
+                         "the art under the source's lettering, its full-res pixels are used there")
     ap.add_argument("--sr", metavar="MODEL",
                     help=f"super-resolve the English lettering with an anime model (default: off). "
                          f"Recommended: anime6b. One of {', '.join(MODELS)}, or a spandrel "
@@ -1509,6 +1649,9 @@ def main(argv=None):
     print(f"resolution gain: {scale:.2f}x")
 
     sr = SuperRes(a.sr) if a.sr else None
+    donors = Donors(a.donor) if a.donor and not a.no_rebuild else None
+    if donors:
+        print(f"donor editions: {len(a.donor)} ({', '.join(str(len(e)) for e in donors.eds)} pages)")
 
     results = {}
     prep = {}  # th page index -> [(en index, en, Wf, Ws, S, a)]
@@ -1617,7 +1760,8 @@ def main(argv=None):
                 words=[words[i] for i, *_ in prep[k]] if words else None,
                 sr_everywhere=regular, tone=regular and not a.no_tone, curve=not a.no_curve,
                 src_words=None if a.no_words else src_found.get(th_pages[k]),
-                exclude=[None if src_end else plates.get(i) for i, *_ in prep[k]], rebuild=not a.no_rebuild)
+                exclude=[None if src_end else plates.get(i) for i, *_ in prep[k]], rebuild=not a.no_rebuild,
+                donors=donors.for_page(cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), k) if donors else None)
             if lstats:
                 shift = max(s for s, _, _ in lstats)
                 ku, tt = sum(u for _, u, _ in lstats), sum(t for _, _, t in lstats)
