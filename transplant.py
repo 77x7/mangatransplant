@@ -974,10 +974,13 @@ def fill_patches(th, tg, eg, hole, forbid, lat=None, allow=None):
     return out, known & hole
 
 
-def lock_screens(th, tg, eg, hole, forbid, plain, pad=200):
+def lock_screens(th, tg, eg, hole, forbid, plain, ink=None, pad=200):
     """Rebuild holes in regular dot screens with the lattice-locked fill (donors in phase, from the
     hole's own tone region), keeping the plain rebuild `plain` wherever the locked result departs
-    from the English art (other art crossing the hole: a sleeve edge, a fold). Returns the image."""
+    from the English art (other art crossing the hole: a sleeve edge, a fold). `ink`: where the
+    source has lettering (its own ink and anything under English letters); the rest of the area
+    the English paste covers is still clean print here, since donors must also sit in the hole's
+    screen region and on its lattice (a bubble's dots between letters). Returns the image."""
     H, W = hole.shape
     out = plain.copy()
     n, lab, st, _ = cv2.connectedComponentsWithStats(
@@ -989,13 +992,10 @@ def lock_screens(th, tg, eg, hole, forbid, plain, pad=200):
         hc = hole[sl] & (lab[sl] == c)
         if hc.sum() < 30:
             continue
-        clean = ~(forbid[sl] | hole[sl])
-        ring = (cv2.dilate(hc.astype(np.uint8), np.ones((81, 81), np.uint8)) > 0) & clean
-        lat = screen_lattice(tg[sl], ring)
-        if lat is None:
-            continue
+        clean = ~((forbid[sl] if ink is None else ink[sl]) | hole[sl])
         # the hole's tone region: source tone (3 px blur, unclean pixels ignored) within 25 grey
-        # levels of the tone just round the hole, connected to it
+        # levels of the tone just round the hole, connected to it (a bubble's screen, not the speed
+        # lines past its outline)
         vis = clean.astype(np.float32)
         sb = cv2.GaussianBlur(tg[sl] * vis, (0, 0), 3) / np.maximum(cv2.GaussianBlur(vis, (0, 0), 3), 1e-3)
         r0 = (cv2.dilate(hc.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0) & clean
@@ -1004,7 +1004,14 @@ def lock_screens(th, tg, eg, hole, forbid, plain, pad=200):
         near = (np.abs(sb - np.median(sb[r0])) < 25) | hc
         nl, cl = cv2.connectedComponents(near.astype(np.uint8))
         allow = np.isin(cl, np.unique(cl[hc & (cl > 0)])) & clean
-        lk, fl = fill_patches(th[sl], tg[sl], eg[sl], hc, forbid[sl] | (hole[sl] & ~hc), lat, allow)
+        # the screen's lattice, read from that region near the hole
+        ring = (cv2.dilate(hc.astype(np.uint8), np.ones((81, 81), np.uint8)) > 0) & allow
+        lat = screen_lattice(tg[sl], ring)
+        if os.environ.get("MT_LOCKDBG"):
+            print(f"lock: hole at {x},{y} {w}x{h} px {int(hc.sum())} ring {int(ring.sum())} lattice {lat}", flush=True)
+        if lat is None:
+            continue
+        lk, fl = fill_patches(th[sl], tg[sl], eg[sl], hc, ~clean & ~hc, lat, allow)
         # where the locked fill's 2.5 px blur departs from the English art (after the overall tone
         # offset), the region limit kept out art the hole crosses: the plain rebuild stays there
         lb = cv2.GaussianBlur(cv2.cvtColor(lk, cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), 2.5)
@@ -1119,7 +1126,9 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None):
         return th.copy(), np.zeros((H, W), np.float32), flat_letter
     out, _ = fill_patches(th, tg, eg, hole, forbid)
     if SY_LOCK:
-        out = lock_screens(th, tg, eg, hole, forbid, out)
+        grow = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_GROW + 1,) * 2)
+        ink = (cv2.dilate(sink, grow) > 0) | (cv2.dilate(flat_letter.astype(np.uint8), grow) > 0)
+        out = lock_screens(th, tg, eg, hole, forbid, out, ink if os.environ.get("SY_LOCK_INK", "1") == "1" else None)
     # a rebuilt area must still look like the English art there at low detail; where it doesn't
     # (hatching or lines the source squares can't continue) the English page is pasted instead
     fb = cv2.GaussianBlur(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), SY_CHECK)
