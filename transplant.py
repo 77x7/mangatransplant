@@ -824,6 +824,198 @@ SY_GROW = int(os.environ.get("SY_GROW", 6))  # full-res px: hole reaches this fa
 SY_SIGMA = float(os.environ.get("SY_SIGMA", 2.0))    # full-res px: blur that turns dots into tone for the English guide
 
 
+SY_LOCK = os.environ.get("SY_LOCK", "1") == "1"  # lattice-locked rebuild of regular dot screens
+SY_LOCK_TOL = float(os.environ.get("SY_LOCK_TOL", 0.3))  # px a donor offset may miss a lattice vector by
+SY_LOCK_GUARD = float(os.environ.get("SY_LOCK_GUARD", 30))  # blurred grey gap to the English art where the
+#                                                           # locked fill gives way to the plain rebuild
+SL_R = 24  # px: longest screen period looked for
+
+
+def _masked_acorr(x, m):
+    """Masked normalised autocorrelation of x over mask m, centred (offset (0, 0) in the middle)."""
+    H, W = x.shape
+    sh = (2 * H, 2 * W)
+    xm = (x - x[m].mean()) * m
+    Fx, Fm = np.fft.rfft2(xm, sh), np.fft.rfft2(m.astype(np.float64), sh)
+    num = np.fft.irfft2(Fx * np.conj(Fx), sh)
+    den = np.fft.irfft2(Fm * np.conj(Fm), sh)
+    var = (xm ** 2).sum() / max(m.sum(), 1)
+    c = num / np.maximum(den, 1) / max(var, 1e-6)
+    c[den < 0.12 * m.sum()] = -1  # too few overlapping pairs
+    return np.fft.fftshift(c)
+
+
+def screen_lattice(x, m, N=512, sharp=12.0, min_corr=0.5, max_period=12.0):
+    """(a, b): sub-pixel lattice vectors (dy, dx) of a regular dot screen in x over mask m, or
+    None. The two strongest non-collinear spectral peaks are the reciprocal basis and the lattice
+    its inverse, reduced to the shortest basis; the masked autocorrelation must confirm it at a, b,
+    a+b and a-b (stipple and hatching do not)."""
+    if m.sum() < 300:
+        return None
+    x = x.astype(np.float64)
+    xm = (x - x[m].mean()) * m
+    w = np.outer(np.hanning(x.shape[0]), np.hanning(x.shape[1]))
+    F = np.abs(np.fft.fftshift(np.fft.fft2(xm * w, (N, N))))
+    f = (np.arange(N) - N // 2) / N
+    fy, fx = np.meshgrid(f, f, indexing='ij')
+    fr = np.hypot(fy, fx)
+    band = (fr > 1 / SL_R) & (fr < 0.5)
+    F[~band] = 0
+    floor = np.median(F[band])
+    F = F * (fy > 0) + F * ((fy == 0) & (fx > 0))  # half plane: each peak once
+    pk = []
+    for _ in range(6):
+        i = np.unravel_index(np.argmax(F), F.shape)
+        if F[i] < sharp * floor:
+            break
+        pk.append(np.array([fy[i], fx[i]]))
+        F[max(0, i[0] - 6):i[0] + 7, max(0, i[1] - 6):i[1] + 7] = 0
+    if len(pk) < 2:
+        return None
+    f1, f2 = pk[0], None
+    for v in pk[1:]:
+        if abs(f1 @ v) / (np.hypot(*f1) * np.hypot(*v)) < 0.85:
+            f2 = v
+            break
+    if f2 is None:
+        return None
+    L = np.linalg.inv(np.array([f1, f2]))
+    a, b = L[:, 0], L[:, 1]
+    for _ in range(8):
+        n_ = lambda v: np.hypot(*v)
+        if n_(a + b) < max(n_(a), n_(b)):
+            a, b = (a + b, b) if n_(a) > n_(b) else (a, a + b)
+        elif n_(a - b) < max(n_(a), n_(b)):
+            a, b = (a - b, b) if n_(a) > n_(b) else (a, a - b)
+        else:
+            break
+    if max(np.hypot(*a), np.hypot(*b)) > max_period:
+        return None
+    c = _masked_acorr(x, m)
+    ctr = np.array(c.shape) // 2
+
+    def at(v):
+        y, xx = ctr[0] + v[0], ctr[1] + v[1]
+        y0, x0 = int(np.floor(y)), int(np.floor(xx))
+        if not (0 <= y0 < c.shape[0] - 1 and 0 <= x0 < c.shape[1] - 1):
+            return -1
+        fy_, fx_ = y - y0, xx - x0
+        return ((1 - fy_) * (1 - fx_) * c[y0, x0] + (1 - fy_) * fx_ * c[y0, x0 + 1]
+                + fy_ * (1 - fx_) * c[y0 + 1, x0] + fy_ * fx_ * c[y0 + 1, x0 + 1])
+    if min(at(v) for v in (a, b, a + b, a - b)) < min_corr:
+        return None
+    return a, b
+
+
+def lattice_offsets(a, b, R, tol):
+    """ok[dy + R, dx + R]: the offset (dy, dx) lies within tol px of a lattice vector i*a + j*b."""
+    Minv = np.linalg.inv(np.stack([a, b], 1))
+    dy, dx = np.mgrid[-R:R + 1, -R:R + 1].astype(np.float64)
+    u = np.round(Minv[0, 0] * dy + Minv[0, 1] * dx)
+    v = np.round(Minv[1, 0] * dy + Minv[1, 1] * dx)
+    ok = np.hypot(dy - (u * a[0] + v * b[0]), dx - (u * a[1] + v * b[1])) <= tol
+    ok[R, R] = False
+    return ok
+
+
+def fill_patches(th, tg, eg, hole, forbid, lat=None, allow=None):
+    """Fill `hole` of the source page th (BGR; tg its grey as float) square by square with the
+    nearby source square that best continues the pixels already there and whose blurred tone best
+    matches the English page eg (grey float) at that spot. Squares touching `forbid` or the hole
+    are never copied. With `lat` = (a, b), a screen's lattice vectors, a donor square must sit
+    within SY_LOCK_TOL px of a lattice vector from the square it fills, so every copied dot lands
+    in phase; with `allow`, donors come only from those pixels. Returns (filled image, mask of
+    the hole pixels actually filled)."""
+    H, W = hole.shape
+    out = th.copy()
+    tl = cv2.GaussianBlur(tg, (0, 0), SY_SIGMA)
+    gl = cv2.GaussianBlur(eg, (0, 0), SY_SIGMA)
+    bad = forbid | hole
+    if allow is not None:
+        bad = bad | ~allow
+    bad = bad.astype(np.float32)
+    om = lattice_offsets(np.asarray(lat[0]), np.asarray(lat[1]), SY_SEARCH + SY_PATCH, SY_LOCK_TOL) \
+        if lat is not None else None
+    known = ~hole
+    tk = cv2.GaussianBlur(tg, (0, 0), 1.0)  # continuity on lightly blurred pixels: lines, not single dots
+    cur = tk.copy()
+    P, B, R = SY_PATCH, SY_STEP, SY_SEARCH
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(hole.astype(np.uint8))
+    for c in range(1, n):
+        x, y, w, h, _ = stats[c]
+        for by in range(max(0, y - B), min(H - P, y + h) + 1, B):
+            for bx in range(max(0, x - B), min(W - P, x + w) + 1, B):
+                win = np.s_[by:by + P, bx:bx + P]
+                todo = hole[win] & ~known[win]
+                if not todo.any():
+                    continue
+                sy0, sy1 = max(0, by - R), min(H, by + P + R)
+                sx0, sx1 = max(0, bx - R), min(W, bx + P + R)
+                kn = known[win].astype(np.float32)
+                ho = hole[win].astype(np.float32)
+                cost = np.zeros((sy1 - sy0 - P + 1, sx1 - sx0 - P + 1), np.float32)
+                if kn.sum() >= 8:
+                    cost += cv2.matchTemplate(tk[sy0:sy1, sx0:sx1], cur[win], cv2.TM_SQDIFF, mask=kn) / kn.sum()
+                cost += SY_GUIDE * cv2.matchTemplate(tl[sy0:sy1, sx0:sx1], gl[win], cv2.TM_SQDIFF, mask=ho) / max(ho.sum(), 1)
+                # candidates touching any lettering or hole are not clean source print
+                bsum = cv2.boxFilter(bad[sy0:sy1, sx0:sx1], -1, (P, P), normalize=False, anchor=(0, 0))
+                cost[bsum[:cost.shape[0], :cost.shape[1]] > 0] = np.inf
+                if om is not None:
+                    # candidate (cy, cx) sits at offset (sy0 + cy - by, sx0 + cx - bx) from the square
+                    oy0, ox0 = sy0 - by + R + P, sx0 - bx + R + P
+                    cost[~om[oy0:oy0 + cost.shape[0], ox0:ox0 + cost.shape[1]]] = np.inf
+                if not np.isfinite(cost).any():
+                    continue
+                cy, cx = np.unravel_index(int(np.argmin(cost)), cost.shape)
+                src = np.s_[sy0 + cy:sy0 + cy + P, sx0 + cx:sx0 + cx + P]
+                out[win][todo] = th[src][todo]
+                cur[win][todo] = tk[src][todo]
+                known[win] |= todo
+    return out, known & hole
+
+
+def lock_screens(th, tg, eg, hole, forbid, plain, pad=200):
+    """Rebuild holes in regular dot screens with the lattice-locked fill (donors in phase, from the
+    hole's own tone region), keeping the plain rebuild `plain` wherever the locked result departs
+    from the English art (other art crossing the hole: a sleeve edge, a fold). Returns the image."""
+    H, W = hole.shape
+    out = plain.copy()
+    n, lab, st, _ = cv2.connectedComponentsWithStats(
+        cv2.dilate(hole.astype(np.uint8), np.ones((25, 25), np.uint8)))
+    for c in range(1, n):
+        x, y, w, h, _ = st[c]
+        y0, y1, x0, x1 = max(0, y - pad), min(H, y + h + pad), max(0, x - pad), min(W, x + w + pad)
+        sl = np.s_[y0:y1, x0:x1]
+        hc = hole[sl] & (lab[sl] == c)
+        if hc.sum() < 30:
+            continue
+        clean = ~(forbid[sl] | hole[sl])
+        ring = (cv2.dilate(hc.astype(np.uint8), np.ones((81, 81), np.uint8)) > 0) & clean
+        lat = screen_lattice(tg[sl], ring)
+        if lat is None:
+            continue
+        # the hole's tone region: source tone (3 px blur, unclean pixels ignored) within 25 grey
+        # levels of the tone just round the hole, connected to it
+        vis = clean.astype(np.float32)
+        sb = cv2.GaussianBlur(tg[sl] * vis, (0, 0), 3) / np.maximum(cv2.GaussianBlur(vis, (0, 0), 3), 1e-3)
+        r0 = (cv2.dilate(hc.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0) & clean
+        if r0.sum() < 20:
+            continue
+        near = (np.abs(sb - np.median(sb[r0])) < 25) | hc
+        nl, cl = cv2.connectedComponents(near.astype(np.uint8))
+        allow = np.isin(cl, np.unique(cl[hc & (cl > 0)])) & clean
+        lk, fl = fill_patches(th[sl], tg[sl], eg[sl], hc, forbid[sl] | (hole[sl] & ~hc), lat, allow)
+        # where the locked fill's 2.5 px blur departs from the English art (after the overall tone
+        # offset), the region limit kept out art the hole crosses: the plain rebuild stays there
+        lb = cv2.GaussianBlur(cv2.cvtColor(lk, cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), 2.5)
+        d = lb - cv2.GaussianBlur(eg[sl], (0, 0), 2.5)
+        d = np.abs(d - np.median(d[hc]))
+        keep = (cv2.dilate((d > SY_LOCK_GUARD).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0) | ~fl
+        use = hc & ~keep
+        out[sl][use] = lk[use]
+    return out
+
+
 def synth_holes(th, en_c, alpha, words=None, src_words=None):
     """Where the source has its own lettering and the English page shows art, rebuild that art
     from the source print itself instead of pasting the softer upscaled English pixels.
@@ -923,42 +1115,11 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None):
         rest = (alpha > 0.05) & ~letter & ~hole
         dbg[rest] = (dbg[rest] * 0.6 + np.array([0, 200, 0]) * 0.4).astype(np.uint8)
         cv2.imwrite(os.environ["MT_DBG"], dbg)
-    out = th.copy()
     if not hole.any():
-        return out, np.zeros((H, W), np.float32), flat_letter
-    gl = cv2.GaussianBlur(eg, (0, 0), SY_SIGMA)
-    bad = (forbid | hole).astype(np.float32)
-    known = ~hole
-    tk = cv2.GaussianBlur(tg, (0, 0), 1.0)  # continuity on lightly blurred pixels: lines, not single dots
-    cur = tk.copy()
-    P, B, R = SY_PATCH, SY_STEP, SY_SEARCH
-    n, lab, stats, _ = cv2.connectedComponentsWithStats(hole.astype(np.uint8))
-    for c in range(1, n):
-        x, y, w, h, _ = stats[c]
-        for by in range(max(0, y - B), min(H - P, y + h) + 1, B):
-            for bx in range(max(0, x - B), min(W - P, x + w) + 1, B):
-                win = np.s_[by:by + P, bx:bx + P]
-                todo = hole[win] & ~known[win]
-                if not todo.any():
-                    continue
-                sy0, sy1 = max(0, by - R), min(H, by + P + R)
-                sx0, sx1 = max(0, bx - R), min(W, bx + P + R)
-                kn = known[win].astype(np.float32)
-                ho = hole[win].astype(np.float32)
-                cost = np.zeros((sy1 - sy0 - P + 1, sx1 - sx0 - P + 1), np.float32)
-                if kn.sum() >= 8:
-                    cost += cv2.matchTemplate(tk[sy0:sy1, sx0:sx1], cur[win], cv2.TM_SQDIFF, mask=kn) / kn.sum()
-                cost += SY_GUIDE * cv2.matchTemplate(tl[sy0:sy1, sx0:sx1], gl[win], cv2.TM_SQDIFF, mask=ho) / max(ho.sum(), 1)
-                # candidates touching any lettering or hole are not clean source print
-                bsum = cv2.boxFilter(bad[sy0:sy1, sx0:sx1], -1, (P, P), normalize=False, anchor=(0, 0))
-                cost[bsum[:cost.shape[0], :cost.shape[1]] > 0] = np.inf
-                if not np.isfinite(cost).any():
-                    continue
-                cy, cx = np.unravel_index(int(np.argmin(cost)), cost.shape)
-                src = np.s_[sy0 + cy:sy0 + cy + P, sx0 + cx:sx0 + cx + P]
-                out[win][todo] = th[src][todo]
-                cur[win][todo] = tk[src][todo]
-                known[win] |= todo
+        return th.copy(), np.zeros((H, W), np.float32), flat_letter
+    out, _ = fill_patches(th, tg, eg, hole, forbid)
+    if SY_LOCK:
+        out = lock_screens(th, tg, eg, hole, forbid, out)
     # a rebuilt area must still look like the English art there at low detail; where it doesn't
     # (hatching or lines the source squares can't continue) the English page is pasted instead
     fb = cv2.GaussianBlur(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), SY_CHECK)
