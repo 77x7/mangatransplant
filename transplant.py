@@ -1053,12 +1053,12 @@ class Donors:
         ks, ds = self.sift.detectAndCompute(cv2.resize(src_g, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA), None)
         if ds is None:
             return []
-        bf = cv2.BFMatcher()
-        res = []
-        for e, pages in enumerate(self.eds):
-            sh = self.sharp[e]
+
+        def one(e):
+            pages, sh = self.eds[e], self.sharp[e]
             if len(sh) >= 2 and max(sh) < DN_SHARP - 0.03:
-                continue  # a softer print than the source: never used, so not aligned either
+                return None  # a softer print than the source: never used, so not aligned either
+            bf = cv2.BFMatcher()
             best = None
             for i in sorted(range(len(pages)), key=lambda i: abs(i - k))[:6]:
                 kd, dd = self._feat(pages[i])
@@ -1075,7 +1075,7 @@ class Donors:
                 if best is not None and best[2] > 400:
                     break
             if best is None or best[2] < 60:
-                continue
+                return None
             don = cv2.imread(str(best[0]), cv2.IMREAD_GRAYSCALE)
             w = cv2.warpPerspective(don, best[1], (W, H), flags=cv2.INTER_CUBIC, borderValue=0)
             valid = cv2.warpPerspective(np.ones_like(don), best[1], (W, H), flags=cv2.INTER_NEAREST) > 0
@@ -1095,8 +1095,13 @@ class Donors:
             q = donor_quality(donor_tone(w, src_g.astype(np.float32), valid), src_g.astype(np.float32), valid)[0]
             if q > 0:
                 sh.append(q)
-            res.append((w, valid))
-        return res
+            return w, valid
+
+        # editions in parallel threads: SIFT matching and ECC release the GIL (each page's
+        # features are cached per path, so threads never race on the same entry's creation result)
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=max(1, min(4, len(self.eds)))) as ex:
+            return [r for r in ex.map(one, range(len(self.eds))) if r is not None]
 
 
 def donor_tone(don, tg, mask):
