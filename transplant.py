@@ -1039,6 +1039,7 @@ class Donors:
         self.sift = cv2.SIFT_create(4000)
         self.eds = [list_pages(d) for d in dirs]
         self.feat = {}
+        self.sharp = [[] for _ in dirs]  # measured sharpness per edition: soft ones are dropped early
 
     def _feat(self, p):
         if p not in self.feat:
@@ -1054,7 +1055,10 @@ class Donors:
             return []
         bf = cv2.BFMatcher()
         res = []
-        for pages in self.eds:
+        for e, pages in enumerate(self.eds):
+            sh = self.sharp[e]
+            if len(sh) >= 2 and max(sh) < DN_SHARP - 0.03:
+                continue  # a softer print than the source: never used, so not aligned either
             best = None
             for i in sorted(range(len(pages)), key=lambda i: abs(i - k))[:6]:
                 kd, dd = self._feat(pages[i])
@@ -1087,7 +1091,11 @@ class Donors:
                                             flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
             except cv2.error:
                 pass
-            res.append((w, cv2.erode(valid.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0))
+            valid = cv2.erode(valid.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+            q = donor_quality(donor_tone(w, src_g.astype(np.float32), valid), src_g.astype(np.float32), valid)[0]
+            if q > 0:
+                sh.append(q)
+            res.append((w, valid))
         return res
 
 
