@@ -835,6 +835,8 @@ SL_R = 24  # px: longest screen period looked for
 # round the hole; "" turns it off. It ranks above the dot-grid lock and the patch rebuild on the
 # held-out benchmark, so it fills first and they only get the holes it fails the checks on
 SY_MODEL = os.environ.get("SY_MODEL", str(Path(__file__).resolve().parent / "models" / "ginp.pt"))
+SY_MODEL_KEEP = os.environ.get("SY_MODEL_KEEP", "1") == "1"  # the model also takes line art / solid areas
+SY_MODEL_TILE = int(os.environ.get("SY_MODEL_TILE", 512))  # px: largest core one model call fills
 SY_MODEL_TONE = float(os.environ.get("SY_MODEL_TONE", 3))  # full-res px blur of the model's tone correction
 SY_MODEL_PAD = int(os.environ.get("SY_MODEL_PAD", 96))  # full-res px of print round a hole the model sees
 
@@ -1215,23 +1217,31 @@ def model_fill(tg, eg, hole, pad=SY_MODEL_PAD):
     t = lambda a: torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32)).to(dev)[None, None]
     for c in range(1, n):
         x, y, w, h, _ = st[c]
-        y0, x0 = max(0, y - pad), max(0, x - pad)
-        y1, x1 = min(H, y + h + pad), min(W, x + w + pad)
-        # sizes the network can halve twice
-        y1, x1 = y0 + (y1 - y0) // 4 * 4, x0 + (x1 - x0) // 4 * 4
-        sl = np.s_[y0:y1, x0:x1]
-        hm = hole[sl] & (lab[sl] == c)
-        if not hm.any():
-            continue
-        with torch.no_grad():
-            p = G(t(eg[sl]) / 255, t(tg[sl]) / 255, t(hm))[0, 0].float().cpu().numpy() * 255
-        # the network's grey level drifts a little: move its low frequencies onto the English
-        # page's (blurred offset spread over the hole only); the fine detail stays the network's
-        hf = hm.astype(np.float32)
-        num = cv2.GaussianBlur((eg[sl] - p) * hf, (0, 0), SY_MODEL_TONE)
-        den = cv2.GaussianBlur(hf, (0, 0), SY_MODEL_TONE)
-        p = p + num / np.maximum(den, 1e-3)
-        out[sl][hm] = p[hm].round().clip(0, 255)
+        # big groups go in tiles of at most SY_MODEL_TILE px, each seeing `pad` px of print round
+        # it and writing only its own core: memory stays bounded on any page
+        for ty in range(y, y + h, SY_MODEL_TILE):
+            for tx in range(x, x + w, SY_MODEL_TILE):
+                cy1, cx1 = min(y + h, ty + SY_MODEL_TILE), min(x + w, tx + SY_MODEL_TILE)
+                y0, x0 = max(0, ty - pad), max(0, tx - pad)
+                y1, x1 = min(H, cy1 + pad), min(W, cx1 + pad)
+                # sizes the network can halve twice
+                y1, x1 = y0 + (y1 - y0) // 4 * 4, x0 + (x1 - x0) // 4 * 4
+                sl = np.s_[y0:y1, x0:x1]
+                hm = hole[sl] & (lab[sl] == c)
+                core = np.zeros_like(hm)
+                core[ty - y0:cy1 - y0, tx - x0:cx1 - x0] = True
+                if not (hm & core).any():
+                    continue
+                with torch.no_grad():
+                    p = G(t(eg[sl]) / 255, t(tg[sl]) / 255, t(hm))[0, 0].float().cpu().numpy() * 255
+                # the network's grey level drifts a little: move its low frequencies onto the
+                # English page's (blurred offset spread over the hole only); fine detail stays its own
+                hf = hm.astype(np.float32)
+                num = cv2.GaussianBlur((eg[sl] - p) * hf, (0, 0), SY_MODEL_TONE)
+                den = cv2.GaussianBlur(hf, (0, 0), SY_MODEL_TONE)
+                p = p + num / np.maximum(den, 1e-3)
+                wm = hm & core
+                out[sl][wm] = p[wm].round().clip(0, 255)
     return out
 
 
@@ -1271,12 +1281,14 @@ def rebuild_ok(fill_g, eg, tg, hole, avoid):
     return ok
 
 
-def fill_tiers(th, tg, eg, hole, forbid, ink=None, use_model=True):
+def fill_tiers(th, tg, eg, hole, forbid, ink=None, use_model=True, extra=None):
     """Rebuild `hole` by preference, best first by the real-hole benchmark (bench_real: holes where
     a donor edition shows the real print): the model, then the dot-grid lock / patch rebuild; each
-    must pass the rebuild checks. Returns (filled image, hole
-    pixels no fill passed for, which get the English page)."""
-    avoid = forbid | hole
+    must pass the rebuild checks. `extra`: areas otherwise pasted from the English page (line art,
+    solid areas) that only the model may take. Returns (filled image, hole pixels no fill passed
+    for, which get the English page, extra pixels the model took)."""
+    extra = np.zeros_like(hole) if extra is None else extra
+    avoid = forbid | hole | extra
     out = th.copy()
     pf, _ = fill_patches(th, tg, eg, hole, forbid)
     if SY_LOCK:
@@ -1285,14 +1297,14 @@ def fill_tiers(th, tg, eg, hole, forbid, ink=None, use_model=True):
     okp = rebuild_ok(pg, eg, tg, hole, avoid)
     use_p = okp.copy()
     okm = np.zeros_like(hole)
-    mf = model_fill(tg, eg, hole) if use_model else None
+    mf = model_fill(tg, eg, hole | extra) if use_model else None
     if mf is not None:
-        okm = rebuild_ok(mf, eg, tg, hole, avoid)
+        okm = rebuild_ok(mf, eg, tg, hole | extra, avoid)
         out[okm] = cv2.cvtColor(mf.clip(0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)[okm]
         use_p &= ~okm
     out[use_p] = pf[use_p]
     LAST_TIERS.update(model=okm, patch=use_p)
-    return out, hole & ~use_p & ~okm
+    return out, hole & ~use_p & ~okm, okm & extra
 
 
 def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
@@ -1413,6 +1425,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
         if donor.any():
             if CAPTURE is not None:  # benchmarks: real holes with real print (the donor) as truth
                 CAPTURE.append(dict(tg=tg.copy(), eg=eg.copy(), hole=hole.copy(), forbid=forbid.copy(),
+                                    keep=(letter & ~eletter & (alpha > 0.05)).copy(),
                                     donor=donor.copy(), truth=cv2.cvtColor(th, cv2.COLOR_BGR2GRAY)))
             tg = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY).astype(np.float32)
             hole &= ~donor
@@ -1425,18 +1438,32 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
         rest = (alpha > 0.05) & ~letter & ~hole
         dbg[rest] = (dbg[rest] * 0.6 + np.array([0, 200, 0]) * 0.4).astype(np.uint8)
         cv2.imwrite(os.environ["MT_DBG"], dbg)
-    if not hole.any():
+    # the rest of the lettering area over art (line art, solid areas, not mostly paper and not the
+    # English letters): the model beats the English paste there on the real-hole benchmark too
+    mkeep = letter & ~eletter & (alpha > 0.05) & ~donor & ~hole
+    mkeep &= cv2.boxFilter((eg > 235).astype(np.float32), -1, (15, 15)) < 0.85
+    # never the lettering itself: not in bubbles (flat), not on solid ink or paper (a logo's
+    # strokes), not within 6 px of an English letter
+    mkeep &= ~flat & ~plain
+    mkeep &= ~(cv2.dilate(eletter.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))) > 0)
+    if SY_MODEL_KEEP and ginp_model() is not None and mkeep.any():
+        pass
+    else:
+        mkeep[:] = False
+    if not hole.any() and not mkeep.any():
         whole = donor.astype(np.float32)
         return th.copy(), np.maximum(cv2.GaussianBlur(whole, (0, 0), 1.0), whole), flat_letter
     # preference per hole, best first by the held-out benchmark: donor art (above), the model, the
     # dot-grid lock / patch rebuild, the English page. Each fill must pass the rebuild checks
     grow = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_GROW + 1,) * 2)
     ink = (cv2.dilate(sink, grow) > 0) | (cv2.dilate(flat_letter.astype(np.uint8), grow) > 0)
-    out, bad = fill_tiers(th, tg, eg, hole, forbid, ink if os.environ.get("SY_LOCK_INK", "1") == "1" else None)
+    out, bad, took = fill_tiers(th, tg, eg, hole, forbid, ink if os.environ.get("SY_LOCK_INK", "1") == "1" else None,
+                                extra=mkeep)
     # no fill looks like the English art there (hatching or lines the source squares can't
     # continue): the English page is pasted instead
     hole &= ~bad
-    flat_letter = flat_letter | bad
+    flat_letter = (flat_letter | bad) & ~took
+    hole |= took
     if os.environ.get("MT_SRCMAP"):
         # which tier wrote each pixel: donor cyan, model magenta, source squares yellow, English blue
         sm = (th * 0.4).astype(np.uint8)
