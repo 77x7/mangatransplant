@@ -2516,6 +2516,7 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
     # A paired repeated label can have other rows of the same sound beside the effect.
     repeated = [w for w in en_words if _repeated_sfx(w["text"]) in repeated_labels]
     nearby_repeats = set()
+    distance_to_keep = None
     if repeated:
         distance_to_keep = cv2.distanceTransform((~keep).astype(np.uint8), cv2.DIST_L2, 5)
         for w in repeated:
@@ -2549,7 +2550,17 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
         cx, cy = inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
         if not (0 <= cx < W and 0 <= cy < H):
             continue
-        if not tok or (" " in tok and not label_ish(w)) or tok.upper() in _COMMON or re.search(r"[.,?;:-]\s*$", w["text"]):
+        stop = re.search(r"[.,?;:-]\s*$", w["text"])
+        # Lens can read a label's ellipsis as a period. A steep, drawn-out word beside a
+        # kept effect ("ZRRRP.") can still be its label.
+        if (stop and stop[0].startswith(".") and not text[int(cy), int(cx)]
+                and abs(np.sin(w.get("r", 0))) > 0.5
+                and re.fullmatch(r"[A-Z]*([A-Z])\1{2,}[A-Z]*\.+\s*", w["text"].upper())):
+            if distance_to_keep is None:
+                distance_to_keep = cv2.distanceTransform((~keep).astype(np.uint8), cv2.DIST_L2, 5)
+            if distance_to_keep[int(cy), int(cx)] < max(40.0, min(4 * w["h"] * sc, 100.0)):
+                stop = None
+        if not tok or (" " in tok and not label_ish(w)) or tok.upper() in _COMMON or stop:
             if tok:  # English dialogue: whatever touches it is pasted as usual
                 dia.append(w)
                 cv2.fillPoly(en_text, [cv2.boxPoints(((cx, cy), (w["w"] * sc, w["h"] * sc),
