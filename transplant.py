@@ -837,7 +837,7 @@ SY_SIGMA = float(os.environ.get("SY_SIGMA", 2.0))    # full-res px: blur that tu
 SY_LOCK = os.environ.get("SY_LOCK", "1") == "1"  # lattice-locked rebuild of regular dot screens
 SY_LOCK_TOL = float(os.environ.get("SY_LOCK_TOL", 0.3))  # px a donor offset may miss a lattice vector by
 SY_PHASE_PATCH = os.environ.get("SY_PHASE_PATCH", "1") == "1"  # fitted screen also replaces copied squares round text
-SY_BLANK = os.environ.get("SY_BLANK", "0") == "1"  # rebuild flat English paper that holds no English letter (off: the general fill rebuilds it worse, KB 140 p1/p5/p12)
+SY_BLANK = os.environ.get("SY_BLANK", "1") == "1"  # fit a source dot screen under blank English paper
 SY_BLANK_R = int(os.environ.get("SY_BLANK_R", 30))  # full-res px from the nearest English letter
 SY_RESTYLE = os.environ.get("SY_RESTYLE", "1") == "1"  # redraw text on dot screens: English ink, even outline, fitted screen
 SY_RING = int(os.environ.get("SY_RING", 5))  # full-res px of the white outline drawn round English letters on a screen
@@ -967,8 +967,56 @@ def _screen_design(pos, frequencies):
     return np.column_stack((trend, np.cos(phase), np.sin(phase)))
 
 
-def phase_screens(tg, eg, target, avoid):
-    """Fit a local dot cell and tonal gradient where the English guide still shows screen."""
+def _fit_screen(src, hi, ring, debug):
+    lat = screen_lattice(hi, ring)
+    if lat is None:
+        if debug:
+            print(f'{debug} no lattice', flush=True)
+        return None
+    pos = np.column_stack(np.nonzero(ring)).astype(np.float64)
+    center = pos.mean(axis=0)
+    pos -= center
+    values = src[ring]
+    freq = _screen_frequencies(lat, pos, hi[ring])
+    design = _screen_design(pos, freq)
+    # Hold out spatial blocks so phase drift and lookalike hatching cannot validate against
+    # almost identical neighbouring samples.
+    check = ((np.floor(pos[:, 0] / 16) + np.floor(pos[:, 1] / 16)) % 4 == 0)
+    if check.sum() < 120 or (~check).sum() < 500:
+        return None
+    coeff = np.linalg.lstsq(design[~check], values[~check], rcond=None)[0]
+    noise = values[check] - design[check, :3] @ coeff[:3]
+    error = values[check] - design[check] @ coeff
+    rms = np.sqrt(np.mean(noise ** 2))
+    fit = 1 - np.mean(error ** 2) / max(1, rms ** 2)
+    if debug:
+        print(f'{debug} fit={fit:.3f} rms={rms:.1f} rate={freq.tolist()}', flush=True)
+    if fit < .80 or rms < 16:
+        return None
+    return center, freq, np.linalg.lstsq(design, values, rcond=None)[0]
+
+
+def _extend_screen_support(src, ring, labels, parts, anchor, fitted):
+    """Add separate print samples only when they agree with the fitted phase."""
+    center, freq, coeff = fitted
+    yy, xx = np.nonzero(ring & (labels != anchor))
+    design = _screen_design(np.column_stack((yy, xx)) - center, freq)
+    values = src[yy, xx]
+    noise = values - design[:, :3] @ coeff[:3]
+    error = values - design @ coeff
+    ids = labels[yy, xx]
+    total = len(parts)
+    energy = np.bincount(ids, weights=noise ** 2, minlength=total)
+    residual = np.bincount(ids, weights=error ** 2, minlength=total)
+    counts = parts[:, cv2.CC_STAT_AREA]
+    agrees = (counts >= 150) & (energy >= 16 ** 2 * counts) & (residual <= 0.2 * energy)
+    agrees[0] = False
+    agrees[anchor] = True
+    return agrees[labels]
+
+
+def phase_screens(tg, eg, target, avoid, blank=False):
+    """Fit a local dot cell and tonal gradient. For blank paper, use English tone only in the ring."""
     dbg = os.environ.get("MT_LOCKDBG")
     out = tg.copy()
     used = np.zeros_like(target)
@@ -1002,33 +1050,29 @@ def phase_screens(tg, eg, target, avoid):
                 print(f'phase: {x},{y} target={wanted.sum()} ring={rl.sum()} insufficient same-tone support', flush=True)
             continue
         hi = src - srcl
-        lat = screen_lattice(hi, rl)
-        if lat is None:
-            if dbg:
-                print(f'phase: {x},{y} target={wanted.sum()} ring={rl.sum()} no lattice', flush=True)
+        samples = rl.sum()
+        debug = f'phase: {x},{y} target={wanted.sum()} ring={samples}' if dbg else None
+        fitted = _fit_screen(src, hi, rl, debug)
+        if fitted is None and blank:
+            # The ring can straddle a panel edge or a contour (KB 140 p5). Test contiguous
+            # same-tone print separately, with the same held-out fit threshold.
+            _, labels, parts, _ = cv2.connectedComponentsWithStats(rl.astype(np.uint8))
+            for part in np.argsort(-parts[1:, cv2.CC_STAT_AREA]) + 1:
+                size = parts[part, cv2.CC_STAT_AREA]
+                if size < 1500 or size == samples:
+                    break
+                local_ring = labels == part
+                debug = f'phase: {x},{y} target={wanted.sum()} local ring={size}' if dbg else None
+                fitted = _fit_screen(src, hi, local_ring, debug)
+                if fitted is not None:
+                    support_ring = _extend_screen_support(src, rl, labels, parts, part, fitted)
+                    rl = local_ring
+                    break
+        else:
+            support_ring = rl
+        if fitted is None:
             continue
-
-        rpos = np.column_stack(np.nonzero(rl)).astype(np.float64)
-        center = rpos.mean(axis=0)
-        rpos -= center
-        values = src[rl]
-        freq = _screen_frequencies(lat, rpos, hi[rl])
-        ar = _screen_design(rpos, freq)
-        # Hold out whole spatial blocks so phase drift and lookalike hatching cannot validate
-        # against almost identical neighbouring samples.
-        check = ((np.floor(rpos[:, 0] / 16) + np.floor(rpos[:, 1] / 16)) % 4 == 0)
-        if check.sum() < 120 or (~check).sum() < 500:
-            continue
-        coeff = np.linalg.lstsq(ar[~check], values[~check], rcond=None)[0]
-        noise = values[check] - ar[check, :3] @ coeff[:3]
-        error = values[check] - ar[check] @ coeff
-        rms = np.sqrt(np.mean(noise ** 2))
-        fit = 1 - np.mean(error ** 2) / max(1, rms ** 2)
-        if dbg:
-            print(f'phase: {x},{y} target={wanted.sum()} ring={rl.sum()} fit={fit:.3f} rms={rms:.1f} rate={freq.tolist()}', flush=True)
-        if fit < .80 or rms < 16:
-            continue
-        coeff = np.linalg.lstsq(ar, values, rcond=None)[0]
+        center, freq, coeff = fitted
 
         # The continuation of the source tone has to agree with the English shapes, after
         # measuring the print offset. This leaves crossing art to the normal tiers.
@@ -1036,9 +1080,13 @@ def phase_screens(tg, eg, target, avoid):
         q = np.column_stack((yy, xx)) - center
         design = _screen_design(q, freq)
         tone = design[:, :3] @ coeff[:3]
-        ring_bias = np.median(srcl[rl] - en[rl])
-        tone_ok = np.abs(tone - (en[yy, xx] + ring_bias)) < 34
-        tone_ok &= np.abs(tone - np.median(srcl[rl])) < 24
+        tone_ok = np.abs(tone - np.median(srcl[rl])) < 24
+        if blank:
+            support = cv2.distanceTransform((~support_ring).astype(np.uint8), cv2.DIST_L2, 5)
+            tone_ok &= support[yy, xx] <= 64
+        else:
+            ring_bias = np.median(srcl[rl] - en[rl])
+            tone_ok &= np.abs(tone - (en[yy, xx] + ring_bias)) < 34
         if tone_ok.sum() < 50:
             continue
         pred = design @ coeff
@@ -1631,25 +1679,43 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     grey = cv2.morphologyEx(grey.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)) > 0
     keep_en = (hole & plain) | ((alpha > 0.05) & flat) | (hole & ~tex) | (hole & ~grey)
     keep_en &= ~glow  # the glow passes for a bubble's paper: it is rebuilt all the same
-    blank = np.zeros_like(hole)
-    if SY_BLANK:
-        # flat English paper holding no English letter, over source print that is not paper, is
-        # not a bubble: the English letterer cleared the art there and put the text elsewhere
-        # (KB 140 p5). Pasting it leaves a washed-out patch; it is rebuilt from the source instead
+    blank_used = np.zeros_like(hole)
+    if SY_BLANK and SY_LOCK:
+        # The English letterer sometimes clears a caption off a screen and puts the text elsewhere
+        # (KB 140 p5). Replace the blank paper only where the surrounding source confirms a screen.
         far = cv2.distanceTransform((~eletter).astype(np.uint8), cv2.DIST_L2, 5) > SY_BLANK_R
-        # the source's own paper share round each pixel, its lettering left out: a bubble is
-        # nearly all paper, a dot screen is not
-        ok = (cv2.dilate(sink, np.ones((5, 5), np.uint8)) == 0).astype(np.float32)
-        wpaper = cv2.boxFilter(((tg > 200) & (ok > 0)).astype(np.float32), -1, (41, 41)) / \
-            np.maximum(cv2.boxFilter(ok, -1, (41, 41)), 1e-3)
-        blank = keep_en & far & (wpaper < 0.9)
-        blank = cv2.morphologyEx(blank.astype(np.uint8), cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+        def paper_share(clean, width):
+            window = (width, width)
+            white = cv2.boxFilter(((tg > 200) & clean).astype(np.float32), -1, window)
+            weight = cv2.boxFilter(clean.astype(np.float32), -1, window)
+            return white / np.maximum(weight, 1e-3)
+
+        # Sample past the white outlines, which can otherwise make a caption on a screen
+        # look like a paper balloon even after its dark strokes are excluded.
+        clean = cv2.dilate(sink, np.ones((5, 5), np.uint8)) == 0
+        beyond_outline = cv2.dilate(sink, np.ones((17, 17), np.uint8)) == 0
+        wpaper = paper_share(beyond_outline, 71)
+        blank = (alpha > 0.05) & ~glow & (e3 > 215) & far & (wpaper < 0.9)
+        # Away from source lettering, keep the solid shapes bordering the screen.
+        caption = sink if src_words is None else src_words.astype(np.uint8)
+        caption = cv2.dilate(caption, np.ones((33, 33), np.uint8)) > 0
+        blank &= ((t3 > 145) & (t3 < 235)) | caption
+        # The wide paper sample can reach across a screen edge. Keep solid white art
+        # where the two editions agree on paper locally.
+        en_white = cv2.boxFilter((eg > 252).astype(np.float32), -1, (11, 11)) > 0.6
+        blank &= ~(en_white & ((t3 >= 235) | (paper_share(clean, 41) >= 0.9)))
+        blank = cv2.morphologyEx(blank.astype(np.uint8), cv2.MORPH_OPEN, k3)
         bn, blab, bst, _ = cv2.connectedComponentsWithStats(blank, connectivity=8)
-        bid = bst[:, 4] >= 400
+        # The interior has to be blank English paper. Follow its lighter edges as well, where
+        # the flat-paper classifier may have detected texture from a neighbouring shape.
+        core_count = np.bincount(blab[keep_en & flat], minlength=bn)
+        area = bst[:, cv2.CC_STAT_AREA]
+        bid = (area >= 400) & (core_count >= 0.5 * area)
         bid[0] = False
         blank = bid[blab]
-        keep_en &= ~blank
-        hole |= blank & (alpha > 0.05)
+        if blank.any():
+            avoid = blank | ~clean
+            blank_screen, blank_used = phase_screens(tg, eg, blank, avoid, blank=True)
     letter = letter | keep_en
     hole &= ~keep_en
     # a source glyph sitting on paper (a bubble) has nothing round it to rebuild from: the English
@@ -1732,6 +1798,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
             hole &= ~stipple
             letter &= ~stipple
             filled_art = donor | stipple
+    blank_used &= ~filled_art
     flat_letter = letter
     if os.environ.get("MT_DBG"):
         dbg = th.copy()
@@ -1755,7 +1822,13 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     if not hole.any() and not mkeep.any():
         whole = filled_art.astype(np.float32)
         opaque = (flat_letter & solid) | white_letters
-        return th.copy(), np.maximum(cv2.GaussianBlur(whole, (0, 0), 1.0), whole), flat_letter, opaque
+        out = th.copy()
+        soft = np.maximum(cv2.GaussianBlur(whole, (0, 0), 1.0), whole)
+        if blank_used.any():
+            out[blank_used] = blank_screen[blank_used, None]
+            soft[blank_used] = 1
+            opaque &= ~blank_used
+        return out, soft, flat_letter, opaque
     # preference per hole, best first by the held-out benchmark: donor art (above), the model, the
     # dot-grid lock / patch rebuild, the English page. Each fill must pass the rebuild checks
     grow = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_GROW + 1,) * 2)
@@ -1801,6 +1874,11 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
                                                      eletter, forbid, sdark, speck[slab], src_words, words)
     soft = cv2.GaussianBlur(hole.astype(np.float32), (0, 0), 1.0)
     opaque = (flat_letter & solid) | white_letters
+    if blank_used.any():
+        # Apply accepted pixels at full weight without changing the surrounding paste feather.
+        out[blank_used] = blank_screen[blank_used, None]
+        soft[blank_used] = 1
+        opaque &= ~blank_used
     return out, np.maximum(soft, hole.astype(np.float32)), flat_letter, opaque
 
 
@@ -1830,7 +1908,14 @@ def restyle_screen_text(out, tg, eg, en_c, hole, flat_letter, glow, screen, near
     inw = cv2.dilate(words.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
     n_, lab_, st_, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
     inside = np.bincount(lab_[ink & inw], minlength=n_) >= 0.95 * st_[:, 4]
-    ink = ((st_[:, 4] >= 12) & inside)[lab_] & (lab_ > 0)
+    # (nor a stroke the source prints too: a piece of a panel border the editions place a pixel
+    # apart reads as English-only ink, KB 140 p12)
+    stroke = (sdark > 0) & ~specks
+    if src_words is not None:
+        stroke &= ~(cv2.dilate(src_words.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0)
+    stroke = cv2.dilate(stroke.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    on_stroke = np.bincount(lab_[ink & stroke], minlength=n_) > 0.3 * st_[:, 4]
+    ink = ((st_[:, 4] >= 12) & inside & ~on_stroke)[lab_] & (lab_ > 0)
     if ink.sum() < 200:
         return out, hole, flat_letter
     ring = (cv2.dilate(ink.astype(np.uint8), ell(SY_RING)) > 0) & ~ink
