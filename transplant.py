@@ -2962,9 +2962,15 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
                       for o in en_words)
         if len(tok) < 2 or (stacked and not label_ish(w)):
             dia.append(w)
-            if len(tok) >= 2:
-                # a paragraph's line Lens boxed too tall, run on into a label beside it
-                # ("REGEN-" read with "BLUB"): it is still the paragraph's, kept whole
+            # a paragraph's line Lens boxed too tall, run on into a label beside it ("REGEN-" read
+            # with "BLUB"), stacked on a kept paragraph's line: it is still the paragraph's
+            mid = lambda o: tuple(np.clip((inv @ np.array([o["x"] + o["w"] / 2, o["y"] + o["h"] / 2, 1.0])).astype(int),
+                                          0, [W - 1, H - 1]))
+            nb = [o for o in en_words if o is not w and 0.5 * w["h"] < abs((o["y"] + o["h"] / 2) - (w["y"] + w["h"] / 2)) < 2.6 * w["h"]
+                  and min(o["x"] + o["w"], w["x"] + w["w"]) - max(o["x"], w["x"]) > 0.3 * min(o["w"], w["w"])]
+            above = [o for o in nb if o["y"] < w["y"] and en_para[mid(o)[1], mid(o)[0]]]
+            below = [o for o in nb if o["y"] > w["y"] and en_para[mid(o)[1], mid(o)[0]]]
+            if len(tok) >= 2 and (above or below):
                 m_ = np.zeros((H, W), np.uint8)
                 cv2.fillPoly(m_, [lbox(w)], 1)
                 if core is None or not (core & (m_ > 0)).any():
@@ -3013,6 +3019,14 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
     kept_src = [b for b in (src_words or []) if keep[min(int(b["y"] + b["h"] / 2), H - 1), min(int(b["x"] + b["w"] / 2), W - 1)]]
     for i in range(len(cands)):
         if i not in take and any(_same_word(b["text"], cands[i][2][0]["text"]) for b in kept_src):
+            take.add(i)
+    # (or a piece of a kept effect's sound nearby: "AA" by あああ, whose big "A A A" Lens did not
+    # read in the source, beside its "GYAAA")
+    lt2 = lambda t: re.sub(r"[^A-Z]", "", t.upper())
+    for i in range(len(cands)):
+        c_ = lt2(cands[i][2][0]["text"])
+        if i not in take and len(c_) >= 2 and d[i].min() < 0.2 * W \
+                and any(c_ in lt2(b["text"]) for b in kept_src):
             take.add(i)
     if os.environ.get("MT_DBG"):
         for i, (cx, cy, ws) in enumerate(cands):
@@ -3673,6 +3687,19 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             paper = (bx((eg_ > 60) & (eg_ < 200)) < 0.25) & (bx(eg_ <= 60) < 0.45)
             # a matched English label's own box is exact: its ink goes wherever it sits
             foreign_ink = jp & (eg_ < 200) & ~art & (paper | e_j) & ~shared
+            # (never an English line's letters, which are the paste: "AAGH!!!", "HAB-" on OP 1197
+            # p8; only a label taken for a kept effect is foreign there)
+            en_ln = np.zeros((H, Wd), np.uint8)
+            inv_ = cv2.invertAffineTransform(Wf)
+            sc_ = float(np.sqrt(abs(np.linalg.det(inv_[:, :2]))))
+            for w in (words[j] or []) if words else []:
+                c_ = inv_ @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
+                if 0 <= c_[0] < Wd and 0 <= c_[1] < H and not k_j[int(c_[1]), int(c_[0])]:
+                    g_ = 0.25 * w["h"] * sc_
+                    cv2.fillPoly(en_ln, [cv2.boxPoints(((float(c_[0]), float(c_[1])), (w["w"] * sc_ + 2 * g_, w["h"] * sc_ + 2 * g_),
+                                                         float(np.degrees(w.get("r", 0))))).astype(np.int32)], 1)
+            en_ln = (en_ln > 0) & ~k_j
+            foreign_ink &= ~en_ln
             overlap = foreign_ink & (mask > 127)
             if overlap.any():
                 # Erase the whole English stroke that crosses the mask edge, so the inpaint
@@ -3682,7 +3709,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 jink = cv2.dilate(np.isin(strokes, np.unique(strokes[overlap])).astype(np.uint8), kernel)
                 # Use the source print wherever the removed stroke lies off the source letters.
                 source_ink = cv2.dilate(((tg_ < 160) & sfx_t).astype(np.uint8), kernel) > 0
-                sfx_art = (jink > 0) & jp & ~source_ink
+                sfx_art = (jink > 0) & jp & ~source_ink & ~en_ln
                 en_c = cv2.inpaint(en_c, jink, 5, cv2.INPAINT_TELEA)
                 en_c[sfx_art] = source[sfx_art]
                 if compose == "synth":
@@ -3693,7 +3720,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                     near_effect = cv2.dilate((overlap & ~e_j).astype(np.uint8),
                                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))) > 0
                     sfx_paper = near_effect & (bx((tg_ > 245) | source_ink) > 0.96) & paper
-                    sfx_paper &= (original_mask > 127) & ~(p_j | t_j | speech | source_balloon | sfx_c)
+                    sfx_paper &= (original_mask > 127) & ~(p_j | t_j | speech | source_balloon | sfx_c | en_ln)
         if sfx_k is not None and source_art.any():
             # Keep the differing art out of the blend, after the tone curve has treated it as a patch.
             mask[source_art] = 0
@@ -3735,8 +3762,16 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             replace = sfx_paper & source_ink
             out[sfx_paper & ~source_ink] = source[sfx_paper & ~source_ink]
             if replace.any():
-                _, glyphs = cv2.connectedComponents(source_ink.astype(np.uint8))
-                erase = np.isin(glyphs, np.unique(glyphs[replace])).astype(np.uint8)
+                # (lettering in dialogue strokes only, the caption's leftover dots: never an
+                # effect's heavy strokes, "DO" on OP 1197 p13)
+                gn_, glyphs = cv2.connectedComponents(source_ink.astype(np.uint8))
+                stroke_ = cv2.distanceTransform(((tg_ < 160) & sfx_t).astype(np.uint8), cv2.DIST_L2, 5)
+                heavy = np.zeros(gn_, np.float32)
+                np.maximum.at(heavy, glyphs.ravel(), stroke_.ravel())
+                hit_ = np.unique(glyphs[replace])
+                hit_ = hit_[(hit_ > 0) & (heavy[hit_] < 6)]
+                erase = np.isin(glyphs, hit_).astype(np.uint8)
+                replace &= erase > 0
                 clean = cv2.inpaint(source, erase, 5, cv2.INPAINT_TELEA)
                 out[replace] = clean[replace]
         full = np.maximum(full, mask)
