@@ -3304,6 +3304,59 @@ def unread_sfx(mask, th, en, Wf, en_words, src_words, text):
     return out
 
 
+def unlettered_effect(mask, th, en, Wf, en_words, text):
+    """The English page's untranslated Japanese effect that the source redrew as plain art (グッ over
+    the speed lines above "TING!!", OP 1197 p3): a lettering-mask part with no English word and no
+    source line in it, where the English page alone prints heavy brush strokes, is no lettering;
+    the source stays there."""
+    H, W = mask.shape
+    m = (mask > 127).astype(np.uint8)
+    if not m.any() or not en_words:
+        return mask
+    inv = cv2.invertAffineTransform(Wf)
+    sc = float(np.sqrt(abs(np.linalg.det(inv[:, :2]))))
+    lines = np.zeros((H, W), np.uint8)
+    for w in en_words:
+        q = cv2.transform(np.float32([[[w["x"], w["y"]], [w["x"] + w["w"], w["y"]], [w["x"] + w["w"], w["y"] + w["h"]],
+                                       [w["x"], w["y"] + w["h"]]]]), inv)[0]
+        cv2.fillPoly(lines, [q.astype(np.int32)], 1)
+    lines |= (text > 0).astype(np.uint8)
+    m &= (cv2.dilate(lines, np.ones((21, 21), np.uint8)) == 0).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m)
+    if n <= 1:
+        return mask
+    tg = cv2.GaussianBlur(cv2.cvtColor(th, cv2.COLOR_BGR2GRAY), (0, 0), 1.5)
+    eg = cv2.GaussianBlur(cv2.warpAffine(cv2.cvtColor(en, cv2.COLOR_BGR2GRAY), Wf, (W, H),
+                                         flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255), (0, 0), 1.5)
+    eonly = (eg < 100) & (tg > eg + 60)  # ink only the English page prints
+    # (heavy: a brush stroke several times as thick as the English page's dialogue lettering,
+    # whose letters are about a seventh of their line's height)
+    half = cv2.distanceTransform((eg < 100).astype(np.uint8), cv2.DIST_L2, 5)
+    heavy = np.zeros(n, np.float32)
+    np.maximum.at(heavy, lab[eonly], half[eonly])
+    hit_e = np.bincount(lab[eonly], minlength=n)
+    lh = float(np.median([w["h"] for w in en_words])) * sc
+    area = st[:, cv2.CC_STAT_AREA]
+    # (not a solid block, whose strokes run wider than half a line: the English page's "To be
+    # continued!" banner, white letters cut out of black)
+    # (nor ink over the source's own heavy print that the English page lacks: the source's title
+    # logo, which the English page replaced with its own, "KAGURABACHI" over カグラバチ)
+    sonly = (tg < 100) & (eg > tg + 60)
+    hit_s = np.bincount(lab[sonly], minlength=n)
+    alien = (hit_e > 300) & (hit_e > 0.2 * area) & (heavy > 0.2 * lh) & (heavy < 0.5 * lh) & (hit_s < 0.25 * hit_e)
+    alien[0] = False
+    if os.environ.get("MT_DBG"):
+        for i in np.nonzero((hit_e > 300))[0]:
+            if i:
+                print("en-only part", st[i][:4].tolist(), "ink", int(hit_e[i]), "src", int(hit_s[i]), "area", int(area[i]),
+                      "half %.1f lh %.1f" % (heavy[i], lh), "drop", bool(alien[i]), flush=True)
+    if not alien.any():
+        return mask
+    out = mask.copy()
+    out[alien[lab]] = 0
+    return out
+
+
 def en_line_mask(en_words, Wf, shape):
     """The English page's lines of words (not its lone labels) in source px, a little grown."""
     H, W = shape
@@ -3623,6 +3676,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             mask, jp = drop_sfx(mask, k_j, sfx_t | t_j, t_j, p_j, en_line_mask(words[j] if words else None, Wf, (H, Wd)))
             jp |= e_j
             mask = unread_sfx(mask, th, en, Wf, words[j] if words else None, src_words, sfx_t)
+            mask = unlettered_effect(mask, th, en, Wf, words[j] if words else None, sfx_t)
             mask, gone = matched_en_lines(mask, sfx_k, src_words, words[j] if words else None, Wf)
             jp |= gone
             # A nearby effect's mask can reach into a dialogue balloon. Give the whole balloon
