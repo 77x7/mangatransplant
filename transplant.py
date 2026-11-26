@@ -1097,14 +1097,14 @@ def phase_screens(tg, eg, target, avoid, blank=False):
     return out, used
 
 
-def fill_patches(th, tg, eg, hole, forbid, lat=None, allow=None):
+def fill_patches(th, tg, eg, hole, forbid, lat=None, allow=None, occluded=None):
     """Fill `hole` of the source page th (BGR; tg its grey as float) square by square with the
     nearby source square that best continues the pixels already there and whose blurred tone best
     matches the English page eg (grey float) at that spot. Squares touching `forbid` or the hole
     are never copied. With `lat` = (a, b), a screen's lattice vectors, a donor square must sit
     within SY_LOCK_TOL px of a lattice vector from the square it fills, so every copied dot lands
     in phase; with `allow`, donors come only from those pixels. Returns (filled image, mask of
-    the hole pixels actually filled)."""
+    the hole pixels actually filled). Occluded pixels cannot guide patch continuity."""
     H, W = hole.shape
     out = th.copy()
     tl = cv2.GaussianBlur(tg, (0, 0), SY_SIGMA)
@@ -1115,7 +1115,7 @@ def fill_patches(th, tg, eg, hole, forbid, lat=None, allow=None):
     bad = bad.astype(np.float32)
     om = lattice_offsets(np.asarray(lat[0]), np.asarray(lat[1]), SY_SEARCH + SY_PATCH, SY_LOCK_TOL) \
         if lat is not None else None
-    known = ~hole
+    known = ~hole if occluded is None else ~(hole | occluded)
     tk = cv2.GaussianBlur(tg, (0, 0), 1.0)  # continuity on lightly blurred pixels: lines, not single dots
     cur = tk.copy()
     P, B, R = SY_PATCH, SY_STEP, SY_SEARCH
@@ -1548,6 +1548,118 @@ def fill_stipple(th, tg, eg, target, forbid):
     return fill_patches(th, tg, guide, target, ~clean)
 
 
+def fill_caption_grain(th, tg, eg, target, forbid, glow, screen, dots, words, src_words):
+    """Continue coarse grain where the English caption has obscured its tone or contrast."""
+    # The edge of an outlined caption can sit outside the OCR line.
+    caption = cv2.dilate(src_words.astype(np.uint8), np.ones((51, 51), np.uint8)) > 0
+    target &= caption
+    if not target.any():
+        return th, target
+
+    # A black patch of art can be mistaken for English ink over a source letter's
+    # white outline. Protect the outlined glyphs by their own connected ink.
+    ink = eg < 110
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    text_area = cv2.dilate(words.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    inside = np.bincount(labels[ink & text_area], minlength=n)
+    glyph = (inside >= 0.8 * stats[:, 4]) & (stats[:, 4] >= 8)
+    glyph &= (stats[:, 2] < 100) & (stats[:, 3] < 75)
+    glyph[0] = False
+    outline = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    target &= cv2.dilate(glyph[labels].astype(np.uint8), outline) == 0
+
+    def texture(gray):
+        tone = cv2.GaussianBlur(gray, (0, 0), 4)
+        mean = cv2.boxFilter(tone, -1, (13, 13))
+        variation = cv2.boxFilter(tone ** 2, -1, (13, 13)) - mean ** 2
+        detail = gray - cv2.GaussianBlur(gray, (0, 0), 1)
+        energy = cv2.boxFilter(detail ** 2, -1, (13, 13))
+        return mean, variation, energy
+
+    def periodic(gray, ring):
+        if screen_lattice(gray, ring) is not None:
+            return True
+        # A ring can mix a grid with surrounding strokes. Check the supported
+        # portions individually before allowing any out-of-phase patch copies.
+        x, y, w, h = cv2.boundingRect(ring.astype(np.uint8))
+        for ty in range(max(0, y - 16), y + h, 40):
+            for tx in range(max(0, x - 16), x + w, 40):
+                sl = np.s_[ty:ty + 80, tx:tx + 80]
+                if ring[sl].sum() >= 900 and screen_lattice(gray[sl], ring[sl], N=256) is not None:
+                    return True
+        return False
+
+    ts, tv, td = texture(tg)
+    es, ev, ed = texture(eg)
+    clean = ~forbid & (td > 22 ** 2)
+    paper = ~forbid & (ts > 244) & (es > 244) & (td < 8 ** 2)
+    dot_density = cv2.boxFilter(dots, -1, (19, 19))
+    ink_density = cv2.boxFilter((tg < 200).astype(np.float32), -1, (19, 19))
+    light_print = clean & (ts > 155) & (ts < 235) & (tv < 14 ** 2)
+    light_print &= (dot_density > 0.05) & (dot_density > 0.75 * ink_density)
+    # In the halo, the English white level cannot guide a patch. Use a local
+    # continuation of the clean light print. In dark art, retain the English
+    # shapes with the tone offset measured on comparable exposed grain.
+    light = target & (es > 214) & (ev < 18 ** 2)
+    light &= cv2.dilate(glow.astype(np.uint8), np.ones((19, 19), np.uint8)) > 0
+    dark = target & ~screen & (es < 125) & (ev < 25 ** 2) & (ed > 4 ** 2)
+    nearby = (np.abs(ts - es) < 40) & (ed > 6 ** 2)
+    dark_print = clean & (ts > 9) & (ts < 150) & (tv < 26 ** 2)
+    if dark.any():
+        # Directional strokes (such as hatching on black clothing) need to keep
+        # their alignment. Use dark patches only where the detail is scattered.
+        marks = (tg > 190).astype(np.uint8)
+        _, mark_labels, mark_stats, _ = cv2.connectedComponentsWithStats(marks, connectivity=8)
+        strokes = (mark_labels > 0) & (mark_stats[mark_labels, cv2.CC_STAT_AREA] > 25)
+        dark_print &= ~strokes
+        smooth = cv2.GaussianBlur(tg, (0, 0), 0.9)
+        dx = cv2.Sobel(smooth, cv2.CV_32F, 1, 0)
+        dy = cv2.Sobel(smooth, cv2.CV_32F, 0, 1)
+        xx, yy, xy = (cv2.boxFilter(a, -1, (15, 15)) for a in (dx * dx, dy * dy, dx * dy))
+        dark_print &= np.hypot(xx - yy, 2 * xy) < 0.55 * (xx + yy)
+    out = th
+    used = np.zeros_like(target)
+    for wanted, samples, is_light in (
+        (light, light_print & nearby, True),
+        (dark, dark_print & nearby, False),
+    ):
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(
+            cv2.dilate(wanted.astype(np.uint8), np.ones((21, 21), np.uint8)))
+        for c in range(1, n):
+            x, y, w, h, _ = stats[c]
+            pad = SY_SEARCH + SY_PATCH
+            sl = np.s_[max(0, y - pad):y + h + pad, max(0, x - pad):x + w + pad]
+            take = wanted[sl] & (labels[sl] == c)
+            sample = samples[sl]
+            if take.sum() < 400 or sample.sum() < 300:
+                continue
+            distance = cv2.distanceTransform((~sample).astype(np.uint8), cv2.DIST_L2, 5)
+            take &= distance < 54
+            if is_light:
+                to_paper = cv2.distanceTransform((~paper[sl]).astype(np.uint8), cv2.DIST_L2, 5)
+                take &= distance < to_paper
+            if not take.any():
+                continue
+            neighbourhood = cv2.dilate(take.astype(np.uint8), np.ones((121, 121), np.uint8)) > 0
+            ring = sample & neighbourhood
+            # The English guide can erase the texture used to decide if a source grid is present.
+            source_ring = light_print[sl] & neighbourhood if is_light else ring
+            if ring.sum() < 300 or periodic(tg[sl], source_ring):
+                continue
+            weight = cv2.GaussianBlur(ring.astype(np.float32), (0, 0), 24)
+            tone = ts[sl] if is_light else ts[sl] - es[sl]
+            guide = cv2.GaussianBlur(np.where(ring, tone, 0), (0, 0), 24) / np.maximum(weight, 1e-3)
+            if not is_light:
+                guide += es[sl]
+            fill, done = fill_patches(th[sl], tg[sl], guide, take, ~sample, occluded=forbid[sl])
+            if done.any():
+                if out is th:
+                    out = th.copy()
+                out[sl][done] = fill[done]
+                used[sl] |= done
+    return out, used
+
+
 def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     """Where the source has its own lettering and the English page shows art, rebuild that art
     from the source print itself instead of pasting the softer upscaled English pixels.
@@ -1785,6 +1897,20 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
             hole &= ~donor
             letter &= ~donor
     filled_art = donor
+    coarse = np.zeros_like(donor)
+    if words is not None and src_words is not None:
+        # Keep the measured phase, including its edge against the surrounding print.
+        fitted = cv2.dilate(blank_used.astype(np.uint8), np.ones((81, 81), np.uint8)) > 0
+        th, coarse = fill_caption_grain(
+            th, tg, cv2.cvtColor(en_c, cv2.COLOR_BGR2GRAY).astype(np.float32),
+            (hole | letter) & (alpha > 0.05) & ~donor & ~fitted, forbid, glow, screen, dots, words, src_words)
+        if coarse.any():
+            tg = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            hole &= ~coarse
+            letter &= ~coarse
+            filled_art = donor | coarse
+            if os.environ.get("MT_LOCKDBG"):
+                print(f"caption grain: {int(coarse.sum())} pixels", flush=True)
     stipple = np.zeros_like(donor)
     if src_words is not None:
         # Stochastic grain can be too connected to register as separate screen dots. Where the
@@ -1797,7 +1923,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
             tg = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY).astype(np.float32)
             hole &= ~stipple
             letter &= ~stipple
-            filled_art = donor | stipple
+            filled_art |= stipple
     blank_used &= ~filled_art
     flat_letter = letter
     if os.environ.get("MT_DBG"):
@@ -1848,7 +1974,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     if os.environ.get("MT_SRCMAP"):
         # donor cyan, model magenta, source squares yellow, phase orange, English blue
         sm = (th * 0.4).astype(np.uint8)
-        for msk, col in ((donor, (255, 255, 0)), (stipple, (0, 255, 255)),
+        for msk, col in ((donor, (255, 255, 0)), (stipple | coarse, (0, 255, 255)),
                          (LAST_TIERS.get("model", donor & False), (255, 0, 255)),
                          (LAST_TIERS.get("patch", donor & False), (0, 255, 255)),
                          (LAST_TIERS.get("phase", donor & False), (0, 128, 255)), (bad, (255, 0, 0))):
