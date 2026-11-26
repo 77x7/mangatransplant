@@ -1660,6 +1660,163 @@ def fill_caption_grain(th, tg, eg, target, forbid, glow, screen, dots, words, sr
     return out, used
 
 
+def hatch_detail(gray):
+    """Local direction and strength of fine print, with broad art edges suppressed."""
+    detail = gray - cv2.GaussianBlur(gray, (0, 0), 1.5)
+    dx = cv2.Sobel(detail, cv2.CV_32F, 1, 0)
+    dy = cv2.Sobel(detail, cv2.CV_32F, 0, 1)
+    xx, yy, xy, energy = (cv2.boxFilter(a, -1, (15, 15)) for a in (dx * dx, dy * dy, dx * dy, detail ** 2))
+    return xx - yy, 2 * xy, xx + yy, energy
+
+
+def match_caption_print(gray, source, sample):
+    """Match a registered edition's tone and detail against the exposed source print."""
+    tone = cv2.GaussianBlur(gray, (0, 0), 1)
+    detail = gray - tone
+    target = source - cv2.GaussianBlur(source, (0, 0), 1)
+    corr = float(np.corrcoef(detail[sample], target[sample])[0, 1])
+    if not corr >= 0.55:
+        return None
+    gray = donor_tone(gray, source, sample).astype(np.float32)
+    tone = cv2.GaussianBlur(gray, (0, 0), 1)
+    detail = gray - tone
+    padded = cv2.copyMakeBorder(detail, 1, 1, 1, 1, cv2.BORDER_REFLECT_101)
+    y, x = np.nonzero(sample)
+    shifts = [(dy, dx) for dy in range(3) for dx in range(3)]
+    features = np.column_stack([np.ones(len(y)), tone[sample]] + [padded[y + dy, x + dx] for dy, dx in shifts])
+    # The small residual filter allows for the warp's subpixel shift and lost sharpness.
+    fit = ((y // 12 + x // 12) % 3) != 0
+    check = ~fit
+    if min(fit.sum(), check.sum()) < 100:
+        return gray, corr
+    target_samples = source[sample]
+    coefficients = np.linalg.lstsq(features[fit], target_samples[fit], rcond=None)[0]
+    matched = (coefficients[0] + coefficients[1] * tone +
+               cv2.filter2D(detail, -1, coefficients[2:].reshape(3, 3))).clip(0, 255)
+    actual = target_samples[check]
+    if np.mean((matched[sample][check] - actual) ** 2) >= np.mean((gray[sample][check] - actual) ** 2):
+        matched = gray
+    return matched.astype(np.float32), corr
+
+
+def repair_caption_texture(out, source, english, active, protected, forbid, coarse, words, dots, donors):
+    """Continue exposed stipple and hatching under a caption from verified editions."""
+    repaired = np.zeros_like(active)
+    if len(donors) < 2 or not coarse.any():
+        return repaired
+
+    def grow(mask, radius):
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
+        return cv2.dilate(mask.astype(np.uint8), kernel) > 0
+
+    active = active & ~protected
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(grow(active, 8).astype(np.uint8))
+    counts = np.bincount(labels[coarse], minlength=len(stats))
+    for i in np.flatnonzero(counts[1:] >= 800) + 1:
+        x, y, w, h, _ = stats[i]
+        sl = np.s_[max(0, y - 64):y + h + 64, max(0, x - 64):x + w + 64]
+        group = labels[sl] == i
+        target = group & active[sl]
+        src = cv2.cvtColor(source[sl], cv2.COLOR_BGR2GRAY).astype(np.float32)
+        eng = english[sl]
+        clean = ~forbid[sl] & grow(group, 60)
+        bx = lambda a: cv2.boxFilter(a, -1, (15, 15))
+        tone = cv2.GaussianBlur(src, (0, 0), 3)
+        direction_x, direction_y, gradient, detail = hatch_detail(src)
+        # The stipple fill has already ruled out a repeating grid. Require both
+        # well-supported sky grain and fine directional print next to the same caption.
+        hatch = clean & grow(group, 24) & (tone > 35) & (tone < 170) & (detail > 27 ** 2)
+        hatch &= (bx(tone ** 2) - bx(tone) ** 2 < 25 ** 2)
+        hatch &= np.hypot(direction_x, direction_y) > 0.65 * gradient
+        if hatch.sum() < 600 or np.count_nonzero(clean & (bx(dots[sl]) > 0.06)) < 2000:
+            continue
+        vx, vy = direction_x[hatch].mean(), direction_y[hatch].mean()
+        length = np.hypot(vx, vy)
+        if length < 0.5 * gradient[hatch].mean():
+            continue
+        vx, vy = vx / length, vy / length
+
+        ink = eng < 85
+        n, components, shapes, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+        inside = np.bincount(components[ink & grow(words[sl], 3)], minlength=n)
+        core = np.bincount(components[eng < 45], minlength=n)
+        _, _, width, height, area = shapes.T
+        glyphs = (inside >= 0.8 * area) & (core >= 0.7 * area) & (area >= 8) & (width < 100) & (height < 75)
+        glyphs[0] = False
+        glyph = glyphs[components] & group
+        if glyph.sum() < 200:
+            continue
+        silhouette = glyph.astype(np.uint8)
+        contours, _ = cv2.findContours(silhouette, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(silhouette, contours, -1, 1, cv2.FILLED)
+        distance = cv2.distanceTransform(1 - silhouette, cv2.DIST_L2, 5)
+
+        source_tone = cv2.GaussianBlur(src, (0, 0), 2)
+        clean &= detail > 16 ** 2
+        references = []
+        for gray, valid in donors:
+            dm = gray[sl].astype(np.float32)
+            sample = clean & valid[sl] & (np.abs(cv2.GaussianBlur(dm, (0, 0), 2) - source_tone) < 24)
+            if sample.sum() < 4000:
+                continue
+            fitted = match_caption_print(dm, src, sample)
+            if fitted is not None:
+                art, corr = fitted
+                references.append((corr, art, cv2.GaussianBlur(art, (0, 0), 2.5), valid[sl]))
+        if len(references) < 2 or max(ref[0] for ref in references) < 0.88:
+            continue
+
+        rebuilt = src.copy()
+        used = np.zeros_like(group)
+        eng_tone = cv2.GaussianBlur(eng, (0, 0), 2.5)
+        src_fine = cv2.GaussianBlur(src, (0, 0), 1)
+        for corr, art, tone, valid in sorted(references, key=lambda ref: -ref[0]):
+            if corr < 0.80:
+                continue  # A softer edition only confirms what is printed at the same spot.
+            hx, hy, gradient, detail = hatch_detail(art)
+            aligned = (hx * vx + hy * vy > 0.42 * gradient) & (detail > 17 ** 2)
+            backed = np.zeros_like(group)
+            for _, other, other_tone, other_valid in references:
+                if other is art:
+                    continue
+                agreement = np.abs(tone - other_tone) < np.where(tone < 170, 30, 17)
+                agreement = ~grow(~agreement, 2) | (aligned & (tone < 135) & (other_tone < 125))
+                backed |= other_valid & agreement
+            backed |= (distance > SY_RING + 7) & ~grow(np.abs(tone - eng_tone) >= 15, 3)
+            backed |= ~grow(cv2.boxFilter(np.abs(cv2.GaussianBlur(art, (0, 0), 1) - src_fine),
+                                          -1, (7, 7)) >= 10, 1)
+            take = valid & backed & target & ~used
+            rebuilt[take] = art[take]
+            used |= take
+        outline = np.clip(SY_RING + 0.5 - distance, 0, 1)
+        visible = target & (outline == 0)
+        if not visible.any() or np.count_nonzero(used & visible) < 0.90 * visible.sum():
+            continue
+
+        # Retain source pixels where the registered donor confirms that the old
+        # caption never touched the print, including small breaks in the mask edge.
+        same = cv2.boxFilter(np.abs(cv2.GaussianBlur(rebuilt, (0, 0), 1.5) -
+                                     cv2.GaussianBlur(src, (0, 0), 1.5)), -1, (7, 7)) <= 13
+        same = ~grow(~same, 1)
+        window = out[sl]
+        # a donor edition's own lettering: light where both the source and the English print are
+        # dark (white letter strokes inside solid black, KB 140 p3). Never pasted
+        foreign = grow((rebuilt > 150) & (cv2.GaussianBlur(eng, (0, 0), 2) < 90) &
+                       (cv2.GaussianBlur(src, (0, 0), 2) < 90), 2)
+        keep_source = used & same
+        paste_donor = used & ~same & ~foreign
+        used &= ~(foreign & ~same)
+        window[keep_source] = source[sl][keep_source]
+        window[paste_donor] = rebuilt[paste_donor, None].astype(np.uint8)
+        paint = group & ~protected[sl] & (outline > 0)
+        weight = outline[paint, None]
+        window[paint] = np.rint(window[paint] * (1 - weight) + 255 * weight).astype(np.uint8)
+        edge = paint & grow(glyph, 1)
+        window[edge] = np.minimum(255, eng[edge, None] * (255.0 / 225)).astype(np.uint8)
+        repaired[sl] |= used | paint
+    return repaired
+
+
 def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     """Where the source has its own lettering and the English page shows art, rebuild that art
     from the source print itself instead of pasting the softer upscaled English pixels.
@@ -1672,6 +1829,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     English paste mask and the lettering pixels that can be pasted opaque on solid print.
     """
     H, W = alpha.shape
+    source = th
     eg = cv2.cvtColor(en_c, cv2.COLOR_BGR2GRAY).astype(np.float32)
     tg = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY).astype(np.float32)
     tl = cv2.GaussianBlur(tg, (0, 0), SY_SIGMA)
@@ -1979,7 +2137,6 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
                          (LAST_TIERS.get("patch", donor & False), (0, 255, 255)),
                          (LAST_TIERS.get("phase", donor & False), (0, 128, 255)), (bad, (255, 0, 0))):
             sm[msk] = (sm[msk] * 0.4 + np.array(col) * 0.6).astype(np.uint8)
-        cv2.imwrite(os.environ["MT_SRCMAP"], sm)
     if SY_EN_RING and bad.any():
         # the English fallback over art, tone-corrected like the model: the upscaled English
         # stipple averages lighter than the source print, so each spot takes the offset measured
@@ -1998,6 +2155,17 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     if SY_RESTYLE and glow.any():
         out, hole, flat_letter = restyle_screen_text(out, tg, eg, en_c, hole, flat_letter, glow, screen, near,
                                                      eletter, forbid, sdark, speck[slab], src_words, words)
+    if SY_RESTYLE and donors and words is not None and coarse.any():
+        caption = repair_caption_texture(out, source, cv2.cvtColor(en_c, cv2.COLOR_BGR2GRAY).astype(np.float32),
+                                         (alpha > 0.05) | hole, blank_used | donor, forbid, coarse, words, dots, donors)
+        hole |= caption
+        flat_letter &= ~caption
+        if os.environ.get("MT_LOCKDBG") and caption.any():
+            print(f"caption texture: {int(caption.sum())} pixels", flush=True)
+        if os.environ.get("MT_SRCMAP"):
+            sm[caption] = (sm[caption] * 0.4 + np.array([255, 255, 0]) * 0.6).astype(np.uint8)
+    if os.environ.get("MT_SRCMAP"):
+        cv2.imwrite(os.environ["MT_SRCMAP"], sm)
     soft = cv2.GaussianBlur(hole.astype(np.float32), (0, 0), 1.0)
     opaque = (flat_letter & solid) | white_letters
     if blank_used.any():
