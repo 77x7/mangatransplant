@@ -2607,14 +2607,14 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         for i, (ln, p) in enumerate(zip(lines, para)):
             # (a common word, "UM!!" read out of "BRUUM!!", unless it is in a sentence)
             # (a read of a kept effect with its trailing dots seen as a period, "ZSH." of "ZSH...",
-            # is that effect too, sentence or not)
+            # is that effect too, sentence or not; never a paragraph's line, "KAMABAKKA...)")
             lt_ = lambda t: re.sub(r"[^A-Z]", "", t.upper())
             same_kept = lambda o: lt_(o["tok"]) == lt_(ln["tok"])
             if flags[i][0] or len(ln["tok"]) < 2 or ln["multi"]:
                 continue
             loose = (p and (ln["tok"].upper() not in _COMMON or sent[i])) or ln["stop"]
             for o, (sf, g) in zip(lines, flags):
-                if sf and o is not ln and (not loose or same_kept(o)) \
+                if sf and o is not ln and (not loose or (same_kept(o) and not p)) \
                         and (inside(o["rect"], ln["rect"][0]) or inside(ln["rect"], o["rect"][0])):
                     flags[i] = (True, flags[i][1])
                     break
