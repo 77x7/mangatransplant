@@ -2981,6 +2981,212 @@ def matched_en_lines(mask, keep, src_words, en_words, Wf):
     return out, gone
 
 
+def display_line_ink(gray, lines, x0, y0):
+    """Find whole glyphs in tight OCR line boxes, including their punctuation."""
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((gray < 128).astype(np.uint8), connectivity=8)
+    x, y, w, h, area = stats.T
+    glyph = np.zeros(len(stats), bool)
+    band = np.zeros(gray.shape, np.uint8)
+    for left, top, right, bottom, height in lines:
+        margin = 0.15 * height
+        l, t = left - x0 - margin, top - y0 - margin
+        r, b = right - x0 + margin, bottom - y0 + margin
+        within = (x >= l) & (x + w <= r) & (y >= t) & (y + h <= b)
+        within &= (area >= 0.008 * height ** 2) & (w < 2.65 * height) & (h < 1.25 * height)
+        tall = within & (h > 0.47 * height) & (area > 0.055 * height ** 2)
+        if tall.sum() < 5:
+            continue
+        # Isolated punctuation stays with its line. Thin fragments outside the line's
+        # actual baseline are often edges of the drawing showing through a white halo.
+        first, last = np.median(y[tall]), np.median((y + h)[tall])
+        glyph |= tall | (within & (y < last + 0.08 * height) & (y + h > first - 0.12 * height))
+        cv2.rectangle(band, (round(l), round(t)), (round(r), round(b)), 1, -1)
+    glyph[0] = False
+    return glyph[labels], band > 0, labels, stats
+
+
+def rebuild_display_lines(out, th, en_c, mask, src_rects, en_rects, scale, donors):
+    """Preserve source art around wide display lines, using a sharp aligned edition as evidence."""
+    if not donors or not src_rects or not en_rects:
+        return
+
+    def bounds(rects, min_aspect=0):
+        lines = []
+        for rect in rects:
+            w, h = sorted(rect[1], reverse=True)
+            if w < min_aspect * h:
+                continue
+            pos = cv2.boxPoints(rect) / scale
+            lines.append((*pos.min(axis=0), *pos.max(axis=0), h / scale))
+        return lines
+
+    H, W = mask.shape
+    src = [line for line in bounds(src_rects, 6) if line[2] - line[0] >= max(0.4 * W, 10 * line[4])]
+    eng = bounds(en_rects, 6)
+    all_english = bounds(en_rects)
+    if not src or not eng:
+        return
+    wide = np.zeros((H, W), np.uint8)
+    for l, t, r, b, h in src:
+        cv2.rectangle(wide, (round(l - h), round(t - h)), (round(r + h), round(b + h)), 1, -1)
+    _, labels, regions, _ = cv2.connectedComponentsWithStats(wide)
+    grow = lambda m, r: cv2.dilate(m.astype(np.uint8),
+                                  cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2)) > 0
+    blur = lambda im: cv2.GaussianBlur(im.astype(np.float32), (0, 0), 1.6)
+    for group, (x, y, w, h, _) in enumerate(regions[1:], 1):
+        def overlaps(line):
+            l, t, r, b, _ = line
+            cx, cy = int(np.clip((l + r) / 2, 0, W - 1)), int(np.clip((t + b) / 2, 0, H - 1))
+            return labels[cy, cx] == group
+
+        source_lines = [line for line in src if overlaps(line)]
+        english_lines = [line for line in eng if overlaps(line)]
+        if not source_lines or not english_lines:
+            continue
+        pad = int(max(line[4] for line in source_lines))
+        x0, y0 = max(0, x - pad), max(0, y - pad)
+        sl = np.s_[y0:min(H, y + h + pad), x0:min(W, x + w + pad)]
+        active = mask[sl] > 0
+        sg = cv2.cvtColor(th[sl], cv2.COLOR_BGR2GRAY)
+        eg = cv2.cvtColor(en_c[sl], cv2.COLOR_BGR2GRAY)
+        source_ink, source_band, _, _ = display_line_ink(sg, source_lines, x0, y0)
+        english_ink, english_band, components, stats = display_line_ink(eg, english_lines, x0, y0)
+        if source_ink.sum() < 100 or english_ink.sum() < 100:
+            continue
+        sb, eb = blur(sg), blur(eg)
+        # Use unchanged print to identify the same master and align its linework locally.
+        clean = ~active & ~source_band & ~english_band
+        refs = []
+        for donor, valid in donors:
+            dg = donor[sl]
+            sample = clean & valid[sl]
+            sharp, corr = donor_quality(dg, sg, sample)
+            if sharp >= 0.72 and corr >= 0.70:
+                refs.append((corr, dg, sample, valid[sl]))
+        if not refs:
+            continue
+        _, dg, sample, valid = max(refs, key=lambda item: item[0])
+        db = blur(dg)
+        try:
+            criteria = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 30, 1e-4)
+            _, transform = cv2.findTransformECC(sb, db, np.eye(2, 3, dtype=np.float32),
+                                                cv2.MOTION_TRANSLATION, criteria,
+                                                sample.astype(np.uint8), 3)
+            if np.max(np.abs(transform[:, 2])) < 1:
+                dg = cv2.warpAffine(dg, transform, sg.shape[::-1], flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                                    borderMode=cv2.BORDER_REPLICATE)
+                db = blur(dg)
+        except cv2.error:
+            pass
+
+        # OCR lines outside the group can still cross its write mask. Also protect
+        # isolated English ink on light print, including marks OCR did not box.
+        other_text = np.zeros(sg.shape, np.uint8)
+        for l, t, r, b, height in all_english:
+            if (l, t, r, b, height) in english_lines:
+                continue
+            margin = max(2, 0.15 * height)
+            cv2.rectangle(other_text, (round(l - x0 - margin), round(t - y0 - margin)),
+                          (round(r - x0 + margin), round(b - y0 + margin)), 1, -1)
+        on_paper = (sb > 235) & (db > 235)
+        paper_ink = grow(english_only_ink(sg, eg) & english_only_ink(dg, eg) & on_paper, 2)
+        eligible = active & valid & (other_text == 0)
+        source_print = sb < 245
+        print_pad = 2 * SY_GROW + SY_RING
+
+        # A display title on paper can run right up against a printed panel. Preserve
+        # confirmed source art there, and keep the margin paper when the title is removed.
+        english_rim = grow(english_ink, SY_RING + 1)
+        english_paper = english_band & ~english_rim
+        paper_share = np.count_nonzero(english_paper & (eg > 240)) / max(english_paper.sum(), 1)
+        if os.environ.get("MT_LOCKDBG"):
+            print(f"display: {x},{y} paper={paper_share:.3f} source ink={source_ink.sum()}", flush=True)
+        if paper_share > 0.93:
+            near_line = grow(source_band | english_band, max(2 * SY_GROW, pad // 2))
+            area = eligible & near_line & ~paper_ink
+            agree = np.abs(sb - db) < 22
+            printed = grow(source_print & (db < 245) & agree, print_pad)
+            common = area & printed & ~english_rim & ~grow(source_ink, 2) & agree
+            # A mark left by source lettering can extend beyond its OCR glyphs.
+            # Require darker source ink nearby before clearing its residual pixels.
+            old_marks = (sb + 20 < db) & grow(source_band, SY_RING)
+            composite_gray = cv2.cvtColor(out[sl], cv2.COLOR_BGR2GRAY)
+            residual = grow(old_marks & (composite_gray < 235), SY_GROW)
+            paper = area & (printed | residual) & ~grow(english_ink, 2)
+            paper &= (eg > 246) & (dg > 245) & grow(composite_gray < 245, 2)
+            out[sl][common] = th[sl][common]
+            out[sl][paper] = 255
+            if os.environ.get("MT_LOCKDBG"):
+                print(f"display paper: common {common.sum()} paper {paper.sum()}", flush=True)
+            continue
+
+        # The alternate edition must expose the print under the old caption.
+        # A translated caption of its own has a run of glyphs in the same band.
+        donor_ink, _, _, _ = display_line_ink(dg, source_lines + english_lines, x0, y0)
+        if os.environ.get("MT_LOCKDBG"):
+            print(f"display: donor ink={donor_ink.sum()} outline over ink={(english_rim & (eg > 235) & (db < 80)).sum()}",
+                  flush=True)
+        if donor_ink.sum() > 0.08 * source_ink.sum():
+            continue
+        if (english_rim & (eg > 235) & (db < 80)).sum() < 200:
+            continue
+        # Remove even small art strokes from the glyphs when the same stroke and
+        # its immediate surround are already present on the unlettered print.
+        nearby = cv2.boxFilter((np.abs(db - eb) < 22).astype(np.float32), -1, (7, 7)) > 0.85
+        common = np.bincount(components[english_ink & nearby], minlength=len(stats))
+        english_ink &= common[components] < 0.8 * stats[components, cv2.CC_STAT_AREA]
+        # Fill letter counters with the same white as the outer outline.
+        silhouette = english_ink.astype(np.uint8)
+        contours, _ = cv2.findContours(silhouette, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(silhouette, contours, -1, 1, cv2.FILLED)
+        distance = cv2.distanceTransform(1 - silhouette, cv2.DIST_L2, 5)
+        outline = np.clip(SY_RING + 0.5 - distance, 0, 1)
+        changed = (np.abs(sb - db) > 20) & grow(source_band, SY_RING)
+        damaged = grow(changed, 3) & grow(source_band, SY_RING + 2)
+        # The sampling margin can reach the next block of text below the caption.
+        end = int(max(line[3] for line in source_lines + english_lines)) - y0 + 2 * SY_RING
+        region = eligible & (grow(source_print, print_pad) | damaged)
+        region &= np.arange(sg.shape[0])[:, None] < end
+        # Keep the artwork writes outside the glyphs and composite their English
+        # ink separately with the same edge treatment as the redrawn outline.
+        edge = region & grow(english_ink, 1)
+        restore = region & ~edge & ~paper_ink
+        window = out[sl]
+        window[restore] = th[sl][restore]
+        window[restore & damaged] = dg[restore & damaged, None]
+        if SY_LOCK:
+            clean_caption_stubs(window, dg, restore, outline >= 0.5, valid)
+        white = restore & (outline > 0)
+        weight = outline[white, None]
+        window[white] = np.rint(window[white] * (1 - weight) + 255 * weight).astype(np.uint8)
+        window[edge] = np.minimum(255, eg[edge].astype(np.float32) * (255.0 / 225)).astype(np.uint8)[:, None]
+        if os.environ.get("MT_LOCKDBG"):
+            print(f"display outline: donor {int((restore & damaged).sum())}", flush=True)
+
+
+def clean_caption_stubs(out, donor, area, outline, valid):
+    """Continue a dot screen over short line fragments exposed between an outline and solid ink."""
+    kernel = lambda r: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2)
+    dg = donor.astype(np.float32)
+    ink = cv2.GaussianBlur(dg, (0, 0), 0.85) < 115
+    bulk = cv2.morphologyEx(ink.astype(np.uint8), cv2.MORPH_OPEN, kernel(4)) > 0
+    strand = ink & ~bulk & ~outline & area
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(strand.astype(np.uint8), connectivity=8)
+    rim = cv2.dilate(outline.astype(np.uint8), kernel(2)) > 0
+    solid = cv2.dilate(bulk.astype(np.uint8), kernel(2)) > 0
+    on_rim = np.bincount(labels[strand & rim], minlength=len(stats)) > 0
+    on_solid = np.bincount(labels[strand & solid], minlength=len(stats)) > 0
+    _, _, w, h, count = stats.T
+    stub = on_rim & on_solid & (w >= 2 * h) & (w <= 18) & (h <= 6) & (count >= 8)
+    if not stub.any():
+        return
+    replace = (cv2.dilate(stub[labels].astype(np.uint8), kernel(2)) > 0) & ~bulk & ~outline & area
+    target = cv2.dilate(replace.astype(np.uint8), kernel(4)) > 0
+    screen, used = phase_screens(dg, dg, target, ink | ~valid, blank=True)
+    replace &= used
+    out[replace] = screen[replace, None]
+
+
 def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None, words=None,
                     sr_everywhere=False, tone=True, curve=True, src_words=None, exclude=None, rebuild=True,
                     donors=None):
@@ -3012,6 +3218,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             en_src_pos(words, affines), en_src_lines(words, affines),
             want_speech=True, want_source_balloon=True, want_repeated_labels=True)
     for j, (en, en_sr, Wf, Ws, S, a) in enumerate(en_items):
+        source = out
         src_rects = [((S * (b["x"] + b["w"] / 2), S * (b["y"] + b["h"] / 2)), (S * b["w"], S * b["h"]),
                       float(np.degrees(b.get("r", 0)))) for b in src_words] if src_words else None
         ms, field, n_stray, wm, swm = text_mask_small(a, en, Ws, local=local, stray=stray,
@@ -3144,6 +3351,10 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             # of a different edition's letter on the paper.
             alpha[speech & (original_mask >= 250) & (v > 0)] = 1
         out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
+        if compose == "synth" and SY_RESTYLE and donors and src_rects and words and words[j]:
+            eligible = np.where(~(kept | speech), mask, 0) if sfx_k is not None else mask
+            rebuild_display_lines(out, source, en_c, eligible, src_rects,
+                                  word_boxes_small(words[j], Ws, field), S, donors)
         full = np.maximum(full, mask)
     if sfx_k is not None:
         # Use the original print throughout a source-selected balloon, including its paper
