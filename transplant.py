@@ -3826,6 +3826,53 @@ def clean_caption_stubs(out, donor, area, outline, valid):
     out[replace] = screen[replace, None]
 
 
+def restore_straight_rules(out, source, english, mask):
+    """Keep shared printed rules where lettering replacement has lightened the stroke."""
+    sg = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+    og = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
+    damaged = (sg < 110) & (og > 145) & (mask > 0)
+    if not damaged.any():
+        return
+
+    for vertical in (False, True):
+        src, eng, result, lost, active = (sg, english, og, damaged, mask)
+        if vertical:
+            src, eng, result, lost, active = (src.T, eng.T, result.T, lost.T, active.T)
+
+        def runs(gray):
+            ink = (gray < 110).astype(np.uint8)
+            ink = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((1, 7), np.uint8))
+            return cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, 121), np.uint8))
+
+        # Both editions must print a long, thin stroke at the same place (OP 1198 p12).
+        rule = runs(src) & cv2.dilate(runs(eng), np.ones((5, 1), np.uint8))
+        thick = cv2.morphologyEx(rule, cv2.MORPH_OPEN, np.ones((9, 1), np.uint8))
+        rule &= 1 - thick
+        gap = lost & (rule > 0)
+        pale = cv2.erode(result, np.ones((5, 1), np.uint8)) > 195
+        missing = cv2.morphologyEx((gap & pale).astype(np.uint8), cv2.MORPH_OPEN,
+                                   np.ones((1, 15), np.uint8)) > 0
+        if not missing.any():
+            continue
+        # Recover the whole faded stretch around a break, including its short surviving pieces.
+        faded = cv2.morphologyEx(gap.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((1, 25), np.uint8))
+        _, sections = cv2.connectedComponents(faded)
+        span = np.isin(sections, np.unique(sections[missing])).astype(np.uint8)
+        span = cv2.dilate(span, np.ones((1, 21), np.uint8))
+        border = cv2.dilate(span, np.ones((7, 1), np.uint8)) > 0
+        border &= (cv2.dilate(rule, np.ones((5, 1), np.uint8)) > 0)
+        border &= (eng < 245) | (src > 240)
+
+        # Clear grey traces left on the English gutter paper next to the broken rule (OP 1199 p5).
+        paper = (cv2.dilate(span, np.ones((27, 1), np.uint8)) > 0)
+        paper &= (cv2.erode((eng > 245).astype(np.uint8), np.ones((1, 11), np.uint8)) > 0)
+        paper &= (active > 0) & (result > 60) & (result < 245) & ~border
+        if vertical:
+            border, paper = border.T, paper.T
+        out[border] = source[border]
+        out[paper] = english[paper, None]
+
+
 def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None, words=None,
                     sr_everywhere=False, tone=True, curve=True, src_words=None, exclude=None, rebuild=True,
                     donors=None):
@@ -4086,6 +4133,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 out[replace] = clean[replace]
         if sfx_k is not None and restore_dialogue is not None:
             mask = fixed
+        if compose == "synth":
+            restore_straight_rules(out, source, g_, mask)
         full = np.maximum(full, mask)
     if sfx_k is not None:
         # Use the original print in source-selected balloons and around the rim of translated
