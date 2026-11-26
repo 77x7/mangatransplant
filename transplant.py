@@ -2606,11 +2606,16 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         inside = lambda r, c: cv2.pointPolygonTest(cv2.boxPoints(r).astype(np.float32), c, False) >= 0
         for i, (ln, p) in enumerate(zip(lines, para)):
             # (a common word, "UM!!" read out of "BRUUM!!", unless it is in a sentence)
-            if flags[i][0] or (p and (ln["tok"].upper() not in _COMMON or sent[i])) or ln["stop"] or len(ln["tok"]) < 2 \
-                    or ln["multi"]:
+            # (a read of a kept effect with its trailing dots seen as a period, "ZSH." of "ZSH...",
+            # is that effect too, sentence or not)
+            lt_ = lambda t: re.sub(r"[^A-Z]", "", t.upper())
+            same_kept = lambda o: lt_(o["tok"]) == lt_(ln["tok"])
+            if flags[i][0] or len(ln["tok"]) < 2 or ln["multi"]:
                 continue
+            loose = (p and (ln["tok"].upper() not in _COMMON or sent[i])) or ln["stop"]
             for o, (sf, g) in zip(lines, flags):
-                if sf and o is not ln and (inside(o["rect"], ln["rect"][0]) or inside(ln["rect"], o["rect"][0])):
+                if sf and o is not ln and (not loose or same_kept(o)) \
+                        and (inside(o["rect"], ln["rect"][0]) or inside(ln["rect"], o["rect"][0])):
                     flags[i] = (True, flags[i][1])
                     break
     dups()
@@ -2648,6 +2653,17 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         hl = min(ln["w"], ln["h"])
         c = ln["rect"][0]
         if any(np.hypot(cx - c[0], cy - c[1]) < 2.5 * max(hl, eh) for cx, cy, eh, _ in en_pos or []):
+            flags[i] = (True, flags[i][1])
+    # a common word drawn well above the dialogue size on the art, where the English page letters
+    # a label of that sound ("DO" / "DOOM!!" by ド, OP 1197 p13): the effect, not the word "do"
+    lt3 = lambda t: re.sub(r"[^A-Z]", "", t.upper())
+    for i, ln in enumerate(lines):
+        hl = min(ln["w"], ln["h"])
+        if flags[i][0] or ln["multi"] or ln["stop"] or inbub[i] or len(lt3(ln["tok"])) < 2 or hl < 1.5 * tall:
+            continue
+        c = ln["rect"][0]
+        if any(lt3(t_).startswith(lt3(ln["tok"])) and np.hypot(cx - c[0], cy - c[1]) < 2.5 * max(hl, eh)
+               for cx, cy, eh, t_ in en_pos or []):
             flags[i] = (True, flags[i][1])
     # the same words in both editions, the source's in display lettering (an attack's name,
     # "COLLIER"!!, drawn bigger than its dialogue): the source's own lettering stays (owner,
