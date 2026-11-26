@@ -3240,17 +3240,13 @@ def drop_sfx(mask, keep, text, en_text=None, en_para=None, en_lines=None):
     return out, hit[lab] & zone & ~en_talk
 
 
-def balloon_sfx_exterior(gray, original, mask, keep, text, en_text, en_para, source_balloon):
-    """Find the kept effect that shares a difference component with a translated balloon."""
-    restore = np.zeros_like(keep)
-    if not en_para.any() or not keep.any() or not text.any():
-        return restore
+def lettered_balloon_interior(gray, en_text, text, source_balloon, seeds, rim):
+    """Find closed source balloon paper carrying lettering in both editions."""
     height, width = gray.shape
     _, paper, shapes, _ = cv2.connectedComponentsWithStats((gray > 200).astype(np.uint8), connectivity=4)
-    inside = np.zeros_like(keep)
-    rim = 4
+    inside = np.zeros_like(source_balloon)
     inset = np.ones((2 * rim + 1, 2 * rim + 1), np.uint8)
-    for i in np.unique(paper[en_para]):
+    for i in np.unique(paper[seeds]):
         x, y, w, h, area = shapes[i]
         if i == 0 or area < 1000 or x == 0 or y == 0 or x + w == width or y + h == height:
             continue
@@ -3259,10 +3255,20 @@ def balloon_sfx_exterior(gray, original, mask, keep, text, en_text, en_para, sou
         contours, _ = cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(region, contours, -1, 1, cv2.FILLED)
         # Both editions letter this paper. Small white pockets in the drawing can touch an OCR box.
-        if ((region & en_para[sl]).sum() < 0.09 * area or (region & text[sl]).sum() < 0.07 * area
+        if ((region & en_text[sl]).sum() < 0.09 * area or (region & text[sl]).sum() < 0.07 * area
                 or (region & source_balloon[sl]).any()):
             continue
         inside[sl] |= cv2.erode(region, inset, borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+    return inside
+
+
+def balloon_sfx_exterior(gray, original, mask, keep, text, en_text, en_para, source_balloon):
+    """Find the kept effect that shares a difference component with a translated balloon."""
+    restore = np.zeros_like(keep)
+    if not en_para.any() or not keep.any() or not text.any():
+        return restore
+    rim = 4
+    inside = lettered_balloon_interior(gray, en_para, text, source_balloon, en_para, rim)
     if not inside.any():
         return restore
 
@@ -3449,6 +3455,24 @@ def en_line_mask(en_words, Wf, shape):
         cv2.fillPoly(m, [cv2.boxPoints(((float(c[0]), float(c[1])), (w["w"] * sc + 2 * g, w["h"] * sc + 2 * g),
                                            float(np.degrees(w.get("r", 0))))).astype(np.int32)], 1)
     return m > 0
+
+
+def sfx_english_line_mask(en_words, Wf, keep):
+    """Grown English OCR boxes whose centres fall outside the kept effect."""
+    H, W = keep.shape
+    mask = np.zeros((H, W), np.uint8)
+    if not en_words:
+        return mask > 0
+    inv = cv2.invertAffineTransform(Wf)
+    sc = float(np.sqrt(abs(np.linalg.det(inv[:, :2]))))
+    for w in en_words:
+        cx, cy = inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
+        if 0 <= cx < W and 0 <= cy < H and not keep[int(cy), int(cx)]:
+            g = 0.25 * w["h"] * sc
+            rect = ((float(cx), float(cy)), (w["w"] * sc + 2 * g, w["h"] * sc + 2 * g),
+                    float(np.degrees(w.get("r", 0))))
+            cv2.fillPoly(mask, [cv2.boxPoints(rect).astype(np.int32)], 1)
+    return mask > 0
 
 
 def matched_en_lines(mask, keep, src_words, en_words, Wf):
@@ -3743,14 +3767,17 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         mask = cv2.resize(ms, (Wd, H), interpolation=cv2.INTER_LINEAR)
         if sfx_k is not None:  # the source's own translated sound effects stay as printed
             original_mask = mask
+            en_words = words[j] if words else None
             k_j, t_j, e_j, p_j = en_sfx_labels(
-                sfx_k, sfx_t, words[j] if words else None, Wf, sfx_c, src_words, repeated_labels=repeated_labels,
+                sfx_k, sfx_t, en_words, Wf, sfx_c, src_words, repeated_labels=repeated_labels,
                 page=th_gray)
-            mask, jp = drop_sfx(mask, k_j, sfx_t | t_j, t_j, p_j, en_line_mask(words[j] if words else None, Wf, (H, Wd)))
+            mask, jp = drop_sfx(mask, k_j, sfx_t | t_j, t_j, p_j, en_line_mask(en_words, Wf, (H, Wd)))
+            en_ln = sfx_english_line_mask(en_words, Wf, k_j)
+            dropped = (original_mask > 127) & (mask <= 127) & en_ln
             jp |= e_j
-            mask = unread_sfx(mask, th, en, Wf, words[j] if words else None, src_words, sfx_t)
-            mask = unlettered_effect(mask, th, en, Wf, words[j] if words else None, sfx_t)
-            mask, gone = matched_en_lines(mask, sfx_k, src_words, words[j] if words else None, Wf)
+            mask = unread_sfx(mask, th, en, Wf, en_words, src_words, sfx_t)
+            mask = unlettered_effect(mask, th, en, Wf, en_words, sfx_t)
+            mask, gone = matched_en_lines(mask, sfx_k, src_words, en_words, Wf)
             jp |= gone
             # A nearby effect's mask can reach into a dialogue balloon. Give the whole balloon
             # back to the transplanter, including unread letters and marks between OCR boxes.
@@ -3759,9 +3786,24 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                                                source_balloon)
             mask[source_balloon] = 0
             jp &= ~(speech | source_balloon)
+            # A kept effect's box can extend inside a lettered balloon (DUUR beside "BEH...!!").
+            # Restore the English line inside that rim, clear of the kept effect's own strokes.
+            restore_dialogue = None
+            paste_dialogue = None
+            seeds = dropped & k_j
+            if seeds.any():
+                inside = lettered_balloon_interior(th_gray, en_ln, sfx_t, source_balloon, seeds, rim=4)
+                if inside.any():
+                    effect_ink = cv2.dilate((sfx_c & (th_gray < 200)).astype(np.uint8),
+                                             np.ones((5, 5), np.uint8)) > 0
+                    interior = inside & en_ln & ~(effect_ink | source_art | e_j | gone)
+                    restore_dialogue = dropped & interior
+                    rim = cv2.dilate(restore_dialogue.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+                    paste_dialogue = rim & interior
             kept = ((original_mask > 127) & (mask <= 127)) | sfx_k | jp
             kept &= ~(cv2.dilate(p_j.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0)
             kept |= source_balloon
+            en_ln &= ~k_j
         en_w = warp_lettering(en, en_sr, Wf, S, (Wd, H))
         # without --sr en_w already is the Lanczos page; with it, keep a Lanczos copy as well
         en_l = warp_lettering(en, None, Wf, S, (Wd, H)) if en_sr is not None else None
@@ -3819,6 +3861,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 en_c = cv2.LUT(en_c, lut)
         if tone:
             en_c = tone_match(en_c, th, mask, v, full > 0)
+        if sfx_k is not None and paste_dialogue is not None:
+            en_ln |= paste_dialogue
         compose = os.environ.get("MT_COMPOSE") or ("synth" if rebuild else "old")
         sfx_art = sfx_paper = None
         if sfx_k is not None and jp.any():
@@ -3841,16 +3885,6 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             foreign_ink = jp & (eg_ < 200) & ~art & (paper | e_j) & ~shared
             # (never an English line's letters, which are the paste: "AAGH!!!", "HAB-" on OP 1197
             # p8; only a label taken for a kept effect is foreign there)
-            en_ln = np.zeros((H, Wd), np.uint8)
-            inv_ = cv2.invertAffineTransform(Wf)
-            sc_ = float(np.sqrt(abs(np.linalg.det(inv_[:, :2]))))
-            for w in (words[j] or []) if words else []:
-                c_ = inv_ @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
-                if 0 <= c_[0] < Wd and 0 <= c_[1] < H and not k_j[int(c_[1]), int(c_[0])]:
-                    g_ = 0.25 * w["h"] * sc_
-                    cv2.fillPoly(en_ln, [cv2.boxPoints(((float(c_[0]), float(c_[1])), (w["w"] * sc_ + 2 * g_, w["h"] * sc_ + 2 * g_),
-                                                         float(np.degrees(w.get("r", 0))))).astype(np.int32)], 1)
-            en_ln = (en_ln > 0) & ~k_j
             foreign_ink &= ~en_ln
             overlap = foreign_ink & (mask > 127)
             if overlap.any():
@@ -3877,6 +3911,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                                                  cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))) > 0
                         sfx_paper = near_effect & (bx((tg_ > 245) | source_ink) > 0.96) & paper
                         sfx_paper &= (original_mask > 127) & ~(p_j | t_j | speech | source_balloon | sfx_c | en_ln)
+                if paste_dialogue is not None:
+                    jink[paste_dialogue] = 0
                 en_c = cv2.inpaint(en_c, jink, 5, cv2.INPAINT_TELEA)
                 if sfx_art is not None:
                     en_c[sfx_art] = source[sfx_art]
@@ -3910,6 +3946,12 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             # Use the English paper as well as its letters here. A donor can bring back part
             # of a different edition's letter on the paper.
             alpha[speech & (original_mask >= 250) & (v > 0)] = 1
+            if paste_dialogue is not None:
+                # Use the balloon's English ink and paper after the synth art rebuild.
+                fixed = np.where(restore_dialogue, original_mask, mask)
+                soft = cv2.GaussianBlur(fixed, (0, 0), 1.5 / S)
+                paste_dialogue &= v > 0
+                alpha[paste_dialogue, 0] = np.maximum(alpha[paste_dialogue, 0], soft[paste_dialogue] / 255)
         out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
         if compose == "synth" and SY_RESTYLE and donors and src_rects and words and words[j]:
             eligible = np.where(~(kept | speech), mask, 0) if sfx_k is not None else mask
@@ -3933,6 +3975,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 replace &= erase > 0
                 clean = cv2.inpaint(source, erase, 5, cv2.INPAINT_TELEA)
                 out[replace] = clean[replace]
+        if sfx_k is not None and restore_dialogue is not None:
+            mask = fixed
         full = np.maximum(full, mask)
     if sfx_k is not None:
         # Use the original print in source-selected balloons and around the rim of translated
