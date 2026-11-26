@@ -3096,6 +3096,49 @@ def drop_sfx(mask, keep, text, en_text=None, en_para=None, en_lines=None):
     return out, hit[lab] & zone & ~en_talk
 
 
+def balloon_sfx_exterior(gray, original, mask, keep, text, en_text, en_para, source_balloon):
+    """Find the kept effect that shares a difference component with a translated balloon."""
+    restore = np.zeros_like(keep)
+    if not en_para.any() or not keep.any() or not text.any():
+        return restore
+    height, width = gray.shape
+    _, paper, shapes, _ = cv2.connectedComponentsWithStats((gray > 200).astype(np.uint8), connectivity=4)
+    inside = np.zeros_like(keep)
+    rim = 4
+    inset = np.ones((2 * rim + 1, 2 * rim + 1), np.uint8)
+    for i in np.unique(paper[en_para]):
+        x, y, w, h, area = shapes[i]
+        if i == 0 or area < 1000 or x == 0 or y == 0 or x + w == width or y + h == height:
+            continue
+        sl = np.s_[y:y + h, x:x + w]
+        region = (paper[sl] == i).astype(np.uint8)
+        contours, _ = cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(region, contours, -1, 1, cv2.FILLED)
+        # Both editions letter this paper. Small white pockets in the drawing can touch an OCR box.
+        if ((region & en_para[sl]).sum() < 0.09 * area or (region & text[sl]).sum() < 0.07 * area
+                or (region & source_balloon[sl]).any()):
+            continue
+        inside[sl] |= cv2.erode(region, inset, borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+    if not inside.any():
+        return restore
+
+    # Split the difference mask at the source rim before following the kept effect across the art
+    # (the speed lines beside "WHAT'S GOING ON HERE?!" on OP 1198 p7).
+    _, outside = cv2.connectedComponents(((original > 0) & ~inside & ~source_balloon).astype(np.uint8))
+    near = cv2.dilate(inside.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    fringe = rim + int(LA_GROW + LA_FEATHER)
+    feather = np.ones((2 * fringe + 1, 2 * fringe + 1), np.uint8)
+    far = cv2.dilate(inside.astype(np.uint8), feather) == 0
+    # A strip within the feather can be the same rim a few pixels out of alignment. An exterior
+    # connected to a kept effect and still active past it can paste the English edition's kana.
+    effect = np.intersect1d(np.unique(outside[near]), np.unique(outside[keep & (mask <= 127)]))
+    effect = np.intersect1d(effect, np.unique(outside[far & (mask > 127)]))
+    effect = np.setdiff1d(effect, np.unique(outside[en_text | en_para]))
+    if len(effect):
+        restore = (outside > 0) & np.isin(outside, effect) & ~text
+    return restore
+
+
 def unread_sfx(mask, th, en, Wf, en_words, src_words, text):
     """The source's own sound effect that Lens did not read (a diagonal "CRRRR" over the English
     page's Japanese ギギ, OP 1197 p3): a lettering-mask component with no English line and no
@@ -3482,11 +3525,13 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
     sfx_k = sfx_t = None
     if os.environ.get("MT_KEEP_SFX", "0") == "1":
         affines = [it[2] for it in en_items]
+        th_gray = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY)
         sfx_k, sfx_t, sfx_c, speech, source_balloon, repeated_labels = sfx_keep(
-            cv2.cvtColor(th, cv2.COLOR_BGR2GRAY), src_words,
+            th_gray, src_words,
             [w for ws in words for w in (ws or [])] if words else None,
             en_src_pos(words, affines), en_src_lines(words, affines),
             want_speech=True, want_source_balloon=True, want_repeated_labels=True)
+        source_art = np.zeros_like(source_balloon)
     for j, (en, en_sr, Wf, Ws, S, a) in enumerate(en_items):
         source = out
         src_rects = [((S * (b["x"] + b["w"] / 2), S * (b["y"] + b["h"] / 2)), (S * b["w"], S * b["h"]),
@@ -3509,6 +3554,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             # A nearby effect's mask can reach into a dialogue balloon. Give the whole balloon
             # back to the transplanter, including unread letters and marks between OCR boxes.
             mask[speech] = original_mask[speech]
+            source_art |= balloon_sfx_exterior(th_gray, original_mask, mask, k_j, sfx_t, t_j, p_j,
+                                               source_balloon)
             mask[source_balloon] = 0
             jp &= ~(speech | source_balloon)
             kept = ((original_mask > 127) & (mask <= 127)) | sfx_k | jp
@@ -3593,6 +3640,10 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                               cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
             if jink.any():
                 en_c = cv2.inpaint(en_c, jink, 5, cv2.INPAINT_TELEA)
+        if sfx_k is not None and source_art.any():
+            # Keep the differing art out of the blend, after the tone curve has treated it as a patch.
+            mask[source_art] = 0
+            kept |= source_art
         compose = os.environ.get("MT_COMPOSE") or ("synth" if rebuild else "old")
         if compose == "old":
             alpha = cv2.GaussianBlur(mask, (0, 0), 1.5 / S).astype(np.float32)[..., None] / 255
@@ -3627,9 +3678,10 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                                   word_boxes_small(words[j], Ws, field), S, donors)
         full = np.maximum(full, mask)
     if sfx_k is not None:
-        # Use the original print throughout a source-selected balloon, including its paper
-        # between OCR lines and any pixels reached by a neighboring blend or hole feather.
-        out[source_balloon] = th[source_balloon]
+        # Use the original print in source-selected balloons and around the rim of translated
+        # balloons next to a kept effect, including pixels reached by a neighbouring feather.
+        protected = source_balloon | source_art
+        out[protected] = th[protected]
     if debug is not None:
         dbg = th.copy()
         sel = full > 127
