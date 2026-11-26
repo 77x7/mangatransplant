@@ -2684,6 +2684,17 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         c = ln["rect"][0]
         if any(np.hypot(cx - c[0], cy - c[1]) < 2.5 * max(hl, eh) for cx, cy, eh, _ in en_pos or []):
             flags[i] = (True, flags[i][1])
+    # a cry cut off by a dash on the art, out of any bubble or sentence and spelt as a cry ("VAH-" and
+    # "GYAAH-" of a crowd, OP 1199 p1, whose English labels Lens did not read): an effect, though
+    # the dash reads as punctuation
+    for i, (ln, p) in enumerate(zip(lines, para)):
+        lt_c = re.sub(r"[^A-Z]", "", ln["tok"].upper())
+        if flags[i][0] or p or inbub[i] or sent[i] or ln["multi"] or len(lt_c) < 3 \
+                or not re.search(r"[-–—]\s*$", ln["text"]) or not cry_spelling.search(lt_c):
+            continue
+        flags[i] = (True, flags[i][1])
+        if os.environ.get("MT_DBG"):
+            print("cut cry:", repr(ln["text"]), flush=True)
     # a common word drawn well above the dialogue size on the art, where the English page letters
     # a label of that sound ("DO" / "DOOM!!" by ド, OP 1197 p13): the effect, not the word "do"
     lt3 = lambda t: re.sub(r"[^A-Z]", "", t.upper())
@@ -3002,7 +3013,8 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
                                                       float(np.degrees(w.get("r", 0))))).astype(np.int32)], 1)
             continue
         # a label stands alone; a word stacked in a column of lines is dialogue ("REGEN-ERATIVE")
-        stacked = any(o is not w and not _kana_misread(o["text"])
+        # (a lone letter under it is a misread of the art, "C" under "FWOOO" on OP 1199 p2)
+        stacked = any(o is not w and not _kana_misread(o["text"]) and not noise(o["text"])
                       and 0.5 * w["h"] < abs((o["y"] + o["h"] / 2) - (w["y"] + w["h"] / 2)) < 2.6 * w["h"]
                       and min(o["x"] + o["w"], w["x"] + w["w"]) - max(o["x"], w["x"]) > 0.3 * min(o["w"], w["w"])
                       for o in en_words)
