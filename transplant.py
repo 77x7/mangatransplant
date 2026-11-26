@@ -2606,6 +2606,27 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         if os.environ.get("MT_DBG"):
             print("line", "BUB" if inbub[-1] else "", repr(ln["text"]), int(ln["x"]), int(ln["y"]), int(ln["h"]), "para", p, "sent", sent[len(flags) - 1],
                   "flat %.2f" % flat, "tall %.0f" % tall, "sfx", flags[-1][0])
+    # a shout in a bubble one word a line, at shouting size on plain paper ("ESCUDO" / "DELE!!!",
+    # OP 1197 p14): a lone word of a sentence stacked under or over another of its sentence's
+    # words at the same size is dialogue, not an effect
+    for i, ln in enumerate(lines):
+        if not flags[i][0] or ln["multi"] or big_[i] or ln["repeats"] or not sent[i] or flats[i] < 0.6:
+            continue
+        hl = min(ln["w"], ln["h"])
+        for j, o in enumerate(lines):
+            if j == i or flags[j][0] or not sent[j] or _same_word(o["tok"], ln["tok"]):
+                continue
+            ho = min(o["w"], o["h"])
+            dy = abs((ln["y"] + ln["h"] / 2) - (o["y"] + o["h"] / 2))
+            # (centred on each other, in the same bubble or none: an effect beside a bubble's
+            # "Arf" is not its line, "CREEC..." on OP 1197 p12)
+            if max(hl, ho) < 1.3 * min(hl, ho) and 0.5 * max(hl, ho) < dy < 1.6 * max(hl, ho) \
+                    and inbub[i] == inbub[j] \
+                    and abs((ln["x"] + ln["w"] / 2) - (o["x"] + o["w"] / 2)) < 0.25 * max(ln["w"], o["w"]):
+                flags[i] = (False, flags[i][1])
+                if os.environ.get("MT_DBG"):
+                    print("shout column:", repr(ln["text"]), "under", repr(o["text"]), flush=True)
+                break
     # Lens often reads one effect twice, once at another angle ("GHOO" turned, "GHOOO" level;
     # "OOHM" and "WHOO" upside down): a lone word whose centre lies in a kept effect's box is
     # that effect, else its dialogue box would cut the kept one open
