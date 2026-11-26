@@ -2476,11 +2476,26 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
     hs = [min(ln["w"], ln["h"]) for ln in lines if ln["multi"]]
     # (a page with no dialogue lines: about 1.6x the usual line height, ~1.1% of the page)
     tall = 1.6 * float(np.median(hs)) if hs else 0.018 * H
+    # a word repeated down its own column is a laugh or cry ("WA / HA / HA / HA" on OP 1198 p4),
+    # never a paragraph's line, even beside one
+    def laugh(ln, top=True):
+        hl = min(ln["w"], ln["h"])
+        cx, cy = ln["x"] + ln["w"] / 2, ln["y"] + ln["h"] / 2
+        # (and the word it starts with, "WA" over the "HA"s)
+        if top and not ln["multi"] and any(
+                o is not ln and laugh(o, False) and 0.6 * hl < min(o["w"], o["h"]) < 1.4 * hl
+                and 0.5 * hl < abs(o["y"] + o["h"] / 2 - cy) < 1.8 * hl and abs(o["x"] + o["w"] / 2 - cx) < 2 * hl
+                for o in lines):
+            return True
+        return not ln["multi"] and any(
+            o is not ln and re.sub(r"[^A-Z]", "", o["tok"].upper()) == re.sub(r"[^A-Z]", "", ln["tok"].upper())
+            and 0.5 * hl < abs(o["y"] + o["h"] / 2 - cy) < 5 * hl and abs(o["x"] + o["w"] / 2 - cx) < 3 * hl
+            for o in lines)
     # paragraphs: a one-word line next to a multi-word or common-word line belongs to it
     def grow(para):
       for _ in range(4):
         for i, ln in enumerate(lines):
-            if para[i]:
+            if para[i] or laugh(ln):
                 continue
             for j, o in enumerate(lines):
                 hl, ho = min(ln["w"], ln["h"]), min(o["w"], o["h"])  # same lettering size only
@@ -2542,7 +2557,9 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         if para[i] or not colw(ln):
             continue
         for j, o in enumerate(lines):
-            if j == i or not colw(o) or _same_word(ln["tok"], o["tok"]):
+            # (nor a laugh down the art, "WA / HA / HA / HA" on OP 1198 p4: a word repeated down
+            # its own column is a cry, not a sentence)
+            if j == i or not colw(o) or _same_word(ln["tok"], o["tok"]) or laugh(ln) or laugh(o):
                 continue
             hl, ho = min(ln["w"], ln["h"]), min(o["w"], o["h"])
             dy = abs((ln["y"] + ln["h"] / 2) - (o["y"] + o["h"] / 2))
@@ -2565,6 +2582,13 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
     flags, flats, big_, inbub, balloons = [], [], [], [], {}
     # closed white areas (bubbles): a paper region that does not reach the page edge
     pn, plab, pst, _ = cv2.connectedComponentsWithStats((th_gray > 200).astype(np.uint8), connectivity=4)
+    trails = lambda ln: re.search(r"\.\.|…", ln["text"])
+    def stacked_on(ln):
+        hl = min(ln["w"], ln["h"])
+        cy = ln["y"] + ln["h"] / 2
+        return any(o is not ln and not _same_word(o["tok"], ln["tok"]) and 0.6 * hl < min(o["w"], o["h"]) < 1.6 * hl
+                   and 0.5 * hl < abs(o["y"] + o["h"] / 2 - cy) < 1.8 * hl
+                   and min(ln["x"] + ln["w"], o["x"] + o["w"]) - max(ln["x"], o["x"]) > 0 for o in lines)
     for ln, p in zip(lines, para):
         box = np.zeros((H, W), np.uint8)
         cv2.fillPoly(box, [cv2.boxPoints(ln["rect"]).astype(np.int32)], 1)
@@ -2600,7 +2624,15 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
                                    # common one: "UM!!", the part Lens read of "DUUUM!!")
                                    or (sz > 2 * tall and not ln["multi"] and len(ln["tok"]) >= 2 and not inbub[-1] and not p))
         flags.append(((ln["repeats"] or big or (not (p and not com) and not (com and sent[len(flags)]) and not ln["multi"]
-                               and (flat < 0.4 or (not com and min(ln["w"], ln["h"]) > tall))))
+                               and (flat < 0.4 or (not com and min(ln["w"], ln["h"]) > tall)
+                                    # (or on paper out of any bubble or sentence, lettered well above
+                                    # the dialogue size: "BRUM" on OP 1198 p2, whose big dialogue
+                                    # lifts the size bar)
+                                    # (alone, not trailing off: a cry stacked in lines or ending in
+                                    # "...", "Arf..." or "GA HA / HA HA", is a bubble's speech)
+                                    or (not com and not sent[len(flags)] and not inbub[-1]
+                                        and min(ln["w"], ln["h"]) > 0.75 * tall and not trails(ln)
+                                        and not stacked_on(ln)))))
                       and not ln["stop"] and (len(ln["tok"]) >= 2 or big), g))
         big_.append(big)
         if os.environ.get("MT_DBG"):
