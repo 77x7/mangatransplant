@@ -2550,6 +2550,15 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
                     and abs((ln["x"] + ln["w"] / 2) - (o["x"] + o["w"] / 2)) < 0.25 * max(ln["w"], o["w"]):
                 para[i] = True
                 break
+    # another Lens read of a paragraph's line at the same spot is that line, whatever size this
+    # read gave its box ("KAMABAKKA" read taller than "KAMABAKKA...)" under "REINO DE", OP 1197)
+    lt_ = lambda t: re.sub(r"[^A-Z]", "", t.upper())
+    on = lambda r, c: cv2.pointPolygonTest(cv2.boxPoints(r).astype(np.float32), c, False) >= 0
+    for i, ln in enumerate(lines):
+        if not para[i] and not ln["multi"] and len(lt_(ln["tok"])) >= 3 and any(
+                para[j] and j != i and lt_(o["tok"]) == lt_(ln["tok"])
+                and (on(o["rect"], ln["rect"][0]) or on(ln["rect"], o["rect"][0])) for j, o in enumerate(lines)):
+            para[i] = True
     # floating dialogue on art ("EM / KANAGAWA, / HÁ VÁRIAS"): a common word stacked with a
     # sentence's lines, whose own seeds are multi-word or punctuated lines, not common words
     sent = grow([ln["prose"] or ln["stop"] for ln in lines])
