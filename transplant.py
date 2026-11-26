@@ -1817,6 +1817,56 @@ def repair_caption_texture(out, source, english, active, protected, forbid, coar
     return repaired
 
 
+def shared_balloon_paper(source, english, glow, dots):
+    """Find enclosed paper with a matching outline in both editions near a suspected glow."""
+    paper = np.zeros_like(glow)
+    if not glow.any():
+        return paper
+
+    def components(gray):
+        return cv2.connectedComponentsWithStats((gray > 235).astype(np.uint8), connectivity=4)[1:3]
+
+    def interior(labels, shape, label):
+        x, y, w, h, _ = shape
+        region = (labels[y:y + h, x:x + w] == label).astype(np.uint8)
+        contours, _ = cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(region, contours, -1, 1, cv2.FILLED)
+        return region > 0
+
+    height, width = source.shape
+
+    def enclosed(shape):
+        x, y, w, h, area = shape
+        return area >= 1000 and x > 0 and y > 0 and x + w < width and y + h < height
+
+    src_labels, src_shapes = components(source)
+    candidates = [i for i in np.unique(src_labels[glow]) if i and enclosed(src_shapes[i])]
+    if not candidates:
+        return paper
+    en_labels, en_shapes = components(english)
+    for i in candidates:
+        x, y, w, h, _ = src_shapes[i]
+        sl = np.s_[y:y + h, x:x + w]
+        src = interior(src_labels, src_shapes[i], i)
+        # A white region around sparse stipple can be connected too.
+        if dots[sl][src].mean() >= 0.01:
+            continue
+        counts = np.bincount(en_labels[sl][src])
+        if len(counts) < 2:
+            continue
+        j = counts[1:].argmax() + 1
+        if not enclosed(en_shapes[j]):
+            continue
+        ex, ey, ew, eh, _ = en_shapes[j]
+        x0, y0 = max(x, ex), max(y, ey)
+        x1, y1 = min(x + w, ex + ew), min(y + h, ey + eh)
+        eng = interior(en_labels, en_shapes[j], j)
+        common = src[y0 - y:y1 - y, x0 - x:x1 - x] & eng[y0 - ey:y1 - ey, x0 - ex:x1 - ex]
+        if common.sum() >= 0.90 * max(src.sum(), eng.sum()):
+            paper[y0:y1, x0:x1] |= common
+    return paper
+
+
 def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     """Where the source has its own lettering and the English page shows art, rebuild that art
     from the source print itself instead of pasting the softer upscaled English pixels.
@@ -1885,6 +1935,18 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     # SFX balloon round white letters, OP 1198 p12)
     glow &= (t3 < SY_GLOW_SRCPAPER) & (e3 > SY_GLOW_EDARK)
     glow = cv2.morphologyEx(glow.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)) > 0
+    # The grown screen reaches into real balloon paper. Restore that paper at
+    # the end so the rebuild keeps the same context along the outline.
+    balloon_paper = shared_balloon_paper(tg, eg, glow, dots)
+    balloon_paper &= (eg > 245) & (alpha > 0.05)
+    # Include the feather around fills that grew past the detected glow.
+    balloon_paper &= cv2.dilate(glow.astype(np.uint8), np.ones((27, 27), np.uint8)) > 0
+
+    def finish(out, soft, letter, opaque):
+        out[balloon_paper] = en_c[balloon_paper]
+        soft[balloon_paper] = 1
+        return out, soft, letter, opaque & ~balloon_paper
+
     if glow.sum() > 400:
         # the guide there: the source print's own tone, its lettering left out (6 px blur)
         fr = (cv2.dilate(sink, np.ones((7, 7), np.uint8)) == 0).astype(np.float32)
@@ -2112,7 +2174,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
             out[blank_used] = blank_screen[blank_used, None]
             soft[blank_used] = 1
             opaque &= ~blank_used
-        return out, soft, flat_letter, opaque
+        return finish(out, soft, flat_letter, opaque)
     # preference per hole, best first by the held-out benchmark: donor art (above), the model, the
     # dot-grid lock / patch rebuild, the English page. Each fill must pass the rebuild checks
     grow = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_GROW + 1,) * 2)
@@ -2165,6 +2227,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
         if os.environ.get("MT_SRCMAP"):
             sm[caption] = (sm[caption] * 0.4 + np.array([255, 255, 0]) * 0.6).astype(np.uint8)
     if os.environ.get("MT_SRCMAP"):
+        sm[balloon_paper] = (sm[balloon_paper] * 0.4 + np.array([255, 0, 0]) * 0.6).astype(np.uint8)
         cv2.imwrite(os.environ["MT_SRCMAP"], sm)
     soft = cv2.GaussianBlur(hole.astype(np.float32), (0, 0), 1.0)
     opaque = (flat_letter & solid) | white_letters
@@ -2173,7 +2236,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
         out[blank_used] = blank_screen[blank_used, None]
         soft[blank_used] = 1
         opaque &= ~blank_used
-    return out, np.maximum(soft, hole.astype(np.float32)), flat_letter, opaque
+    return finish(out, np.maximum(soft, hole.astype(np.float32)), flat_letter, opaque)
 
 
 def restyle_screen_text(out, tg, eg, en_c, hole, flat_letter, glow, screen, near, eletter, forbid, sdark,
