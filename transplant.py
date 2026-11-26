@@ -2495,6 +2495,19 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
     # (a two-word line of rare words and no punctuation, "ONGAH GA", is an effect read in two
     # parts, not a sentence to stack dialogue on)
     en_repeats = [(x, y, h, sound) for x, y, h, t in en_lines or [] if (sound := _repeated_sfx(t))]
+    # A big effect of one sound beaten out ("TUM TUM!! TUM DUTUUUM!!", read as one line with
+    # "TU" and "DU", which are Portuguese words): a rare word of 3+ letters said twice or more,
+    # drawn at twice the dialogue size, is no sentence; nor is another read of it at that size
+    # ("TUM TU") whose rare words are that sound
+    big_multi = lambda ln: ln["multi"] and min(ln["w"], ln["h"]) > 2 * tall and not ln["stop"]
+    rare = lambda ln: [t for t in ln["tok"].upper().split() if len(t) >= 3 and t not in _COMMON]
+    for ln in lines:
+        toks = ln["tok"].upper().split()
+        ln["chant"] = big_multi(ln) and any(toks.count(t) >= 2 for t in rare(ln))
+    chant_words = {t for ln in lines if ln["chant"] for t in rare(ln)}
+    for ln in lines:
+        if big_multi(ln) and rare(ln) and set(rare(ln)) <= chant_words:
+            ln["chant"] = True
     for ln in lines:
         cx, cy = ln["rect"][0]
         size = min(ln["w"], ln["h"])
@@ -2505,7 +2518,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
             if 1.3 * height < size and np.hypot(cx - x, cy - y) < 2 * size
         } if size > tall and _repeated_sfx(ln["text"]) else set()
         # (or a comma inside it: "CHEGA, LOKI!!")
-        ln["prose"] = ln["multi"] and not ln["repeats"] and (
+        ln["prose"] = ln["multi"] and not ln["repeats"] and not ln["chant"] and (
             ln["stop"] or re.search(r",\s", ln["text"]) or len(ln["tok"].split()) >= 3
             or any(t.upper() in _COMMON for t in ln["tok"].split()))
     # (a lone letter, "A", is as often a misread glyph of the art as a word: it seeds nothing)
@@ -2572,7 +2585,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         # than the dialogue, as no bubble's line is
         # or spaced out letter by letter ("A A A A A H!!", read "A HI" and lone "A"s)
         sz = min(ln["w"], ln["h"])
-        big = bool(ln["tok"]) and ((sz > 1.5 * tall and ln["multi"] and not any(t.upper() in _COMMON for t in ln["tok"].split()))
+        big = bool(ln["tok"]) and (ln["chant"] or (sz > 1.5 * tall and ln["multi"] and not any(t.upper() in _COMMON for t in ln["tok"].split()))
                                    or (sz > tall and ln["multi"] and all(len(t) <= 2 for t in ln["tok"].split()))
                                    # (a lone word at twice the dialogue size on the art, even a
                                    # common one: "UM!!", the part Lens read of "DUUUM!!")
@@ -2900,6 +2913,8 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
         # a paragraph is protected whole or not at all: one that covers a kept effect's own letters
         # is the English for a bubble the source keeps ("UKYA KYA KYA!!" / "OOK! ACK ACK"), so it goes
         if core is not None and (core & (m_ > 0)).any():
+            if os.environ.get("MT_DBG"):
+                print("para over kept", [w["text"] for w in ws_])
             continue
         en_para |= m_
     for w in en_words:
@@ -2917,6 +2932,23 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
                 distance_to_keep = cv2.distanceTransform((~keep).astype(np.uint8), cv2.DIST_L2, 5)
             if distance_to_keep[int(cy), int(cx)] < max(40.0, min(4 * w["h"] * sc, 100.0)):
                 stop = None
+        # A lone sound trailing off or broken in two ("RMMBB..." by the source's "GOOHM...", "DAN-"
+        # beside its "DANDON") is a label too, though a sentence's punctuation ends it: a rare word
+        # with a held letter right beside a kept effect, or a piece of a source effect's word nearby
+        lt_ = re.sub(r"[^A-Z]", "", w["text"].upper())
+        if (stop and stop[0] in ".-" and " " not in tok and len(lt_) >= 3 and tok.upper() not in _COMMON
+                and not text[int(cy), int(cx)]):
+            if distance_to_keep is None:
+                distance_to_keep = cv2.distanceTransform((~keep).astype(np.uint8), cv2.DIST_L2, 5)
+            held = stop[0] == "." and re.search(r"([A-Z])\1", lt_) and \
+                distance_to_keep[int(cy), int(cx)] < max(40.0, min(4 * w["h"] * sc, 100.0))
+            piece = any(lt_ in re.sub(r"[^A-Z]", "", b["text"].upper()) and len(b["text"].split()) == 1
+                        and cv2.pointPolygonTest(cv2.boxPoints(((b["x"] + b["w"] / 2, b["y"] + b["h"] / 2), (b["w"], b["h"]),
+                                                                float(np.degrees(b.get("r", 0))))).astype(np.float32),
+                                                 (float(cx), float(cy)), True) > -4 * w["h"] * sc
+                        for b in (src_words or []))
+            if held or piece:
+                stop = None
         if not tok or (" " in tok and not label_ish(w)) or tok.upper() in _COMMON or stop:
             if tok:  # English dialogue: whatever touches it is pasted as usual
                 dia.append(w)
@@ -2930,6 +2962,13 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
                       for o in en_words)
         if len(tok) < 2 or (stacked and not label_ish(w)):
             dia.append(w)
+            if len(tok) >= 2:
+                # a paragraph's line Lens boxed too tall, run on into a label beside it
+                # ("REGEN-" read with "BLUB"): it is still the paragraph's, kept whole
+                m_ = np.zeros((H, W), np.uint8)
+                cv2.fillPoly(m_, [lbox(w)], 1)
+                if core is None or not (core & (m_ > 0)).any():
+                    en_para |= m_
             continue
         if stacked:
             weak.add(id(w))
