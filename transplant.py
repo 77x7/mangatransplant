@@ -3475,6 +3475,35 @@ def sfx_english_line_mask(en_words, Wf, keep):
     return mask > 0
 
 
+def display_line_paper(gray, clipped, core, text, en_words, Wf):
+    """Paper under a wide translated line clipped by the margin of nearby kept lettering."""
+    H, W = gray.shape
+    restored = np.zeros_like(clipped)
+    sc = float(np.sqrt(abs(np.linalg.det(Wf[:, :2]))))
+    lines = [w for w in en_words or [] if w["w"] >= max(0.4 * W * sc, 10 * w["h"])
+             and len(_label_tok(w["text"]).split()) >= 3]
+    for center, (bw, bh), angle in word_boxes_small(lines, Wf):
+        pad = 0.25 * min(bw, bh)
+        box = cv2.boxPoints((center, (bw + 2 * pad, bh + 2 * pad), angle)).astype(np.int32)
+        x, y, w, h = cv2.boundingRect(box)
+        x0, y0, x1, y1 = max(x, 0), max(y, 0), min(x + w, W), min(y + h, H)
+        if x0 >= x1 or y0 >= y1:
+            continue
+        sl = np.s_[y0:y1, x0:x1]
+        if not clipped[sl].any():
+            continue
+        line = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        cv2.fillPoly(line, [box], 1, offset=(-x0, -y0))
+        if (line & core[sl]).any() or (line & text[sl]).sum() < 0.35 * line.sum():
+            continue
+        paper = cv2.erode((gray[sl] > 240).astype(np.uint8), np.ones((5, 5), np.uint8))
+        # The kept margin also fades across the rest of the glyph (the ends of the chapter
+        # title under ONE PIECE). Cover the fade while staying off the source's printed ink.
+        fringe = cv2.dilate(line & clipped[sl], np.ones((17, 17), np.uint8))
+        restored[sl] |= (line & paper & fringe) > 0
+    return restored
+
+
 def matched_en_lines(mask, keep, src_words, en_words, Wf):
     """English lines that letter the same words as a source line kept as printed ("COLLIER",
     a credit "By Takeru Hokazono" beside "DE TAKERU HOKAZONO"): out of the lettering mask, or
@@ -3952,6 +3981,12 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 soft = cv2.GaussianBlur(fixed, (0, 0), 1.5 / S)
                 paste_dialogue &= v > 0
                 alpha[paste_dialogue, 0] = np.maximum(alpha[paste_dialogue, 0], soft[paste_dialogue] / 255)
+            clipped = dropped & sfx_k
+            if clipped.any():
+                display = display_line_paper(th_gray, clipped, sfx_c, sfx_t, en_words, Wf)
+                display &= (v > 0) & ~(e_j | gone | source_art | source_balloon)
+                alpha[display, 0] = np.maximum(alpha[display, 0], original_mask[display] / 255)
+                full[display] = np.maximum(full[display], original_mask[display])
         out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
         if compose == "synth" and SY_RESTYLE and donors and src_rects and words and words[j]:
             eligible = np.where(~(kept | speech), mask, 0) if sfx_k is not None else mask
