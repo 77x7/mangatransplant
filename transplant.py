@@ -2836,7 +2836,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
     return result()
 
 
-def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeated_labels=()):
+def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeated_labels=(), page=None):
     """keep plus the English page's own small sound-effect labels next to a kept effect: the
     English edition leaves the Japanese effect in the art and letters its translation beside it,
     which would print the effect twice. en_words: Lens lines in EN px; Wf maps source px to EN px."""
@@ -3021,6 +3021,40 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
     # source drew none: "RMB / RMB" by ゴゴ, which the Portuguese edition left out)
     take = {i for i in take if not all(id(w) in weak for w in cands[i][2])
             or d[i].min() < max(40.0, min(4 * cands[i][2][0]["h"] * sc, 100.0))}
+    # An English effect on solid ink where the source drew none goes in as its English label
+    # alone: the Japanese effect lettered beside it is the English page's art, white-edged on the
+    # black, which the lettering mask cuts in half ("RMB" stays on Kagurabachi's black hair, its
+    # ゴ does not). The source's print stays round the label, short of the source's own dialogue
+    talk_ = cv2.dilate(text.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    for i in range(len(cands)):
+        if i in take:
+            continue
+        cx, cy, ws = cands[i]
+        lab_ = np.zeros((H, W), np.uint8)
+        # (the tightest read of it: Lens also reads the label with a stroke of the effect beside
+        # it as a stray letter, "RMB J", whose box holds that stroke)
+        cv2.fillPoly(lab_, [lbox(min(ws, key=lambda w: (re.sub(r"[^A-Za-z]", "", w["text"]) != _label_tok(w["text"]).replace(" ", ""),
+                                                        w["w"] * w["h"])))], 1)
+        # (only where the source letters nothing at the label's spot: a source word there is its
+        # own lettering of that sound or that bubble, "PUFFF!!", "LOKIIII")
+        if any(cv2.pointPolygonTest(cv2.boxPoints(((b["x"] + b["w"] / 2, b["y"] + b["h"] / 2), (b["w"], b["h"]),
+                                                   float(np.degrees(b.get("r", 0))))).astype(np.float32),
+                                    (float(cx), float(cy)), True) > -max(b["h"], ws[0]["h"] * sc)
+               for b in (src_words or [])):
+            continue
+        if page is None or np.median(page[lbox(ws[0])[:, 1].clip(0, H - 1).min():lbox(ws[0])[:, 1].clip(0, H - 1).max() + 1,
+                                         lbox(ws[0])[:, 0].clip(0, W - 1).min():lbox(ws[0])[:, 0].clip(0, W - 1).max() + 1]) > 60:
+            continue
+        hh = max(3, int(ws[0]["h"] * sc))
+        # (Lens's box is tight: a few px more hold the label's own outline, not the effect beside it)
+        lab_ = cv2.dilate(lab_, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+        r_ = int(3.5 * hh)
+        ring = cv2.dilate(lab_, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_ + 1,) * 2)) > 0
+        ring &= ~(lab_ > 0) & ~talk_ & ~(en_para > 0)
+        out[ring] = 1
+        en_para |= lab_
+        if os.environ.get("MT_DBG"):
+            print("label only", repr(ws[0]["text"]), int(cx), int(cy), "ring", int(ring.sum()))
     for i in sorted(take):
         cx, cy, ws = cands[i]
         on = [b for b in (src_words or []) if text[int(cy), int(cx)] and cv2.pointPolygonTest(
@@ -3545,7 +3579,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         if sfx_k is not None:  # the source's own translated sound effects stay as printed
             original_mask = mask
             k_j, t_j, e_j, p_j = en_sfx_labels(
-                sfx_k, sfx_t, words[j] if words else None, Wf, sfx_c, src_words, repeated_labels=repeated_labels)
+                sfx_k, sfx_t, words[j] if words else None, Wf, sfx_c, src_words, repeated_labels=repeated_labels,
+                page=th_gray)
             mask, jp = drop_sfx(mask, k_j, sfx_t | t_j, t_j, p_j, en_line_mask(words[j] if words else None, Wf, (H, Wd)))
             jp |= e_j
             mask = unread_sfx(mask, th, en, Wf, words[j] if words else None, src_words, sfx_t)
