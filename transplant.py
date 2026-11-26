@@ -2428,7 +2428,7 @@ def en_src_lines(words, Wfs):
 
 
 def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
-             want_speech=False, want_source_balloon=False, want_repeated_labels=False):
+             want_speech=False, want_source_balloon=False, want_repeated_labels=False, want_caption=False):
     """Full-res mask of the source edition's own translated sound effects (MT_KEEP_SFX=1).
 
     A Lens line on the source page is a sound effect when it is one word that is not common
@@ -2439,7 +2439,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
     the source's dialogue lines, which never get kept; core the kept lines without their margin.
     want_speech appends English-selected balloon interiors. want_source_balloon appends
     source-selected balloon interiors. want_repeated_labels appends the English repeated
-    sounds paired with kept source lines.
+    sounds paired with kept source lines. want_caption appends dialogue-sized source lines.
     """
     H, W = th_gray.shape
     keep = np.zeros((H, W), np.uint8)
@@ -2448,6 +2448,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
     speech = np.zeros((H, W), np.uint8)
     source_balloon = np.zeros((H, W), np.uint8)
     repeated_labels = set()
+    caption = np.zeros_like(core) if want_caption else None
 
     def result():
         masks = ((keep > 0) & (text == 0), text > 0, (core > 0) & (text == 0))
@@ -2457,6 +2458,8 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
             masks += (source_balloon > 0,)
         if want_repeated_labels:
             masks += (repeated_labels,)
+        if want_caption:
+            masks += (caption > 0,)
         return masks
 
     if not src_words:
@@ -2813,8 +2816,11 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         # (another read of a line kept as the source's lettering: its margin too)
         if sfx and any(inside_(ln["rect"], lines[i]["rect"][0]) or inside_(lines[i]["rect"], ln["rect"][0]) for i in matched):
             m = max(2, g // 4)
-        cv2.fillPoly(tgt, [cv2.boxPoints(((ln["rect"][0]), (ln["rect"][1][0] + 2 * m, ln["rect"][1][1] + 2 * m),
-                                          ln["rect"][2])).astype(np.int32)], 1)
+        poly = cv2.boxPoints((ln["rect"][0], (ln["rect"][1][0] + 2 * m, ln["rect"][1][1] + 2 * m),
+                              ln["rect"][2])).astype(np.int32)
+        cv2.fillPoly(tgt, [poly], 1)
+        if want_caption and not sfx and min(ln["w"], ln["h"]) <= tall:
+            cv2.fillPoly(caption, [poly], 1)
         if sfx:
             cv2.fillPoly(core, [cv2.boxPoints(ln["rect"]).astype(np.int32)], 1)
             repeated_labels.update(ln["repeats"])
@@ -3443,11 +3449,11 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
     sfx_k = sfx_t = None
     if os.environ.get("MT_KEEP_SFX", "0") == "1":
         affines = [it[2] for it in en_items]
-        sfx_k, sfx_t, sfx_c, speech, source_balloon, repeated_labels = sfx_keep(
+        sfx_k, sfx_t, sfx_c, speech, source_balloon, repeated_labels, sfx_caption = sfx_keep(
             cv2.cvtColor(th, cv2.COLOR_BGR2GRAY), src_words,
             [w for ws in words for w in (ws or [])] if words else None,
             en_src_pos(words, affines), en_src_lines(words, affines),
-            want_speech=True, want_source_balloon=True, want_repeated_labels=True)
+            want_speech=True, want_source_balloon=True, want_repeated_labels=True, want_caption=True)
     for j, (en, en_sr, Wf, Ws, S, a) in enumerate(en_items):
         source = out
         src_rects = [((S * (b["x"] + b["w"] / 2), S * (b["y"] + b["h"] / 2)), (S * b["w"], S * b["h"]),
@@ -3554,25 +3560,32 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             foreign_ink = jp & (eg_ < 200) & ~art & (paper | e_j) & ~shared
             overlap = foreign_ink & (mask > 127)
             if overlap.any():
-                # Erase the whole English stroke that crosses the mask edge, so the inpaint
-                # samples the paper around it (the Japanese effect next to "GOHN").
-                _, strokes = cv2.connectedComponents(foreign_ink.astype(np.uint8))
                 kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-                jink = cv2.dilate(np.isin(strokes, np.unique(strokes[overlap])).astype(np.uint8), kernel)
-                # Use the source print wherever the removed stroke lies off the source letters.
-                source_ink = cv2.dilate(((tg_ < 160) & sfx_t).astype(np.uint8), kernel) > 0
-                sfx_art = (jink > 0) & jp & ~source_ink
-                en_c = cv2.inpaint(en_c, jink, 5, cv2.INPAINT_TELEA)
-                en_c[sfx_art] = source[sfx_art]
+                jink = cv2.dilate(overlap.astype(np.uint8), kernel)
                 if compose == "synth":
-                    # Adjacent caption strokes can look like a glow on a grown screen mask.
-                    # Where both editions show plain paper, clear only the source glyphs
-                    # and use the source paper between them (the caption above "GOHN").
-                    size = 2 * (SY_GLOW_NEAR + 4) + 1
-                    near_effect = cv2.dilate((overlap & ~e_j).astype(np.uint8),
-                                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))) > 0
-                    sfx_paper = near_effect & (bx((tg_ > 245) | source_ink) > 0.96) & paper
-                    sfx_paper &= (original_mask > 127) & ~(p_j | t_j | speech | source_balloon | sfx_c)
+                    # Require dialogue-sized source strokes (an oversized effect can be read as prose).
+                    source_ink = cv2.dilate(((tg_ < 160) & sfx_caption).astype(np.uint8), kernel) > 0
+                    caption_ink = source_ink & ~(speech | source_balloon | sfx_c)
+                    near_caption = cv2.dilate(caption_ink.astype(np.uint8),
+                                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))) > 0
+                    crossing = overlap & near_caption & ~e_j
+                    if crossing.any():
+                        # Erase the whole stroke beside a caption so its cut end cannot bleed
+                        # into the paper (the Japanese effect next to "GOHN").
+                        _, strokes = cv2.connectedComponents(foreign_ink.astype(np.uint8))
+                        complete = cv2.dilate(np.isin(strokes, np.unique(strokes[crossing])).astype(np.uint8), kernel)
+                        jink |= complete
+                        sfx_art = (complete > 0) & jp & ~source_ink
+                        # Caption strokes on plain paper can look like a glow on the grown
+                        # screen mask. Clear just the glyphs and restore the paper between them.
+                        size = 2 * (SY_GLOW_NEAR + 4) + 1
+                        near_effect = cv2.dilate(crossing.astype(np.uint8),
+                                                 cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))) > 0
+                        sfx_paper = near_effect & (bx((tg_ > 245) | source_ink) > 0.96) & paper
+                        sfx_paper &= (original_mask > 127) & ~(p_j | t_j | speech | source_balloon | sfx_c)
+                en_c = cv2.inpaint(en_c, jink, 5, cv2.INPAINT_TELEA)
+                if sfx_art is not None:
+                    en_c[sfx_art] = source[sfx_art]
         if compose == "old":
             alpha = cv2.GaussianBlur(mask, (0, 0), 1.5 / S).astype(np.float32)[..., None] / 255
         else:
