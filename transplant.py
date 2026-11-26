@@ -2771,6 +2771,19 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
                 matched.append(i)
                 break
     dups()
+    # The same small label can sit on both dark art and lighter paper (the two "DON"s
+    # on OP 1199 p3). Match its size and spelling outside any bubble or sentence.
+    repeated_on_art = [ln for i, ln in enumerate(lines) if flags[i][0] and not inbub[i]
+                       and flats[i] < 0.4 and not ln["multi"] and not ln["stop"]]
+    for i, ln in enumerate(lines):
+        if flags[i][0] or inbub[i] or para[i] or sent[i] or ln["multi"] or ln["stop"] \
+                or ln["tok"].upper() in _COMMON or len(ln["tok"]) < 3 or flats[i] >= 0.65:
+            continue
+        if any(ln["tok"].upper() == o["tok"].upper() and 0.8 < ln["h"] / o["h"] < 1.25
+               and 0.8 < ln["w"] / o["w"] < 1.25
+               and np.hypot(*(np.subtract(ln["rect"][0], o["rect"][0]))) > 2 * ln["h"]
+               for o in repeated_on_art):
+            flags[i] = (True, flags[i][1])
     # an effect lettered over two lines ("AAH-" / "GYAH-"): a lone word stacked right under or
     # over a kept one, same size and angle, is its second line, wherever it sits
     for _ in range(2):
@@ -2877,6 +2890,17 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         gap = 2 * max(2, int(0.3 * np.median([min(lines[i]["w"], lines[i]["h"]) for i in group]))) + 1
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (gap, gap))
         speech[y:y + h, x:x + w] |= cv2.morphologyEx(region, cv2.MORPH_CLOSE, kernel, borderType=cv2.BORDER_REPLICATE)
+    # Enclosed paper in the art can claim a duplicate read of a kept label (GOHM!!).
+    # A near-identical box read outside the balloon identifies the same printed word.
+    outside = [ln for i, ln in enumerate(lines) if flags[i][0] and not inbub[i] and not ln["multi"]]
+    for i, ln in enumerate(lines):
+        if flags[i][0] or not inbub[i] or dialogue[i] or sent[i] or ln["multi"] or ln["stop"]:
+            continue
+        if any(_same_word(ln["tok"], o["tok"]) and 0.8 < ln["h"] / o["h"] < 1.25
+               and 0.8 < ln["w"] / o["w"] < 1.25
+               and np.hypot(*(np.subtract(ln["rect"][0], o["rect"][0]))) < 0.25 * ln["h"]
+               for o in outside):
+            flags[i] = (True, flags[i][1])
     # a spaced line Lens read only in part ("A HI" of "A  A  A  A  A  H!"): the kept box runs on
     # along its row over ink glyphs of the same height, one letter gap at a time
     glyphs = None
@@ -3289,6 +3313,36 @@ def balloon_sfx_exterior(gray, original, mask, keep, text, en_text, en_para, sou
     return restore
 
 
+def outlined_sfx_parts(tg, eg, lab, st, eligible, labels):
+    """Find light glyph interiors edged with dark ink on mid-grey print (CLANG on KB 140)."""
+    outlined = np.zeros(len(st), bool)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    for i in np.flatnonzero(eligible):
+        x, y, w, h, _ = st[i]
+        if not any(np.hypot(max(x - cx, cx - x - w, 0), max(y - cy, cy - y - h, 0)) < 6 * height
+                   for _, cx, cy, height in labels):
+            continue
+        sl = np.s_[y:y + h, x:x + w]
+        g = tg[sl]
+        bright = ((g > 210) & (lab[sl] == i)).astype(np.uint8)
+        _, glyphs, stats, _ = cv2.connectedComponentsWithStats(bright, connectivity=4)
+        contrast = np.bincount(glyphs[eg[sl] < g.astype(np.float32) - 34], minlength=len(stats))
+        gw, gh, area = stats[:, 2], stats[:, 3], stats[:, 4]
+        # Angled lettering can have a wide box even when the interior is a thin stroke.
+        candidates = ((gh >= 32) & (gh <= 130) & (gw >= 8) & (gw < 0.85 * gh)
+                      & (area < 0.55 * gw * gh) & (contrast > 0.2 * area))
+        candidates[0] = False
+        hits = []
+        dark = g < 115
+        for n in np.flatnonzero(candidates):
+            glyph = (glyphs == n).astype(np.uint8)
+            ring = (cv2.dilate(glyph, kernel) > 0) & (glyph == 0)
+            if np.count_nonzero(ring & dark) > 0.3 * np.count_nonzero(ring):
+                hits.append(n)
+        outlined[i] = len(hits) >= 2 and contrast[hits].sum() > 250
+    return outlined
+
+
 def unread_sfx(mask, th, en, Wf, en_words, src_words, text):
     """The source's own sound effect that Lens did not read (a diagonal "CRRRR" over the English
     page's Japanese ギギ, OP 1197 p3): a lettering-mask component with no English line and no
@@ -3299,8 +3353,17 @@ def unread_sfx(mask, th, en, Wf, en_words, src_words, text):
     if not m.any():
         return mask
     inv = cv2.invertAffineTransform(Wf)
+    sc = float(np.sqrt(abs(np.linalg.det(inv[:, :2]))))
     lines = np.zeros((H, W), np.uint8)
     lone = _en_lone(en_words) if en_words else []
+    # A turned label can be read twice, with and without its trailing dots (KSHUNK...).
+    # Use the unpunctuated read's classification for the overlapping, taller box too.
+    lone += [w for w in en_words or [] if w["text"].endswith("...") and abs(np.sin(w.get("r", 0))) > 0.5
+             and any(_label_tok(w["text"]).upper() == _label_tok(o["text"]).upper()
+                     and np.hypot(w["x"] + w["w"] / 2 - o["x"] - o["w"] / 2,
+                                  w["y"] + w["h"] / 2 - o["y"] - o["h"] / 2) < w["h"] for o in lone)]
+    labels = [(w, *(inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])), w["h"] * sc)
+              for w in lone]
     for w in en_words or []:
         q = cv2.transform(np.float32([[[w["x"], w["y"]], [w["x"] + w["w"], w["y"]], [w["x"] + w["w"], w["y"] + w["h"]],
                                        [w["x"], w["y"] + w["h"]]]]), inv)[0]
@@ -3325,6 +3388,10 @@ def unread_sfx(mask, th, en, Wf, en_words, src_words, text):
     area = st[:, cv2.CC_STAT_AREA]
     # (big enough to be an effect: a few hundred px of the source's own ink, a twentieth of the part)
     mine = (hit_l == 0) & (hit_s > 300) & (hit_s > 0.05 * area)
+    eligible = (hit_l == 0) & (hit_s > 300)
+    eligible[0] = False
+    outlined = outlined_sfx_parts(tg, eg, lab, st, eligible, labels)
+    mine |= outlined
     # (not part of a bubble's text: a shout Lens read only in part, "AAAA" over "AH!!!", is the
     # bubble's dialogue, which goes English with the rest of it)
     # (the bubble: a closed paper area, not reaching the page edge, that holds source dialogue)
@@ -3367,13 +3434,20 @@ def unread_sfx(mask, th, en, Wf, en_words, src_words, text):
     out[hit_ & strokes & close & (text == 0)] = 0
     # the English label beside it, its whole box
     zone = cv2.dilate(drop.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (121, 121))) > 0
-    sc = float(np.sqrt(abs(np.linalg.det(inv[:, :2]))))
-    for w in lone:
-        c = inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
-        cx, cy = int(np.clip(c[0], 0, W - 1)), int(np.clip(c[1], 0, H - 1))
-        if zone[cy, cx]:
-            g = 0.5 * w["h"] * sc
-            box = cv2.boxPoints(((float(c[0]), float(c[1])), (w["w"] * sc + 2 * g, w["h"] * sc + 2 * g),
+    # The editions can label opposite ends of the same drawn effect (KLANG above CLANG).
+    # Reach farther from outlined glyphs only to an isolated part with no source ink.
+    far = cv2.distanceTransform((~(mine & outlined)[lab]).astype(np.uint8), cv2.DIST_L2, 5) \
+        if (mine & outlined).any() else None
+    for w, x, y, height in labels:
+        cx, cy = int(np.clip(x, 0, W - 1)), int(np.clip(y, 0, H - 1))
+        part = lab[cy, cx]
+        detached = (far is not None and far[cy, cx] < 6 * height and part > 0
+                    and hit_s[part] == 0 and max(st[part, 2:4]) < 6 * height)
+        if detached:
+            out[lab == part] = 0
+        if zone[cy, cx] or detached:
+            g = 0.5 * height
+            box = cv2.boxPoints(((float(x), float(y)), (w["w"] * sc + 2 * g, height + 2 * g),
                                  float(np.degrees(w.get("r", 0))))).astype(np.int32)
             lb = np.zeros((H, W), np.uint8)
             cv2.fillPoly(lb, [box], 1)
