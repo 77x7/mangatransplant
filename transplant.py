@@ -3274,6 +3274,8 @@ def unread_sfx(mask, th, en, Wf, en_words, src_words, text):
     eg = cv2.GaussianBlur(cv2.warpAffine(cv2.cvtColor(en, cv2.COLOR_BGR2GRAY), Wf, (W, H),
                                          flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255), (0, 0), 1.5)
     sonly = ((tg < 100) & (eg > tg + 60)).astype(np.uint8)  # ink only the source prints
+    # (or white letters on dark tone only the source prints: "TAK" on KB 139 p7)
+    sonly |= ((tg > 170) & (eg < tg - 80) & (cv2.blur(tg, (41, 41)) < 110)).astype(np.uint8)
     hit_l = np.bincount(lab[lines > 0], minlength=n)
     hit_s = np.bincount(lab[sonly > 0], minlength=n)
     area = st[:, cv2.CC_STAT_AREA]
