@@ -3618,6 +3618,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 en_c = cv2.LUT(en_c, lut)
         if tone:
             en_c = tone_match(en_c, th, mask, v, full > 0)
+        compose = os.environ.get("MT_COMPOSE") or ("synth" if rebuild else "old")
+        sfx_art = sfx_paper = None
         if sfx_k is not None and jp.any():
             # the English page's Japanese effect under source dialogue: erased from the English
             # guide, so neither the paste nor a donor that agrees with it (Thai prints it too)
@@ -3635,16 +3637,32 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             bx = lambda m_: cv2.boxFilter(m_.astype(np.float32), -1, (31, 31))
             paper = (bx((eg_ > 60) & (eg_ < 200)) < 0.25) & (bx(eg_ <= 60) < 0.45)
             # a matched English label's own box is exact: its ink goes wherever it sits
-            paper |= e_j
-            jink = cv2.dilate((jp & (eg_ < 200) & (mask > 127) & ~art & paper & ~shared).astype(np.uint8),
-                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-            if jink.any():
+            foreign_ink = jp & (eg_ < 200) & ~art & (paper | e_j) & ~shared
+            overlap = foreign_ink & (mask > 127)
+            if overlap.any():
+                # Erase the whole English stroke that crosses the mask edge, so the inpaint
+                # samples the paper around it (the Japanese effect next to "GOHN").
+                _, strokes = cv2.connectedComponents(foreign_ink.astype(np.uint8))
+                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+                jink = cv2.dilate(np.isin(strokes, np.unique(strokes[overlap])).astype(np.uint8), kernel)
+                # Use the source print wherever the removed stroke lies off the source letters.
+                source_ink = cv2.dilate(((tg_ < 160) & sfx_t).astype(np.uint8), kernel) > 0
+                sfx_art = (jink > 0) & jp & ~source_ink
                 en_c = cv2.inpaint(en_c, jink, 5, cv2.INPAINT_TELEA)
+                en_c[sfx_art] = source[sfx_art]
+                if compose == "synth":
+                    # Adjacent caption strokes can look like a glow on a grown screen mask.
+                    # Where both editions show plain paper, clear only the source glyphs
+                    # and use the source paper between them (the caption above "GOHN").
+                    size = 2 * (SY_GLOW_NEAR + 4) + 1
+                    near_effect = cv2.dilate((overlap & ~e_j).astype(np.uint8),
+                                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))) > 0
+                    sfx_paper = near_effect & (bx((tg_ > 245) | source_ink) > 0.96) & paper
+                    sfx_paper &= (original_mask > 127) & ~(p_j | t_j | speech | source_balloon | sfx_c)
         if sfx_k is not None and source_art.any():
             # Keep the differing art out of the blend, after the tone curve has treated it as a patch.
             mask[source_art] = 0
             kept |= source_art
-        compose = os.environ.get("MT_COMPOSE") or ("synth" if rebuild else "old")
         if compose == "old":
             alpha = cv2.GaussianBlur(mask, (0, 0), 1.5 / S).astype(np.float32)[..., None] / 255
         else:
@@ -3676,6 +3694,16 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             eligible = np.where(~(kept | speech), mask, 0) if sfx_k is not None else mask
             rebuild_display_lines(out, source, en_c, eligible, src_rects,
                                   word_boxes_small(words[j], Ws, field), S, donors)
+        if sfx_art is not None:
+            out[sfx_art] = source[sfx_art]
+        if sfx_paper is not None:
+            replace = sfx_paper & source_ink
+            out[sfx_paper & ~source_ink] = source[sfx_paper & ~source_ink]
+            if replace.any():
+                _, glyphs = cv2.connectedComponents(source_ink.astype(np.uint8))
+                erase = np.isin(glyphs, np.unique(glyphs[replace])).astype(np.uint8)
+                clean = cv2.inpaint(source, erase, 5, cv2.INPAINT_TELEA)
+                out[replace] = clean[replace]
         full = np.maximum(full, mask)
     if sfx_k is not None:
         # Use the original print in source-selected balloons and around the rim of translated
