@@ -1817,6 +1817,111 @@ def repair_caption_texture(out, source, english, active, protected, forbid, coar
     return repaired
 
 
+def caption_donor_art(source, english, region, exposed, donors):
+    """Pick a locally registered print backed by the English art and another edition."""
+    source_tone = cv2.GaussianBlur(source, (0, 0), 2)
+    english_tone = cv2.GaussianBlur(english, (0, 0), 2)
+    detail = hatch_detail(source)[3] > 14 ** 2
+    size = region.sum()
+    references = []
+    for gray, valid in donors:
+        if not valid[region].all():
+            continue
+        gray = gray.astype(np.float32)
+        tone = cv2.GaussianBlur(gray, (0, 0), 2)
+        sample = exposed & valid & detail & (np.abs(tone - source_tone) < 24)
+        if sample.sum() < 4000:
+            continue
+        fitted = match_caption_print(gray, source, sample)
+        if fitted is not None:
+            art, corr = fitted
+            references.append((corr, art, cv2.GaussianBlur(art, (0, 0), 2)))
+
+    for corr, art, tone in sorted(references, key=lambda ref: -ref[0]):
+        if corr < DN_CORR:
+            break
+        # Test the full caption so a patch from a donor's own caption cannot pass.
+        agree = np.abs(tone - english_tone) < DN_TOL
+        if np.count_nonzero(agree & region) < 0.95 * size:
+            continue
+        for _, other, other_tone in references:
+            if other is art:
+                continue
+            backed = np.abs(tone - other_tone) < DN_TOL
+            backed = cv2.erode(backed.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            if backed[region].all():
+                return art
+    return None
+
+
+def repair_separate_captions(out, source, english, alpha, words, src_words, protected, donors):
+    """Restore print where the two editions place a floating caption in separate spots."""
+    repaired = np.zeros_like(protected)
+    if words is None or src_words is None:
+        return repaired
+
+    active = alpha > 0.05
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(active.astype(np.uint8))
+    src_count = np.bincount(labels[src_words & active], minlength=len(stats))
+    en_count = np.bincount(labels[words & active], minlength=len(stats))
+    area = stats[:, cv2.CC_STAT_AREA]
+    erased = (src_count > 0.25 * area) & (en_count == 0)
+    added = (en_count > 0.25 * area) & (src_count == 0)
+    candidates = np.flatnonzero((erased | added) & (area >= 4000))
+    for i in candidates:
+        x, y, w, h, _ = stats[i]
+        sl = np.s_[max(0, y - 45):y + h + 45, max(0, x - 45):x + w + 45]
+        region = labels[sl] == i
+        if np.any(region & protected[sl]):
+            continue
+        src = cv2.cvtColor(source[sl], cv2.COLOR_BGR2GRAY).astype(np.float32)
+        eng = english[sl]
+        eng_tone = cv2.GaussianBlur(eng, (0, 0), 3)
+        if erased[i]:
+            if not donors or len(donors) < 2:
+                continue
+            # Light exposed art can pass for paper. Require fine marks through
+            # most of the English patch before restoring that print (the crater rim).
+            if (eng_tone[region] > 218).mean() < 0.65 or (hatch_detail(eng)[3][region] > 10 ** 2).mean() < 0.60:
+                continue
+            ring = cv2.dilate(region.astype(np.uint8), np.ones((89, 89), np.uint8)) > 0
+            exposed = ring & (alpha[sl] <= 0.02) & ~words[sl] & ~src_words[sl]
+            art = caption_donor_art(src, eng, region, exposed, [(gray[sl], valid[sl]) for gray, valid in donors])
+            if art is None:
+                continue
+            weight = alpha[sl][region, None]
+            restored = source[sl][region] * (1 - weight) + art[region, None] * weight
+        else:
+            tone = cv2.GaussianBlur(src, (0, 0), 3)
+            avg = lambda plane: cv2.boxFilter(plane, -1, (21, 21))
+            grain = (tone > 140) & (tone < 225) & (hatch_detail(src)[3] > 20 ** 2)
+            grain &= avg(tone ** 2) - avg(tone) ** 2 < 14 ** 2
+            # Over an intact screen the English halo is replaced by the source's
+            # own print, with a white outline drawn around the English ink.
+            if grain[region].mean() < 0.75 or (eng_tone[region] - tone[region] > 18).mean() < 0.35:
+                continue
+            ink = eng < 105
+            n, glyphs, shapes, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8))
+            in_words = cv2.dilate(words[sl].astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+            count = np.bincount(glyphs[ink & in_words & region], minlength=n)
+            _, _, width, height, size = shapes.T
+            glyph = (count >= 0.9 * size) & (size >= 8) & (width < 100) & (height < 75)
+            glyph[0] = False
+            ink = glyph[glyphs]
+            if ink.sum() < 200:
+                continue
+            contours, _ = cv2.findContours(ink.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            silhouette = cv2.drawContours(ink.astype(np.uint8), contours, -1, 1, cv2.FILLED)
+            distance = cv2.distanceTransform(1 - silhouette, cv2.DIST_L2, 5)
+            outline = np.clip(SY_RING + 0.5 - distance[region, None], 0, 1)
+            restored = source[sl][region] * (1 - outline) + 255 * outline
+            edge = (cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)[region]
+            restored[edge] = np.minimum(255, eng[region][edge, None] * (255.0 / 225))
+        out[sl][region] = np.rint(restored).astype(np.uint8)
+        repaired[sl] |= region
+    return repaired
+
+
 def shared_balloon_paper(source, english, glow, dots):
     """Find enclosed paper with a matching outline in both editions near a suspected glow."""
     paper = np.zeros_like(glow)
@@ -1881,6 +1986,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     H, W = alpha.shape
     source = th
     eg = cv2.cvtColor(en_c, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    english = eg
     tg = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY).astype(np.float32)
     tl = cv2.GaussianBlur(tg, (0, 0), SY_SIGMA)
     # Which edition carries the lettering at a differing pixel: the one with ink there. Light blur
@@ -1945,6 +2051,11 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     def finish(out, soft, letter, opaque):
         out[balloon_paper] = en_c[balloon_paper]
         soft[balloon_paper] = 1
+        if SY_RESTYLE:
+            repaired = repair_separate_captions(out, source, english, alpha, words, src_words, balloon_paper, donors)
+            soft[repaired] = 1
+            letter &= ~repaired
+            opaque &= ~repaired
         return out, soft, letter, opaque & ~balloon_paper
 
     if glow.sum() > 400:
