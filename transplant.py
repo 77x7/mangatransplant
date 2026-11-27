@@ -4016,6 +4016,93 @@ def restore_straight_rules(out, source, english, mask):
         out[paper] = english[paper, None]
 
 
+def restore_punctuation(out, source, english, mask, original, valid, protected, en_rects, scale):
+    """Paste isolated English punctuation and its paper (the dots beneath WELL)."""
+    src = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+    eng = cv2.cvtColor(english, cv2.COLOR_BGR2GRAY)
+    ink = (eng < 128).astype(np.uint8)
+    join = (2 * round(2.5 / scale) + 1, 2 * round(1.6 / scale) + 1)
+    groups = cv2.dilate(ink, cv2.getStructuringElement(cv2.MORPH_RECT, join))
+    _, labels, boxes, _ = cv2.connectedComponentsWithStats(groups)
+    _, marks, parts, centers = cv2.connectedComponentsWithStats(ink)
+    H, W = src.shape
+    search = round(5.5 / scale)
+    margin = max(1, round(1.5 / scale))
+    lines = []
+    for rect in en_rects:
+        corners = cv2.boxPoints(rect) / scale
+        center = corners.mean(axis=0)
+        cx, cy = np.rint(center).astype(int)
+        if 0 <= cx < W and 0 <= cy < H and mask[cy, cx] > 127:
+            lines.append((*center, *np.ptp(corners, axis=0)))
+
+    def aligned_dots(stats, xy):
+        if len(stats) != 3:
+            return False
+        w, h = stats[:, 2:4].T * scale
+        gaps = np.diff(np.sort(xy[:, 0]))
+        return (np.all((1.25 <= w) & (w <= 5) & (1.25 <= h) & (h <= 5))
+                and np.ptp(xy[:, 1]) <= 0.6 * max(stats[:, 3])
+                and gaps.min() >= 0.7 * max(stats[:, 2]) and gaps.max() <= 1.4 * gaps.min())
+
+    for group, (x, y, w, h, _) in enumerate(boxes[1:], 1):
+        width, height = (w - join[0] + 1) * scale, (h - join[1] + 1) * scale
+        if not (7 <= width <= 23 and 2 <= height <= 20):
+            continue
+        sl = np.s_[y:y + h, x:x + w]
+        ids = np.unique(marks[sl][(labels[sl] == group) & (marks[sl] > 0)])
+        if len(ids) not in (3, 4):
+            continue
+        stats, xy = parts[ids], centers[ids]
+        left, top = stats[:, :2].min(axis=0)
+        right, bottom = (stats[:, :2] + stats[:, 2:4]).max(axis=0)
+        if aligned_dots(stats, xy):
+            # The source also prints the mark, possibly a few pixels off the English baseline.
+            if not (original[top:bottom, left:right] > 127).any():
+                continue
+            x0, y0 = max(0, left - search), max(0, top - search)
+            sample = src[y0:bottom + search, x0:right + search]
+            _, _, source_stats, source_xy = cv2.connectedComponentsWithStats((sample < 128).astype(np.uint8))
+            source_stats = source_stats[1:]
+            if not aligned_dots(source_stats, source_xy[1:]):
+                continue
+            left = min(left, x0 + source_stats[:, 0].min())
+            top = min(top, y0 + source_stats[:, 1].min())
+            right = max(right, x0 + (source_stats[:, 0] + source_stats[:, 2]).max())
+            bottom = max(bottom, y0 + (source_stats[:, 1] + source_stats[:, 3]).max())
+        elif len(ids) == 4:
+            # A pair of exclamation points can be the next line of a caption Lens did read.
+            upper, lower = np.argsort(xy[:, 1]).reshape(2, 2)
+            widths, heights = stats[:, 2:4].T * scale
+            near = any(abs((left + right) / 2 - cx) < 0.25 * lw
+                       and 0 < top - cy - lh / 2 < 0.8 * lh for cx, cy, lw, lh in lines)
+            if (not near or not np.all((5 <= heights[upper]) & (heights[upper] <= 13))
+                    or not np.all(widths[upper] < heights[upper])
+                    or not np.all((1.25 <= heights[lower]) & (heights[lower] <= 5))
+                    or np.ptp(xy[upper, 1]) * scale > 2.5 or np.ptp(xy[lower, 1]) * scale > 2.5
+                    or np.max(np.abs(np.sort(xy[upper, 0]) - np.sort(xy[lower, 0]))) * scale > 5):
+                continue
+            if (src[top:bottom, left:right] < 225).any():
+                continue
+        else:
+            continue
+        if left < margin or top < margin or right + margin > W or bottom + margin > H:
+            continue
+        patch = np.s_[top - margin:bottom + margin, left - margin:right + margin]
+        if not valid[patch].all() or (protected is not None and protected[patch].any()):
+            continue
+        paper = (src[patch] >= 225) & (eng[patch] >= 225)
+        rim = np.ones_like(paper)
+        rim[margin:-margin, margin:-margin] = False
+        if paper[rim].mean() < 0.94:
+            continue
+        error = np.abs(out[patch][..., 0].astype(np.int16) - english[patch][..., 0])
+        # The full mark and the paper between its pieces take the same paste weight.
+        if np.count_nonzero(error > 48) >= 3:
+            out[patch] = english[patch]
+            mask[patch] = 255
+
+
 def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None, words=None,
                     sr_everywhere=False, tone=True, curve=True, src_words=None, exclude=None, rebuild=True,
                     donors=None):
@@ -4172,6 +4259,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         if sfx_k is not None and paste_dialogue is not None:
             en_ln |= paste_dialogue
         compose = os.environ.get("MT_COMPOSE") or ("synth" if rebuild else "old")
+        punctuation_guide = en_c
         sfx_art = sfx_paper = None
         if sfx_k is not None and jp.any():
             # the English page's Japanese effect under source dialogue: erased from the English
@@ -4293,6 +4381,13 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             mask = fixed
         if compose == "synth":
             restore_straight_rules(out, source, g_, mask)
+            protected = (sfx_c | source_art | source_balloon | e_j | gone) if sfx_k is not None else None
+            punctuation_rects = word_boxes_small([w for w in words[j] or [] if LATIN.search(w["text"])],
+                                                  Ws, field) if words else []
+            # Use the guide from before effect erasure (the caption ending in a separate "!!").
+            restore_punctuation(out, source, punctuation_guide, mask,
+                                original_mask if sfx_k is not None else mask, v > 0, protected,
+                                punctuation_rects, S)
         if excluded:
             out[omitted] = source[omitted]
             mask[omitted] = 0
