@@ -2690,7 +2690,39 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
         opaque &= ~blank_used
     # `marks`: the row of marks rebuilt from the print's own, which the display-line pass must not
     # paint over (it redraws the art round a wide title from another edition)
-    return (*finish(out, np.maximum(soft, hole.astype(np.float32)), flat_letter, opaque), marks)
+    res = finish(out, np.maximum(soft, hole.astype(np.float32)), flat_letter, opaque)
+    # A screen fill must not cross a solid rule into paper: the English page's own rule sits a
+    # pixel or two off the source's, so a copied screen would paint dots past the rule onto the
+    # paper below it (KB 139 p0's credits band, under its top border, where the English edition's
+    # border lies two pixels lower). Where the print's rule borders open paper that the English
+    # page prints light too, keep the print's own paper and the rule's antialiased edge; the hole
+    # still keeps the English paste off them. Never inside the source's own lettering, whose white
+    # outline or fill the rebuild must cover.
+    sg = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+    ell = lambda r: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2)
+    near_sink = cv2.dilate(sink.astype(np.uint8), ell(12)) > 0
+    # (a rule is a long thin stroke: black art is thick, and no letter's outline runs this straight)
+    ink = (tg < 110).astype(np.uint8)
+    hr = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, 121), np.uint8))
+    hr &= 1 - cv2.morphologyEx(hr, cv2.MORPH_OPEN, np.ones((9, 1), np.uint8))
+    vr = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((121, 1), np.uint8))
+    vr &= 1 - cv2.morphologyEx(vr, cv2.MORPH_OPEN, np.ones((1, 9), np.uint8))
+    rule = (hr | vr).astype(np.uint8)
+    edge = cv2.dilate(rule, np.ones((3, 3), np.uint8)) > 0
+    near_rule = cv2.dilate(rule, ell(9)) > 0
+    # (the source's own white lettering sits by thin ink too, but Lens read the line it belongs
+    # to; where it did not, its white fill is a small island in the black art, not open paper)
+    near_src = cv2.dilate(src_words.astype(np.uint8), ell(12)) > 0 if src_words is not None else hole & False
+    nw, wl, wst, _ = cv2.connectedComponentsWithStats((sg >= 235).astype(np.uint8))
+    open_white = wst[:, cv2.CC_STAT_AREA] >= 4000
+    open_white[0] = False
+    open_white = open_white[wl]
+    # (the paper the rule borders is light in the English page too; black art with a white effect's
+    # lettering is not, so a white glyph's rim inside it is not kept)
+    en_light = cv2.dilate((eg >= 235).astype(np.uint8), np.ones((13, 3), np.uint8)) > 0
+    keep = hole & ~near_sink & ~near_src & en_light & ((near_rule & open_white) | (edge & (sg >= 150)))
+    res[0][keep] = source[keep]
+    return (*res, marks)
 
 
 def restyle_screen_text(out, tg, eg, en_c, hole, flat_letter, glow, screen, near, eletter, forbid, sdark,
