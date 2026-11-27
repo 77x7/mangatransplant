@@ -3486,15 +3486,42 @@ def outlined_sfx_parts(tg, eg, lab, st, eligible, labels):
     return outlined
 
 
-def unread_sfx(mask, th, en, Wf, en_words, src_words, text):
+def unread_sfx_exterior(lab, candidates, source_ink, english_ink, gray, text, dialogue, source_balloon, line_height):
+    """Keep unread effects whose difference-mask component crosses a translated balloon rim."""
+    exterior = np.zeros(lab.shape, bool)
+    if not candidates.any():
+        return exterior
+    inside = lettered_balloon_interior(gray, dialogue, text, source_balloon, dialogue, rim=0)
+    joined = candidates & (np.bincount(lab[inside], minlength=len(candidates)) > 0)
+    if not joined.any():
+        return exterior
+    # Split at the dialogue balloon and measure the replacement ink beyond its rim (SSSSH...).
+    margin = max(1, round(line_height / 2))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * margin + 1,) * 2)
+    outside = joined[lab] & (cv2.dilate(inside.astype(np.uint8), kernel) == 0)
+    n, parts, bounds, _ = cv2.connectedComponentsWithStats(outside.astype(np.uint8))
+    # Both editions need substantial, nearby ink of their own (the English label and its kana).
+    near_source = cv2.dilate((source_ink & outside).astype(np.uint8), kernel) > 0
+    source_count = np.bincount(parts[source_ink], minlength=n)
+    english_count = np.bincount(parts[english_ink & near_source], minlength=n)
+    area = bounds[:, cv2.CC_STAT_AREA]
+    effect = (source_count > 300) & (source_count > 0.05 * area)
+    effect &= (english_count > 300) & (english_count > 0.03 * area)
+    effect[0] = False
+    return effect[parts]
+
+
+def unread_sfx(mask, th, en, Wf, en_words, text, source_balloon):
     """The source's own sound effect that Lens did not read (a diagonal "CRRRR" over the English
     page's Japanese ギギ, OP 1197 p3): a lettering-mask component with no English line and no
     source line in it, where the source prints ink the English page lacks, stays as printed; so
-    does the English page's lone label beside it ("HRRRGG"), which goes with it."""
+    does the English page's lone label beside it ("HRRRGG"), which goes with it.
+    Returns the reduced mask and the exterior of any translated balloon kept as source art."""
     H, W = mask.shape
+    exterior = np.zeros(mask.shape, bool)
     m = (mask > 127).astype(np.uint8)
     if not m.any():
-        return mask
+        return mask, exterior
     inv = cv2.invertAffineTransform(Wf)
     sc = float(np.sqrt(abs(np.linalg.det(inv[:, :2]))))
     lines = np.zeros((H, W), np.uint8)
@@ -3512,6 +3539,7 @@ def unread_sfx(mask, th, en, Wf, en_words, src_words, text):
                                        [w["x"], w["y"] + w["h"]]]]), inv)[0]
         if not any(w is l_ for l_ in lone):
             cv2.fillPoly(lines, [q.astype(np.int32)], 1)
+    dialogue = lines > 0
     # (the source's lines count only as its dialogue: a line Lens read of the effect itself,
     # "AAAA", is what stays)
     lines |= (text > 0).astype(np.uint8)
@@ -3519,7 +3547,7 @@ def unread_sfx(mask, th, en, Wf, en_words, src_words, text):
     m &= (cv2.dilate(lines, np.ones((21, 21), np.uint8)) == 0).astype(np.uint8)
     n, lab, st, _ = cv2.connectedComponentsWithStats(m)
     if n <= 1:
-        return mask
+        return mask, exterior
     tg = cv2.GaussianBlur(cv2.cvtColor(th, cv2.COLOR_BGR2GRAY), (0, 0), 1.5)
     eg = cv2.GaussianBlur(cv2.warpAffine(cv2.cvtColor(en, cv2.COLOR_BGR2GRAY), Wf, (W, H),
                                          flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255), (0, 0), 1.5)
@@ -3561,8 +3589,15 @@ def unread_sfx(mask, th, en, Wf, en_words, src_words, text):
         if len(ids) and bub[ids[cnt.argmax()]] and ids[cnt.argmax()] > 0:
             mine[i] = False
     mine[0] = False
+    if en_words and text.any() and (eligible & ~mine).any():
+        source_ink = (tg < 100) & (eg > tg + 60)
+        english_ink = (eg < 100) & (tg > eg + 60)
+        candidates = eligible & ~mine & (np.bincount(lab[english_ink], minlength=n) > 300)
+        line_height = np.median([min(w["w"], w["h"]) for w in en_words]) * sc
+        exterior = unread_sfx_exterior(lab, candidates, source_ink, english_ink, g0, text, dialogue,
+                                       source_balloon, line_height)
     if not mine.any():
-        return mask
+        return mask, exterior
     out = mask.copy()
     drop = mine[lab]
     out[drop] = 0
@@ -3597,7 +3632,7 @@ def unread_sfx(mask, th, en, Wf, en_words, src_words, text):
             out[(lb > 0) & (text == 0)] = 0
     if os.environ.get("MT_DBG"):
         print("unread sfx:", int(mine.sum()), "part(s) kept as printed", flush=True)
-    return out
+    return out, exterior
 
 
 def unlettered_effect(mask, th, en, Wf, en_words, text):
@@ -4157,7 +4192,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             en_ln = sfx_english_line_mask([w for w in en_words or [] if id(w) not in erased_words], Wf, k_j)
             dropped = (original_mask > 127) & (mask <= 127) & en_ln
             jp |= e_j
-            mask = unread_sfx(mask, th, en, Wf, en_words, src_words, sfx_t)
+            mask, unread_exterior = unread_sfx(mask, th, en, Wf, en_words, sfx_t, source_balloon)
+            source_art |= unread_exterior
             mask = unlettered_effect(mask, th, en, Wf, en_words, sfx_t)
             mask, gone = matched_en_lines(mask, sfx_k, src_words, en_words, Wf)
             jp |= gone
