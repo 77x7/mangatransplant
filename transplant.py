@@ -839,6 +839,7 @@ SY_GLOW_SRCPAPER = float(os.environ.get("SY_GLOW_SRCPAPER", 240))  # blurred sou
 SY_GLOW_EDARK = float(os.environ.get("SY_GLOW_EDARK", 140))  # blurred English grey at or below which it is no glow
 SY_OUTLINE = int(os.environ.get("SY_OUTLINE", 2))  # full-res px of outline kept round English letters
 SY_GROW = int(os.environ.get("SY_GROW", 6))  # full-res px: hole reaches this far past differing source pixels
+SY_EDGE = int(os.environ.get("SY_EDGE", 9))  # full-res px beside a solid black shape whose screen the rebuild copies from the print
 SY_SIGMA = float(os.environ.get("SY_SIGMA", 2.0))    # full-res px: blur that turns dots into tone for the English guide
 
 
@@ -2722,6 +2723,39 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     en_light = cv2.dilate((eg >= 235).astype(np.uint8), np.ones((13, 3), np.uint8)) > 0
     keep = hole & ~near_sink & ~near_src & en_light & ((near_rule & open_white) | (edge & (sg >= 150)))
     res[0][keep] = source[keep]
+    # A rebuild that runs into a large solid black shape keeps the English page's soft rim or the
+    # model's grey ramp for it, and the shape's edge reads as a grey smudge (KB 140 p5: the hair
+    # beside the caption's last lines). Such a shape is art, not lettering: it is big and runs on
+    # outside the lettering mask (a display glyph is big but lies inside it), so carry the print's
+    # own black into the rebuilt area wherever it covers the shape, and the screen dots right
+    # beside it, so the edge stays crisp.
+    dark = (sg < 45).astype(np.uint8)
+    nb, blab, bst, _ = cv2.connectedComponentsWithStats(dark)
+    art = (bst[:, cv2.CC_STAT_AREA] >= 1500) & (bst[:, cv2.CC_STAT_WIDTH] >= 60) & \
+          (bst[:, cv2.CC_STAT_HEIGHT] >= 60)
+    # (a display glyph is large and black too, but it is the lettering being replaced: it lies in
+    # the mask, while the art round a caption runs on past it)
+    outside = np.bincount(blab[dark > 0], weights=(alpha[dark > 0] <= 0.05).astype(np.float32), minlength=nb)
+    art &= outside >= 0.4 * np.maximum(bst[:, cv2.CC_STAT_AREA], 1)
+    art[0] = False
+    art = art[blab] & (dark > 0)
+    rebuilt = res[1] > 0
+    # (the English paste's feather round the hole is no better a guide there)
+    here = rebuilt | ((cv2.dilate(rebuilt.astype(np.uint8), ell(3)) > 0) & (alpha > 0.05))
+    # (the English letters keep their place over the shape, white rim included)
+    pick = here & art & ~eletter
+    band = here & ~art & ~eletter & (cv2.dilate(art.astype(np.uint8), ell(SY_EDGE)) > 0) & screen
+    # (a dark screen dot is a speck; a lettering stroke is not, and a caption's box is not either)
+    band &= (dots > 0) | (sg > 90)
+    edge_away = cv2.dilate(sink.astype(np.uint8), ell(2)) > 0
+    if src_words is not None:
+        edge_away |= cv2.dilate(src_words.astype(np.uint8), ell(2)) > 0
+    band &= ~edge_away
+    pick |= band
+    res[0][pick] = source[pick]
+    res[1][pick] = 1
+    res[2][pick] = False
+    res[3][pick] = False
     return (*res, marks)
 
 
