@@ -2032,7 +2032,8 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     dots = (speck[slab] & (sdark > 0)).astype(np.float32)
     # A few punctuation dots can fill a small window. Require specks across the surrounding print
     # before growing a screen mask across the letters.
-    screen = (cv2.boxFilter(dots, -1, (25, 25)) > 0.03) & (cv2.boxFilter(dots, -1, (101, 101)) > 0.01)
+    dot_density = cv2.boxFilter(dots, -1, (101, 101))
+    screen = (cv2.boxFilter(dots, -1, (25, 25)) > 0.03) & (dot_density > 0.01)
     # (across the source's own letters, which interrupt its dots)
     screen = cv2.dilate(screen.astype(np.uint8), np.ones((31, 31), np.uint8))
     # (and the source's own text lines on it, which hold no specks across their whole height:
@@ -2056,9 +2057,39 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     # Include the feather around fills that grew past the detected glow.
     balloon_paper &= cv2.dilate(glow.astype(np.uint8), np.ones((27, 27), np.uint8)) > 0
 
+    def narrow_diagonals(labels, stats):
+        _, _, width, height, area = stats.T
+        line = (width >= 32) & (height >= 16) & (height > 0.3 * width) & (width > 0.7 * height)
+        line &= area < 0.15 * width * height
+        line[0] = False
+        strokes = line[labels]
+        band = cv2.dilate(strokes.astype(np.uint8), np.ones((7, 7), np.uint8))
+        n, groups = cv2.connectedComponents(band)
+        _, first = np.unique(labels[strokes], return_index=True)
+        counts = np.bincount(groups[strokes][first], minlength=n)
+        return counts[groups] >= 3
+
     def finish(out, soft, letter, opaque):
         out[balloon_paper] = en_c[balloon_paper]
         soft[balloon_paper] = 1
+        if glow.any():
+            fringe = cv2.dilate(glow.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+            rebuilt = fringe & (soft > 0) & (alpha > 0.05) & ~(balloon_paper | eletter)
+            # The grown screen can reach into lettering on white paper (credits in a margin).
+            white = cv2.boxFilter((english >= 248).astype(np.float32), -1, (21, 21)) > 0.95
+            margin = np.logical_and.accumulate(white, axis=0)
+            margin |= np.logical_and.accumulate(white[::-1], axis=0)[::-1]
+            paper = margin & (alpha > 0.05) & (dot_density < 0.025) & (english >= 248) & ~eletter
+            paper &= (soft > 0) | (source[..., 0] < 248)
+            # Use the source print where both editions show a group of fine strokes (speed lines).
+            _, en_labels, en_stats, _ = cv2.connectedComponentsWithStats((english < 200).astype(np.uint8))
+            lines = rebuilt & narrow_diagonals(slab, sst) & narrow_diagonals(en_labels, en_stats)
+            out[paper] = 255
+            out[lines] = source[lines]
+            repaired = paper | lines
+            soft[repaired] = 1
+            letter &= ~repaired
+            opaque &= ~repaired
         if SY_RESTYLE:
             repaired = repair_separate_captions(out, source, english, alpha, words, src_words, balloon_paper, donors)
             soft[repaired] = 1
@@ -4348,6 +4379,23 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 en_c = cv2.inpaint(en_c, jink, 5, cv2.INPAINT_TELEA)
                 if sfx_art is not None:
                     en_c[sfx_art] = source[sfx_art]
+            if compose == "synth":
+                # A white outline can cross the erase boundary over solid ink (kana on a sleeve).
+                dark = cv2.GaussianBlur(tg_, (0, 0), 1.7) < 40
+                bright = (eg_ > 65) & ~en_ln
+                n, labels, shapes, _ = cv2.connectedComponentsWithStats(bright.astype(np.uint8))
+                in_effect = np.bincount(labels[jp], minlength=n)
+                crossing = np.bincount(labels[mask > 127], minlength=n)
+                black_support = np.bincount(labels[dark], minlength=n)
+                area = shapes[:, cv2.CC_STAT_AREA]
+                erase = (in_effect > 0.5 * area) & (black_support > 0.65 * area) & (crossing > 0)
+                erase[0] = False
+                if erase.any():
+                    rim = cv2.dilate(erase[labels].astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+                    black = cv2.erode(th_gray, np.ones((11, 11), np.uint8))
+                    restore = rim & (black < 40) & ~(en_ln | speech | source_balloon)
+                    en_c = en_c.copy()
+                    en_c[restore] = black[restore, None]
         if sfx_k is not None and source_art.any():
             # Keep the differing art out of the blend, after the tone curve has treated it as a patch.
             mask[source_art] = 0
@@ -4370,11 +4418,30 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 # A neighbouring hole's feather can leave source ink showing through an English
                 # glyph or its counter. Keep the selected English pixels opaque on solid print.
                 paste = opaque & (hole > 0) & (alpha >= 0.995)
+                # Paper at the feather must cover the whole old glyph (punctuation under new text).
+                eng_gray = cv2.cvtColor(en_c, cv2.COLOR_BGR2GRAY)
+                src_gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+                solid_paste = opaque & (alpha > 0.05) & (v > 0)
+                paste |= solid_paste & (eng_gray >= 248) & (src_gray < 245)
+                if sfx_k is not None and jp.any():
+                    # Solid ink also covers the old caption rim beside an erased effect.
+                    caption_rim = cv2.dilate(sfx_caption.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+                    paste |= solid_paste & jp & caption_rim & ~(sfx_c | en_ln) & (eng_gray <= 12) & (src_gray > 16)
                 alpha *= soft_letter
                 alpha *= 1 - hole
                 alpha[paste] = 1
             alpha = alpha[..., None]
         if sfx_k is not None:
+            if compose == "synth" and p_j.any():
+                # A kept effect can clip paper between English lines (the marks beside LOWER).
+                lost_paper = (original_mask >= 250) & (mask < 250) & (v > 0)
+                lost_paper &= ~(k_j | e_j | gone | source_art | source_balloon)
+                lost_paper &= (eng_gray >= 248) & (th_gray < 245)
+                if lost_paper.any():
+                    inside = lettered_balloon_interior(th_gray, p_j, sfx_t, source_balloon, p_j, rim=4)
+                    restore = lost_paper & inside
+                    alpha[restore] = 1
+                    full[restore] = 255
             # Use the English paper as well as its letters here. A donor can bring back part
             # of a different edition's letter on the paper.
             alpha[speech & (original_mask >= 250) & (v > 0)] = 1
