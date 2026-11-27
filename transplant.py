@@ -4224,6 +4224,23 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 en_c = cv2.inpaint(en_c, jink, 5, cv2.INPAINT_TELEA)
                 if sfx_art is not None:
                     en_c[sfx_art] = source[sfx_art]
+            if compose == "synth":
+                # A white outline can cross the erase boundary over solid ink (kana on a sleeve).
+                dark = cv2.GaussianBlur(tg_, (0, 0), 1.7) < 40
+                bright = (eg_ > 65) & ~en_ln
+                n, labels, shapes, _ = cv2.connectedComponentsWithStats(bright.astype(np.uint8))
+                in_effect = np.bincount(labels[jp], minlength=n)
+                crossing = np.bincount(labels[mask > 127], minlength=n)
+                black_support = np.bincount(labels[dark], minlength=n)
+                area = shapes[:, cv2.CC_STAT_AREA]
+                erase = (in_effect > 0.5 * area) & (black_support > 0.65 * area) & (crossing > 0)
+                erase[0] = False
+                if erase.any():
+                    rim = cv2.dilate(erase[labels].astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+                    black = cv2.erode(th_gray, np.ones((11, 11), np.uint8))
+                    restore = rim & (black < 40) & ~(en_ln | speech | source_balloon)
+                    en_c = en_c.copy()
+                    en_c[restore] = black[restore, None]
         if sfx_k is not None and source_art.any():
             # Keep the differing art out of the blend, after the tone curve has treated it as a patch.
             mask[source_art] = 0
@@ -4249,7 +4266,12 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 # Paper at the feather must cover the whole old glyph (punctuation under new text).
                 eng_gray = cv2.cvtColor(en_c, cv2.COLOR_BGR2GRAY)
                 src_gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
-                paste |= opaque & (alpha > 0.05) & (eng_gray >= 248) & (src_gray < 245) & (v > 0)
+                solid_paste = opaque & (alpha > 0.05) & (v > 0)
+                paste |= solid_paste & (eng_gray >= 248) & (src_gray < 245)
+                if sfx_k is not None and jp.any():
+                    # Solid ink also covers the old caption rim beside an erased effect.
+                    caption_rim = cv2.dilate(sfx_caption.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+                    paste |= solid_paste & jp & caption_rim & ~(sfx_c | en_ln) & (eng_gray <= 12) & (src_gray > 16)
                 alpha *= soft_letter
                 alpha *= 1 - hole
                 alpha[paste] = 1
