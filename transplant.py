@@ -2110,6 +2110,37 @@ def shared_balloon_paper(source, english, glow, dots):
     return paper
 
 
+def restore_screen_halos(out, source, english, english_tone, letter, soft, area, dots, strokes):
+    """Restore the original screen outside the actual English glyph outlines."""
+    ellipse = lambda r: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2)
+    rim = cv2.dilate((english < 128).astype(np.uint8), ellipse(SY_RING)) > 0
+    pale = area & (english_tone > 220) & ~rim
+    if not pale.any():
+        return pale
+    # The flat-letter paste can leave white between lines on regular print (OP 1197 p5).
+    composed = np.where(letter & (soft < 0.5), english, cv2.cvtColor(out, cv2.COLOR_BGR2GRAY))
+    bright = pale & (cv2.GaussianBlur(composed, (0, 0), 2.25) > 221)
+    wide = cv2.morphologyEx(bright.astype(np.uint8), cv2.MORPH_OPEN, ellipse(4))
+    _, groups, stats, _ = cv2.connectedComponentsWithStats(wide)
+    broad = stats[:, cv2.CC_STAT_AREA] >= 60
+    broad[0] = False
+    target = pale & (cv2.dilate(broad[groups].astype(np.uint8), ellipse(6)) > 0)
+    if not target.any():
+        return target
+
+    # The text mask spans intact print as well. Use exposed dots within it when the
+    # local tone is stable and the screen fit can verify their phase.
+    tone = cv2.GaussianBlur(source, (0, 0), 2.5)
+    avg = lambda a: cv2.boxFilter(a, -1, (13, 13))
+    clean = (avg(dots) > 0.055) & (tone > 155) & (tone < 232)
+    clean &= (avg(tone ** 2) - avg(tone) ** 2 < 13 ** 2)
+    clean &= cv2.dilate(strokes.astype(np.uint8), ellipse(3)) == 0
+    art, used = phase_screens(source, english, target, ~clean | target, blank=True)
+    art[used & clean] = source[used & clean]
+    out[used] = art[used, None].astype(np.uint8)
+    return used
+
+
 def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     """Where the source has its own lettering and the English page shows art, rebuild that art
     from the source print itself instead of pasting the softer upscaled English pixels.
@@ -2223,6 +2254,10 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
             opaque &= ~repaired
         if SY_RESTYLE:
             repaired = repair_separate_captions(out, source, english, alpha, words, src_words, balloon_paper, donors)
+            if SY_LOCK and glow.any():
+                region = near & screen & (alpha > 0.05) & ~(balloon_paper | repaired)
+                repaired |= restore_screen_halos(out, cv2.cvtColor(source, cv2.COLOR_BGR2GRAY).astype(np.float32),
+                                                 english, e3, letter, soft, region, dots, (sdark > 0) & ~speck[slab])
             soft[repaired] = 1
             letter &= ~repaired
             opaque &= ~repaired
