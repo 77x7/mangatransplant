@@ -2742,9 +2742,32 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     rebuilt = res[1] > 0
     # (the English paste's feather round the hole is no better a guide there)
     here = rebuilt | ((cv2.dilate(rebuilt.astype(np.uint8), ell(3)) > 0) & (alpha > 0.05))
+    # Lettering of either polarity stays: the print's own white letters inside black art (white
+    # text on black: an island of light enclosed by dark, far smaller than the paper a shape
+    # encloses) and the English page's white letters on its solid black, with the anti-aliased ring
+    # round each. Their dark strokes are eletter and sink/src_words already.
+    light = (sg >= 200).astype(np.uint8)
+    nl, llab, lst, _ = cv2.connectedComponentsWithStats(light, connectivity=8)
+    glyph = (lst[:, cv2.CC_STAT_AREA] <= 12000) & (lst[:, cv2.CC_STAT_WIDTH] <= 200) & \
+            (lst[:, cv2.CC_STAT_HEIGHT] <= 200)
+    glyph[0] = False
+    # (only the islands near the rebuilt area: the rest of the page's lettering is not touched)
+    near_here = cv2.dilate(here.astype(np.uint8), ell(4)) > 0
+    slight = np.zeros((H, W), bool)
+    for c in np.unique(llab[near_here & (light > 0)]):
+        if c == 0 or not glyph[c]:
+            continue
+        x, y, w, h, _ = lst[c]
+        y0, y1, x0, x1 = max(0, y - 6), min(H, y + h + 6), max(0, x - 6), min(W, x + w + 6)
+        comp = llab[y0:y1, x0:x1] == c
+        ring = (cv2.dilate(comp.astype(np.uint8), np.ones((13, 13), np.uint8)) > 0) & ~comp
+        if ring.sum() and sg[y0:y1, x0:x1][ring].mean() < 90:
+            slight[y0:y1, x0:x1] |= comp
+    elight = white_letters | (black & (eg > 215))
+    letter_away = cv2.dilate((slight | elight).astype(np.uint8), ell(3)) > 0
     # (the English letters keep their place over the shape, white rim included)
-    pick = here & art & ~eletter
-    band = here & ~art & ~eletter & (cv2.dilate(art.astype(np.uint8), ell(SY_EDGE)) > 0) & screen
+    pick = here & art & (sg <= 20) & ~eletter & ~letter_away
+    band = here & ~art & ~eletter & ~letter_away & (cv2.dilate(art.astype(np.uint8), ell(SY_EDGE)) > 0) & screen
     # (a dark screen dot is a speck; a lettering stroke is not, and a caption's box is not either)
     band &= (dots > 0) | (sg > 90)
     edge_away = cv2.dilate(sink.astype(np.uint8), ell(2)) > 0
