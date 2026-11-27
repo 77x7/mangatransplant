@@ -2119,7 +2119,8 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     hole is filled with the nearby source square that best continues the pixels already there and
     whose blurred tone best matches the English page at that spot, so screentone keeps the source
     grain and art keeps the English shapes. Returns the filled source image, hole weights,
-    English paste mask and the lettering pixels that can be pasted opaque on solid print.
+    English paste mask, the lettering pixels that can be pasted opaque on solid print, and the
+    row-of-marks pixels rebuilt from the print (which the display-line pass must leave alone).
     """
     H, W = alpha.shape
     source = th
