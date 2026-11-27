@@ -852,6 +852,19 @@ SY_RING = int(os.environ.get("SY_RING", 5))  # full-res px of the white outline 
 SY_LOCK_GUARD = float(os.environ.get("SY_LOCK_GUARD", 30))  # blurred grey gap to the English art where the
 #                                                           # locked fill gives way to the plain rebuild
 SL_R = 24  # px: longest screen period looked for
+# a row of light marks that repeats along the print (rivets on a beam, KB 140 p1): one mark is the
+# unit a lattice fill cannot see (a single row is no 2-D screen), so each mark the rebuild covers is
+# copied from the print's own intact marks on the same row
+RW_ON = os.environ.get("RW_ON", "1") == "1"  # rebuild rows of marks from their intact neighbours
+RW_MARK = float(os.environ.get("RW_MARK", 150))  # grey above which a print mark counts as one
+RW_MARK_W = (3, 18)    # full-res px: a mark's blob width
+RW_MARK_H = (4, 14)    # ... and height
+RW_MARK_AREA = (10, 400)  # ... and area
+RW_MIN = int(os.environ.get("RW_MIN", 8))  # marks the English page needs on a row before it is used
+RW_STEP = (6, 24)      # full-res px: spacing of the marks along their row
+RW_STEP_SPREAD = 0.4   # a mark may sit this share of the spacing off the row's step
+RW_SLOPE = 0.15        # steepest row accepted, in px down per px across
+RW_LINE_TOL = float(os.environ.get("RW_LINE_TOL", 2.0))  # px a mark may sit off its row's line
 # guided inpainting network (ginp.py) that fills holes from the English page's shapes and the print
 # round the hole; "" turns it off. It ranks above the dot-grid lock and the patch rebuild on the
 # held-out benchmark, so it fills first and they only get the holes it fails the checks on
@@ -1159,6 +1172,123 @@ def fill_patches(th, tg, eg, hole, forbid, lat=None, allow=None, occluded=None):
                 cur[win][todo] = tk[src][todo]
                 known[win] |= todo
     return out, known & hole
+
+
+def row_marks(gray, valid):
+    """[(x, y, w, h)]: the compact light marks in gray over valid, a row of specks on its print."""
+    b = ((gray > RW_MARK) & valid).astype(np.uint8)
+    n, _, st, cen = cv2.connectedComponentsWithStats(b, connectivity=8)
+    return [(cen[i][0], cen[i][1], st[i, 2], st[i, 3]) for i in range(1, n)
+            if RW_MARK_AREA[0] <= st[i, 4] <= RW_MARK_AREA[1]
+            and RW_MARK_W[0] <= st[i, 2] <= RW_MARK_W[1]
+            and RW_MARK_H[0] <= st[i, 3] <= RW_MARK_H[1]]
+
+
+def row_line(marks):
+    """(slope, intercept, marks): the straight row an evenly spaced group of marks makes, or None.
+    A row is the line most marks share (a beam's specks), not the scatter of a print."""
+    if len(marks) < RW_MIN:
+        return None
+    xy = np.array([(m[0], m[1]) for m in marks], np.float64)
+    best = None
+    for i in range(len(xy)):
+        for j in range(i + 1, len(xy)):
+            dx = xy[j, 0] - xy[i, 0]
+            if abs(dx) < 40 * RW_STEP[0]:
+                continue
+            a = (xy[j, 1] - xy[i, 1]) / dx
+            if abs(a) > RW_SLOPE:  # a row of marks lies across the print, not down a panel edge
+                continue
+            b = xy[i, 1] - a * xy[i, 0]
+            inl = np.abs(xy[:, 1] - (a * xy[:, 0] + b)) <= RW_LINE_TOL
+            if best is None or inl.sum() > best[0]:
+                best = (int(inl.sum()), a, b, inl)
+    if best is None or best[0] < RW_MIN:
+        return None
+    sel = [marks[i] for i in np.nonzero(best[3])[0]]
+    x = np.array([m[0] for m in sel])
+    y = np.array([m[1] for m in sel])
+    A = np.column_stack((x, np.ones(len(x))))
+    (a, b), *_ = np.linalg.lstsq(A, y, rcond=None)
+    if np.sqrt(np.mean((A @ np.array([a, b]) - y) ** 2)) > RW_LINE_TOL:
+        return None
+    d = np.diff(np.sort(x))
+    step = float(np.median(d))
+    if not RW_STEP[0] <= step <= RW_STEP[1]:
+        return None
+    # a row of marks is evenly spaced: hatching or a print's speckle makes no regular step
+    if (np.abs(d - step) <= RW_STEP_SPREAD * step).mean() < 0.6:
+        return None
+    # and it is one run of marks: a lone mark far down the same line is other art
+    order = np.argsort(x)
+    sel = [sel[i] for i in order]
+    runs, start = [], 0
+    for i, gap in enumerate(np.diff(np.sort(x))):
+        if gap > 4 * step:
+            runs.append(sel[start:i + 1])
+            start = i + 1
+    runs.append(sel[start:])
+    sel = max(runs, key=len)
+    if len(sel) < RW_MIN:
+        return None
+    return float(a), float(b), sel
+
+
+def lock_marks(out, source, tg, eg, alpha, rebuilt, clean, pad=220):
+    """Rebuild the marks of a row that repeats along the print (rivets on a beam, KB 140 p1) where
+    the rebuild covers them. One row is no 2-D screen (its lattice has a single vector), so the
+    patch fill copies marks at the wrong phase and breaks them into speckle. Both editions show the
+    row: the English page, whose lettering left it intact, gives each mark's position, and every
+    covered mark is copied from the print's own intact marks on the same row (`clean`), so the row
+    keeps its own spacing and dot shape. Returns the image and the pixels written."""
+    H, W = alpha.shape
+    used = np.zeros((H, W), bool)
+    ys, xs = np.nonzero(rebuilt)
+    if not len(ys):
+        return out, used
+    y0, y1 = max(0, int(ys.min()) - pad), min(H, int(ys.max()) + pad)
+    x0, x1 = max(0, int(xs.min()) - pad), min(W, int(xs.max()) + pad)
+    sl = np.s_[y0:y1, x0:x1]
+    row = row_line(row_marks(eg[sl], np.ones(rebuilt[sl].shape, bool)))
+    if row is None:
+        return out, used
+    slope, line, marks = row
+    src = [(m[0], m[1]) for m in row_marks(tg[sl], clean[sl] & ~rebuilt[sl])
+           if abs(m[1] - (slope * m[0] + line)) <= RW_LINE_TOL]
+    if len(src) < 3:  # the row has to be the print's own art too, not just the English page's
+        return out, used
+    src = np.array(src)
+    if os.environ.get("MT_LOCKDBG"):
+        print(f"marks: row slope {slope:.3f} at {line:.1f}, {len(marks)} english marks, "
+              f"{len(src)} print marks at x {src[:, 0].min():.0f}..{src[:, 0].max():.0f}", flush=True)
+    o, s, r, c = out[sl], source[sl], rebuilt[sl], clean[sl]
+    h, w = r.shape
+    # Every mark the English page shows is the print's own mark, softened: the target's place in
+    # its period comes from the English mark beside it, and the same place in the print's mark
+    # gives the pixels, so a dot keeps its own shape and the row its rhythm.
+    src = src[np.argsort(src[:, 0])]
+    step = float(np.median(np.diff(src[:, 0])))         # the print's spacing, a little tighter
+    en_x = np.array(sorted(m[0] for m in marks))
+    en_step = float(np.median(np.diff(en_x)))
+    # The print's mark is taller than the softened English one: the strip reaches past it, so the
+    # band, its dots and the beam round them all come from one place instead of three editions.
+    half = max(5, int(np.ceil(max(m[3] for m in marks) / 2)) + 3)
+    paste = alpha[sl] > 0.05
+    for x in range(max(0, int(en_x[0] - en_step)), min(w, int(en_x[-1] + en_step) + 1)):
+        u = (x - en_x[int(np.argmin(np.abs(en_x - x)))]) / en_step  # the target's place in a period
+        sx, sy = src[int(np.argmin(np.abs(src[:, 0] - x)))]
+        xs_ = int(round(sx + u * step))
+        if not 0 <= xs_ < w:
+            continue
+        yc = int(round(slope * x + line))
+        for y in range(yc - half, yc + half + 1):
+            if not (0 <= y < h and paste[y, x]):
+                continue
+            ys_ = int(round(sy + y - (slope * x + line)))
+            if 0 <= ys_ < h and c[ys_, xs_]:
+                o[y, x] = s[ys_, xs_]
+                used[y0 + y, x0 + x] = True
+    return out, used
 
 
 def lock_screens(th, tg, eg, hole, forbid, plain, ink=None, pad=200):
@@ -1989,7 +2119,8 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     hole is filled with the nearby source square that best continues the pixels already there and
     whose blurred tone best matches the English page at that spot, so screentone keeps the source
     grain and art keeps the English shapes. Returns the filled source image, hole weights,
-    English paste mask and the lettering pixels that can be pasted opaque on solid print.
+    English paste mask, the lettering pixels that can be pasted opaque on solid print, and the
+    row-of-marks pixels rebuilt from the print (which the display-line pass must leave alone).
     """
     H, W = alpha.shape
     source = th
@@ -2324,7 +2455,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
             out[blank_used] = blank_screen[blank_used, None]
             soft[blank_used] = 1
             opaque &= ~blank_used
-        return finish(out, soft, flat_letter, opaque)
+        return (*finish(out, soft, flat_letter, opaque), np.zeros_like(hole))
     # preference per hole, best first by the held-out benchmark: donor art (above), the model, the
     # dot-grid lock / patch rebuild, the English page. Each fill must pass the rebuild checks
     grow = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_GROW + 1,) * 2)
@@ -2364,6 +2495,19 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
             flat_letter &= ~bad
             hole |= bad
     hole |= filled_art
+    marks = np.zeros_like(hole)
+    if SY_LOCK and RW_ON:
+        # a row of marks the old lettering cut across (rivets on a beam, KB 140 p1): the patch fill
+        # has one row only, so it copies the marks a fraction of a period off and they break into
+        # speckle. Copy each covered mark from the print's own intact marks on the same row.
+        rebuilt = (alpha > 0.05) & (np.abs(out.astype(np.int16) - source.astype(np.int16)).max(2) > 0)
+        out, marks = lock_marks(out, source, tg, eg, alpha, rebuilt,
+                                cv2.dilate(sink, np.ones((9, 9), np.uint8)) == 0)
+        if marks.any():
+            hole |= marks
+            flat_letter &= ~marks
+            if os.environ.get("MT_LOCKDBG"):
+                print(f"row marks: {int(marks.sum())} pixels", flush=True)
     if SY_RESTYLE and glow.any():
         out, hole, flat_letter = restyle_screen_text(out, tg, eg, en_c, hole, flat_letter, glow, screen, near,
                                                      eletter, forbid, sdark, speck[slab], src_words, words)
@@ -2386,7 +2530,9 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
         out[blank_used] = blank_screen[blank_used, None]
         soft[blank_used] = 1
         opaque &= ~blank_used
-    return finish(out, np.maximum(soft, hole.astype(np.float32)), flat_letter, opaque)
+    # `marks`: the row of marks rebuilt from the print's own, which the display-line pass must not
+    # paint over (it redraws the art round a wide title from another edition)
+    return (*finish(out, np.maximum(soft, hole.astype(np.float32)), flat_letter, opaque), marks)
 
 
 def restyle_screen_text(out, tg, eg, en_c, hole, flat_letter, glow, screen, near, eletter, forbid, sdark,
@@ -3853,8 +3999,9 @@ def display_line_ink(gray, lines, x0, y0):
     return glyph[labels], band > 0, labels, stats
 
 
-def rebuild_display_lines(out, th, en_c, mask, src_rects, en_rects, scale, donors):
-    """Preserve source art around wide display lines, using a sharp aligned edition as evidence."""
+def rebuild_display_lines(out, th, en_c, mask, src_rects, en_rects, scale, donors, protect=None):
+    """Preserve source art around wide display lines, using a sharp aligned edition as evidence.
+    `protect`: pixels another stage has already rebuilt and this one must leave alone."""
     if not donors or not src_rects or not en_rects:
         return
 
@@ -3952,6 +4099,8 @@ def rebuild_display_lines(out, th, en_c, mask, src_rects, en_rects, scale, donor
         if paper_share > 0.93:
             near_line = grow(source_band | english_band, max(2 * SY_GROW, pad // 2))
             area = eligible & near_line & ~paper_ink
+            if protect is not None:
+                area &= ~protect[sl]
             agree = np.abs(sb - db) < 22
             printed = grow(source_print & (db < 245) & agree, print_pad)
             common = area & printed & ~english_rim & ~grow(source_ink, 2) & agree
@@ -3994,6 +4143,8 @@ def rebuild_display_lines(out, th, en_c, mask, src_rects, en_rects, scale, donor
         # The sampling margin can reach the next block of text below the caption.
         end = int(max(line[3] for line in source_lines + english_lines)) - y0 + 2 * SY_RING
         region = eligible & (grow(source_print, print_pad) | damaged)
+        if protect is not None:
+            region &= ~protect[sl]
         region &= np.arange(sg.shape[0])[:, None] < end
         # Keep the artwork writes outside the glyphs and composite their English
         # ink separately with the same edge treatment as the redrawn outline.
@@ -4407,7 +4558,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             if compose == "synth":
                 up = lambda m_: (cv2.resize(m_, (Wd, H), interpolation=cv2.INTER_LINEAR) > 127) & \
                     (~kept if sfx_k is not None else True) if m_ is not None else None
-                filled, hole, letter, opaque = synth_holes(out, en_c, alpha, up(wm), up(swm), donors)
+                filled, hole, letter, opaque, marks = synth_holes(out, en_c, alpha, up(wm), up(swm), donors)
                 out = (out * (1 - hole[..., None]) + filled * hole[..., None]).astype(np.uint8)
                 # elsewhere the English page only brings its lettering; the rest stays source print
                 soft_letter = cv2.GaussianBlur(letter.astype(np.float32), (0, 0), 1.0)
@@ -4461,7 +4612,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         if compose == "synth" and SY_RESTYLE and donors and src_rects and words and words[j]:
             eligible = np.where(~(kept | speech), mask, 0) if sfx_k is not None else mask
             rebuild_display_lines(out, source, en_c, eligible, src_rects,
-                                  word_boxes_small(words[j], Ws, field), S, donors)
+                                  word_boxes_small(words[j], Ws, field), S, donors, marks)
         if sfx_art is not None:
             out[sfx_art] = source[sfx_art]
         if sfx_paper is not None:
