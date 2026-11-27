@@ -512,6 +512,18 @@ def word_mask(diff, rects, valid):
     return out
 
 
+def warp_exclusions(shape, rects, W, size, dx=None, dy=None):
+    omitted = np.zeros(shape, np.uint8)
+    # Include the resampling fringe around the excluded print (the end plate's white rim).
+    pad = 4
+    for x, y, w, h in rects:
+        cv2.rectangle(omitted, (x - pad, y - pad), (x + w + pad - 1, y + h + pad - 1), 255, -1)
+    omitted = cv2.warpAffine(omitted, W, size, flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+    if dx is not None:
+        omitted = shift_remap(omitted, dx, dy)
+    return omitted > 0
+
+
 def text_mask_small(a, en, W, debug=False, local=True, stray=True, words=None, want_words=False,
                     src_rects=None, exclude=None):
     """Lettering difference mask at EN resolution, in TH-small coordinates.
@@ -528,14 +540,22 @@ def text_mask_small(a, en, W, debug=False, local=True, stray=True, words=None, w
     valid = cv2.warpAffine(np.full(en.shape[:2], 255, np.uint8), W, (w, h),
                            flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
     field = None
+    shifts = ()
     if local:
         fdx, fdy, used, total, mx = local_field(a, b)
         b = shift_remap(b, fdx, fdy, value=255)
         valid = shift_remap(valid, fdx, fdy, interp=cv2.INTER_NEAREST)
         field = (fdx, fdy, used, total, mx)
+        shifts = (fdx, fdy)
+    if exclude:
+        omitted = warp_exclusions(en.shape[:2], exclude, W, (w, h), *shifts)
+        # Clear excluded differences before they grow into neighbouring art (OP 1197 p14).
+        b[omitted] = a[omitted]
     da = cv2.GaussianBlur(a, (3, 3), 0).astype(np.int16)
     db = cv2.GaussianBlur(b, (3, 3), 0).astype(np.int16)
     diff = np.abs(da - db).astype(np.uint8)
+    if exclude:
+        diff[omitted] = 0
     m = (diff > 90).astype(np.uint8) * 255
     m[cv2.erode(valid, np.ones((7, 7), np.uint8)) == 0] = 0
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
@@ -564,21 +584,9 @@ def text_mask_small(a, en, W, debug=False, local=True, stray=True, words=None, w
         added = grow_stray(da - db, db, valid, keep)
         keep[valid == 0] = 0
     if exclude:
-        # English-only page furniture (the end-of-chapter plate): never pasted
-        inv = cv2.invertAffineTransform(W)
-        for x, y, w_, h_ in exclude:
-            pts = np.float32([[x, y], [x + w_, y], [x + w_, y + h_], [x, y + h_]])
-            if field is not None:
-                c = cv2.transform(pts[None], inv)[0].mean(0)
-                iy = int(np.clip(round(c[1]), 0, field[0].shape[0] - 1))
-                ix = int(np.clip(round(c[0]), 0, field[0].shape[1] - 1))
-                shift = np.float32([field[0][iy, ix], field[1][iy, ix]])
-            else:
-                shift = np.float32([0, 0])
-            poly = (cv2.transform(pts[None], inv)[0] - shift).astype(np.int32)
-            for m_ in (keep, wm, swm):
-                if m_ is not None:
-                    cv2.fillPoly(m_, [poly], 0)
+        for m_ in (keep, wm, swm):
+            if m_ is not None:
+                m_[omitted] = 0
     if want_words:
         return keep, field, added, wm, swm
     return keep, field, added
@@ -3907,12 +3915,13 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         source_art = np.zeros_like(source_balloon)
     for j, (en, en_sr, Wf, Ws, S, a) in enumerate(en_items):
         source = out
+        excluded = exclude[j] if exclude else None
         src_rects = [((S * (b["x"] + b["w"] / 2), S * (b["y"] + b["h"] / 2)), (S * b["w"], S * b["h"]),
                       float(np.degrees(b.get("r", 0)))) for b in src_words] if src_words else None
         ms, field, n_stray, wm, swm = text_mask_small(a, en, Ws, local=local, stray=stray,
                                                  words=words[j] if words else None, want_words=True,
                                                  src_rects=src_rects,
-                                                 exclude=exclude[j] if exclude else None)
+                                                 exclude=excluded)
         stray_added += n_stray
         mask = cv2.resize(ms, (Wd, H), interpolation=cv2.INTER_LINEAR)
         if sfx_k is not None:  # the source's own translated sound effects stay as printed
@@ -3959,6 +3968,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         en_l = warp_lettering(en, None, Wf, S, (Wd, H)) if en_sr is not None else None
         v = cv2.warpAffine(np.full(en.shape[:2], 255, np.uint8), Wf, (Wd, H),
                            flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
+        shifts = ()
         if field is not None:
             # the field lives in TH-small coords: /S gives TH full-res px, so it lands on en_w
             fdx, fdy, used, total, mx = field
@@ -3968,12 +3978,19 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             if en_l is not None:
                 en_l = shift_remap(en_l, dx, dy, value=(255, 255, 255))
             v = shift_remap(v, dx, dy, interp=cv2.INTER_NEAREST)
+            shifts = (dx, dy)
             stats.append((mx, used, total))
+        if excluded:
+            omitted = warp_exclusions(en.shape[:2], excluded, Wf, (Wd, H), *shifts)
+            mask[omitted] = 0
+            v[omitted] = 0
         # whole English glyphs: the mask comes from where the editions differ and Lens's lines, so
         # a letter of a line Lens missed that runs past the source's lettering is cut at its edge
         # ("HA HA" in a bubble, OP 1197 p3). A glyph mostly inside the mask goes in whole
         g_ = cv2.cvtColor(en_w, cv2.COLOR_BGR2GRAY)
         gi = (g_ < 110).astype(np.uint8)
+        if excluded:
+            gi[omitted] = 0
         gn, glab, gst, _ = cv2.connectedComponentsWithStats(gi, connectivity=8)
         if gn > 1:
             mk = mask > 127
@@ -3984,6 +4001,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             part[0] = False
             if part.any():
                 add = cv2.dilate(part[glab].astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+                if excluded:
+                    add &= ~omitted
                 if sfx_k is not None:
                     add &= ~sfx_k & ~kept
                 mask = np.where(add, np.maximum(mask, 255), mask).astype(mask.dtype)
@@ -4011,6 +4030,9 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 en_c = cv2.LUT(en_c, lut)
         if tone:
             en_c = tone_match(en_c, th, mask, v, full > 0)
+        if excluded:
+            # Keep the plate out of the English guide and the feather around nearby lettering.
+            en_c[omitted] = source[omitted]
         if sfx_k is not None and paste_dialogue is not None:
             en_ln |= paste_dialogue
         compose = os.environ.get("MT_COMPOSE") or ("synth" if rebuild else "old")
@@ -4135,6 +4157,9 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             mask = fixed
         if compose == "synth":
             restore_straight_rules(out, source, g_, mask)
+        if excluded:
+            out[omitted] = source[omitted]
+            mask[omitted] = 0
         full = np.maximum(full, mask)
     if sfx_k is not None:
         # Use the original print in source-selected balloons and around the rim of translated
@@ -4299,8 +4324,13 @@ def _fill_plate(res, tg, box, ok, ring, wsl, feather=4):
     rw = ring[wsl]
     pl = np.zeros(tw.shape, bool)
     pl[y0 - wy0:y1 - wy0, x0 - wx0:x1 - wx0] = True
-    toned = [donor_tone(d, tg, ring & v)[wsl] for d, v in ok]
+    prints = [d[wsl] for d, _ in ok]
     vs = [v[wsl] for _, v in ok]
+    # Fit the curve on shared art in the ring so nearby translated text cannot wash out
+    # the donor's dots (the German screen beneath the Portuguese plate on OP 1199 p11).
+    tb = B(tw, 2)
+    toned = [donor_tone(d, tw, rw & v & (np.abs(B(d, 2) - tb) < 35))
+             for d, v in zip(prints, vs)]
     # lettering: a dense patch of the plate where a donor differs from most other donors (its
     # own end line, "CONTINUARÁ", "À suivre.", with the white outline round it); a lighter or
     # bolder scan of the same art differs only in thin traces along its lines
@@ -4384,8 +4414,8 @@ def _fill_plate(res, tg, box, ok, ring, wsl, feather=4):
         disk = lambda r: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
         band = (cv2.dilate(pl.astype(np.uint8), disk(24)) > 0) & ~(cv2.dilate(pl.astype(np.uint8), disk(feather + 2)) > 0)
         gr = ink_s / np.maximum(ink_d, 1.0)
-        # on a screen both sides, and not where the art itself differs (a line in one only)
-        samp = (band & vs[j0] & (ink_s > 12) & (ink_d > 12) & (gr > 0.25) & (gr < 4.0)).astype(np.float32)
+        # Measure shared tone away from mismatched strokes (the book's edge on OP 1199 p11).
+        samp = (band & vs[j0] & (ink_s > 12) & (ink_d > 12) & (np.abs(ink_s - ink_d) < 20)).astype(np.float32)
         if samp.sum() > 200:
             # local (a screen's dots can print lighter beside the plate's top and heavier beside
             # its foot), and inside the plate the nearest measured gain
