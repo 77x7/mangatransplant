@@ -2929,7 +2929,9 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         g = max(4, int(0.6 * min(ln["w"], ln["h"])))
         ring = cv2.dilate(box, np.ones((2 * g + 1, 2 * g + 1), np.uint8)) & (1 - box)
         n = max(1, int(ring.sum()))
-        flat = (int((ring & paper).sum()) + int((ring & ink).sum())) / n
+        paper_pixels = np.count_nonzero(ring & paper)
+        ink_pixels = np.count_nonzero(ring & ink)
+        flat = (paper_pixels + ink_pixels) / n
         flats.append(flat)
         ls, cnt = np.unique(plab[(ring > 0) & (th_gray > 200)], return_counts=True)
         ls, cnt = ls[ls > 0], cnt[ls > 0]
@@ -2952,6 +2954,11 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         # than the dialogue, as no bubble's line is
         # or spaced out letter by letter ("A A A A A H!!", read "A HI" and lone "A"s)
         sz = min(ln["w"], ln["h"])
+        # A smaller slanted label can have light strokes on solid ink (BRUUM on OP 1198 p2).
+        tilted_on_ink = (0.5 * tall < sz <= 0.75 * tall and len(ln["tok"]) >= 3 and ln["tok"].isupper()
+                         and abs((ln["rect"][2] + 45) % 90 - 45) >= 12
+                         and ink_pixels > max(0.4 * n, 2 * paper_pixels)
+                         and np.mean(plab[box > 0] != 0) > 0.1)
         big = bool(ln["tok"]) and (ln["chant"] or (sz > 1.5 * tall and ln["multi"] and not any(t.upper() in _COMMON for t in ln["tok"].split()))
                                    or (sz > tall and ln["multi"] and all(len(t) <= 2 for t in ln["tok"].split()))
                                    # (a lone word at twice the dialogue size on the art, even a
@@ -2959,13 +2966,13 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
                                    or (sz > 2 * tall and not ln["multi"] and len(ln["tok"]) >= 2 and not inbub[-1] and not p))
         flags.append(((ln["repeats"] or big or (not (p and not com) and not (com and sent[len(flags)]) and not ln["multi"]
                                and (flat < 0.4 or (not com and min(ln["w"], ln["h"]) > tall)
-                                    # (or on paper out of any bubble or sentence, lettered well above
+                                    # (or on flat print out of any bubble or sentence, lettered well above
                                     # the dialogue size: "BRUM" on OP 1198 p2, whose big dialogue
                                     # lifts the size bar)
                                     # (alone, not trailing off: a cry stacked in lines or ending in
                                     # "...", "Arf..." or "GA HA / HA HA", is a bubble's speech)
                                     or (not com and not sent[len(flags)] and not inbub[-1]
-                                        and min(ln["w"], ln["h"]) > 0.75 * tall and not trails(ln)
+                                        and (sz > 0.75 * tall or tilted_on_ink) and not trails(ln)
                                         and not stacked_on(ln)))))
                       and not ln["stop"] and (len(ln["tok"]) >= 2 or big), g))
         big_.append(big)
