@@ -2110,7 +2110,88 @@ def shared_balloon_paper(source, english, glow, dots):
     return paper
 
 
-def restore_screen_halos(out, source, english, english_tone, letter, soft, area, dots, strokes):
+def restore_caption_screen(out, source, composed, target, clean, donors):
+    """Continue the source dot phase where another edition exposes the print."""
+    used = np.zeros_like(target)
+    ellipse = lambda r: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2)
+    _, groups, stats, _ = cv2.connectedComponentsWithStats(
+        cv2.dilate(target.astype(np.uint8), ellipse(11)))
+    tone = cv2.GaussianBlur(source, (0, 0), 2.5)
+    clean = (cv2.erode(clean.astype(np.uint8), ellipse(2)) > 0) & (np.abs(cv2.Laplacian(tone, cv2.CV_32F)) < 4)
+    for group, (x, y, w, h, _) in enumerate(stats[1:], 1):
+        if max(w, h) > 640 or min(w, h) < 24:
+            continue
+        pad = 96
+        sl = np.s_[max(0, y - pad):y + h + pad, max(0, x - pad):x + w + pad]
+        wanted = target[sl] & (groups[sl] == group)
+        if wanted.sum() < 90:
+            continue
+        distance = cv2.distanceTransform((~wanted).astype(np.uint8), cv2.DIST_L2, 5)
+        ring = clean[sl] & (distance < pad)
+        if ring.sum() < 1500:
+            continue
+        src = source[sl]
+        fitted = _fit_screen(src, src - tone[sl], ring, None)
+        if fitted is None:
+            continue
+        center, freq, coeff = fitted
+        around = distance < 17
+        design = _screen_design(np.column_stack(np.nonzero(around)) - center, freq)
+        art = np.full_like(src, np.median(tone[sl][ring]))
+        art[around] = np.clip(design @ coeff, 0, 255)
+        detail = lambda a: a - cv2.GaussianBlur(a, (0, 0), 2)
+        avg = lambda a: cv2.boxFilter(a, -1, (11, 11))
+        pattern = detail(art)
+        energy = avg(pattern ** 2)
+        exposed = np.zeros_like(wanted)
+        for gray, valid in donors:
+            residual = detail(gray[sl].astype(np.float32))
+            product = avg(pattern * residual)
+            strength = avg(residual ** 2)
+            exposed |= valid[sl] & (product > 0.16 * energy) & (product > 0.55 * np.sqrt(np.maximum(energy * strength, 0)))
+        # A registered print's actual dots confirm the screen, even where the source's
+        # letters cover it all the way to a strand of hair (OP 1197 p5).
+        support = cv2.morphologyEx(exposed.astype(np.uint8), cv2.MORPH_CLOSE, ellipse(4))
+        support = cv2.dilate(support, ellipse(3)) > 0
+        weak = avg(pattern * detail(composed[sl])) < 0.58 * energy
+        take = wanted & support & weak
+        out[sl][take] = np.rint(art[take, None]).astype(np.uint8)
+        used[sl] |= take
+    return used
+
+
+def restore_caption_strands(out, source, english, composed, area, words, donors):
+    """Restore fine upright strokes confirmed through an English caption's halo."""
+    grow = lambda a, r: cv2.dilate(a.astype(np.uint8),
+                                  cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2)) > 0
+    fine = cv2.GaussianBlur(english, (0, 0), 1)
+    ridge = (fine < 207) & (cv2.GaussianBlur(english, (0, 0), 5) - fine > 15)
+    joined = cv2.morphologyEx(ridge.astype(np.uint8), cv2.MORPH_CLOSE,
+                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(joined)
+    w, h, size = stats[:, 2:].T
+    thin = (h >= 40) & (w < 0.7 * h) & (size < 9 * h)
+    thin[0] = False
+    rim = grow((english < 105) & ~thin[labels], SY_RING)
+    candidate = area & ~words & ~rim & ridge & thin[labels] & (composed > english + 20)
+    if not candidate.any():
+        return candidate
+    support = np.zeros_like(joined)
+    for gray, valid in [(source, None), *donors]:
+        gray = gray.astype(np.float32, copy=False)
+        dusk = cv2.GaussianBlur(gray, (0, 0), 2)
+        ink = (dusk < 170) & (cv2.GaussianBlur(gray, (0, 0), 5) - cv2.GaussianBlur(gray, (0, 0), 1) > 18)
+        if valid is not None:
+            ink &= valid
+        support += grow(ink, 2)
+    # Follow the aligned English stroke where the dot repair faded it (the hair on OP 1197 p5).
+    take = candidate & (support >= 2)
+    out[take] = english[take, None].astype(np.uint8)
+    return take
+
+
+def restore_screen_halos(out, source, english, english_tone, letter, soft, area, dots, strokes,
+                         words, src_words, donors):
     """Restore the original screen outside the actual English glyph outlines."""
     ellipse = lambda r: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2)
     rim = cv2.dilate((english < 128).astype(np.uint8), ellipse(SY_RING)) > 0
@@ -2138,6 +2219,16 @@ def restore_screen_halos(out, source, english, english_tone, letter, soft, area,
     art, used = phase_screens(source, english, target, ~clean | target, blank=True)
     art[used & clean] = source[used & clean]
     out[used] = art[used, None].astype(np.uint8)
+    if words is not None and src_words is not None and donors:
+        # In a wide caption the usable print can lie beyond the first fitting ring.
+        # Keep the continuation near the erased source lettering and outside the English rim.
+        overlap = cv2.dilate(src_words.astype(np.uint8), ellipse(28)) > 0
+        vicinity = cv2.dilate(target.astype(np.uint8), ellipse(34)) > 0
+        remaining = area & overlap & vicinity & ~used
+        outside = cv2.dilate((english < 115).astype(np.uint8), ellipse(max(1, SY_RING - 2))) == 0
+        faded = remaining & outside & (english > 177) & (cv2.GaussianBlur(composed, (0, 0), 2) > 185)
+        used |= restore_caption_screen(out, source, composed, faded, clean, donors)
+        used |= restore_caption_strands(out, source, english, composed, area & ~used, words, donors)
     return used
 
 
@@ -2257,7 +2348,8 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
             if SY_LOCK and glow.any():
                 region = near & screen & (alpha > 0.05) & ~(balloon_paper | repaired)
                 repaired |= restore_screen_halos(out, cv2.cvtColor(source, cv2.COLOR_BGR2GRAY).astype(np.float32),
-                                                 english, e3, letter, soft, region, dots, (sdark > 0) & ~speck[slab])
+                                                 english, e3, letter, soft, region, dots, (sdark > 0) & ~speck[slab],
+                                                 words, src_words, donors)
             soft[repaired] = 1
             letter &= ~repaired
             opaque &= ~repaired
