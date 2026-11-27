@@ -4246,11 +4246,23 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 # A neighbouring hole's feather can leave source ink showing through an English
                 # glyph or its counter. Keep the selected English pixels opaque on solid print.
                 paste = opaque & (hole > 0) & (alpha >= 0.995)
+                # Paper at the feather must cover the whole old glyph (punctuation under new text).
+                eng_gray = cv2.cvtColor(en_c, cv2.COLOR_BGR2GRAY)
+                src_gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+                paste |= opaque & (alpha > 0.05) & (eng_gray >= 248) & (src_gray < 245) & (v > 0)
                 alpha *= soft_letter
                 alpha *= 1 - hole
                 alpha[paste] = 1
             alpha = alpha[..., None]
         if sfx_k is not None:
+            if compose == "synth" and p_j.any():
+                # A kept effect can clip paper between English lines (the marks beside LOWER).
+                lost_paper = (original_mask >= 250) & (mask < 250) & (v > 0)
+                lost_paper &= ~(k_j | e_j | gone | source_art | source_balloon)
+                lost_paper &= (eng_gray >= 248) & (th_gray < 245)
+                if lost_paper.any():
+                    inside = lettered_balloon_interior(th_gray, p_j, sfx_t, source_balloon, p_j, rim=4)
+                    alpha[lost_paper & inside] = 1
             # Use the English paper as well as its letters here. A donor can bring back part
             # of a different edition's letter on the paper.
             alpha[speech & (original_mask >= 250) & (v > 0)] = 1
