@@ -512,6 +512,18 @@ def word_mask(diff, rects, valid):
     return out
 
 
+def warp_exclusions(shape, rects, W, size, dx=None, dy=None):
+    omitted = np.zeros(shape, np.uint8)
+    # Include the resampling fringe around the excluded print (the end plate's white rim).
+    pad = 4
+    for x, y, w, h in rects:
+        cv2.rectangle(omitted, (x - pad, y - pad), (x + w + pad - 1, y + h + pad - 1), 255, -1)
+    omitted = cv2.warpAffine(omitted, W, size, flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+    if dx is not None:
+        omitted = shift_remap(omitted, dx, dy)
+    return omitted > 0
+
+
 def text_mask_small(a, en, W, debug=False, local=True, stray=True, words=None, want_words=False,
                     src_rects=None, exclude=None):
     """Lettering difference mask at EN resolution, in TH-small coordinates.
@@ -528,14 +540,22 @@ def text_mask_small(a, en, W, debug=False, local=True, stray=True, words=None, w
     valid = cv2.warpAffine(np.full(en.shape[:2], 255, np.uint8), W, (w, h),
                            flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
     field = None
+    shifts = ()
     if local:
         fdx, fdy, used, total, mx = local_field(a, b)
         b = shift_remap(b, fdx, fdy, value=255)
         valid = shift_remap(valid, fdx, fdy, interp=cv2.INTER_NEAREST)
         field = (fdx, fdy, used, total, mx)
+        shifts = (fdx, fdy)
+    if exclude:
+        omitted = warp_exclusions(en.shape[:2], exclude, W, (w, h), *shifts)
+        # Clear excluded differences before they grow into neighbouring art (OP 1197 p14).
+        b[omitted] = a[omitted]
     da = cv2.GaussianBlur(a, (3, 3), 0).astype(np.int16)
     db = cv2.GaussianBlur(b, (3, 3), 0).astype(np.int16)
     diff = np.abs(da - db).astype(np.uint8)
+    if exclude:
+        diff[omitted] = 0
     m = (diff > 90).astype(np.uint8) * 255
     m[cv2.erode(valid, np.ones((7, 7), np.uint8)) == 0] = 0
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
@@ -564,21 +584,9 @@ def text_mask_small(a, en, W, debug=False, local=True, stray=True, words=None, w
         added = grow_stray(da - db, db, valid, keep)
         keep[valid == 0] = 0
     if exclude:
-        # English-only page furniture (the end-of-chapter plate): never pasted
-        inv = cv2.invertAffineTransform(W)
-        for x, y, w_, h_ in exclude:
-            pts = np.float32([[x, y], [x + w_, y], [x + w_, y + h_], [x, y + h_]])
-            if field is not None:
-                c = cv2.transform(pts[None], inv)[0].mean(0)
-                iy = int(np.clip(round(c[1]), 0, field[0].shape[0] - 1))
-                ix = int(np.clip(round(c[0]), 0, field[0].shape[1] - 1))
-                shift = np.float32([field[0][iy, ix], field[1][iy, ix]])
-            else:
-                shift = np.float32([0, 0])
-            poly = (cv2.transform(pts[None], inv)[0] - shift).astype(np.int32)
-            for m_ in (keep, wm, swm):
-                if m_ is not None:
-                    cv2.fillPoly(m_, [poly], 0)
+        for m_ in (keep, wm, swm):
+            if m_ is not None:
+                m_[omitted] = 0
     if want_words:
         return keep, field, added, wm, swm
     return keep, field, added
@@ -3069,9 +3077,10 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
 def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeated_labels=(), page=None):
     """keep plus the English page's own small sound-effect labels next to a kept effect: the
     English edition leaves the Japanese effect in the art and letters its translation beside it,
-    which would print the effect twice. en_words: Lens lines in EN px; Wf maps source px to EN px."""
+    which would print the effect twice. en_words: Lens lines in EN px; Wf maps source px to EN px.
+    Returns the masks and the identities of the English OCR reads whose ink must be erased."""
     if not en_words or not keep.any():
-        return keep, np.zeros_like(keep), np.zeros_like(keep), np.zeros_like(keep)
+        return keep, np.zeros_like(keep), np.zeros_like(keep), np.zeros_like(keep), set()
     inv = cv2.invertAffineTransform(Wf)
     sc = float(np.sqrt(abs(np.linalg.det(inv[:, :2]))))
     H, W = keep.shape
@@ -3219,8 +3228,9 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
     inbox = lambda w, x, y: abs(x - w["x"] - w["w"] / 2) < w["w"] / 2 + 2 and abs(y - w["y"] - w["h"] / 2) < w["h"] / 2 + 2
     cands = [c for c in cands if not any(inbox(o, c[2][0]["x"] + c[2][0]["w"] / 2, c[2][0]["y"] + c[2][0]["h"] / 2) for o in dia)]
     erase = np.zeros((H, W), np.uint8)
+    erased_words = set()
     if not cands:
-        return keep, en_text > 0, erase > 0, en_para > 0
+        return keep, en_text > 0, erase > 0, en_para > 0, erased_words
     n, lab = cv2.connectedComponents(keep.astype(np.uint8))
     d = np.array([[cv2.distanceTransform((lab != c).astype(np.uint8), cv2.DIST_L2, 5)[int(cy), int(cx)]
                    for c in range(1, n)] for cx, cy, _ in cands]).reshape(len(cands), n - 1)
@@ -3247,7 +3257,11 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
             take.add(i)
     # the English label of a kept source effect spelt alike ("BAM!!" for "BAAM!!"): the editions
     # place their labels apart, so it goes wherever it is
-    kept_src = [b for b in (src_words or []) if keep[min(int(b["y"] + b["h"] / 2), H - 1), min(int(b["x"] + b["w"] / 2), W - 1)]]
+    def source_component(b):
+        return lab[min(int(b["y"] + b["h"] / 2), H - 1), min(int(b["x"] + b["w"] / 2), W - 1)]
+
+    kept_src = [b for b in (src_words or []) if source_component(b)]
+    lettered_components = {source_component(b) for b in kept_src}
     for i in range(len(cands)):
         if i not in take and any(_same_word(b["text"], cands[i][2][0]["text"]) for b in kept_src):
             take.add(i)
@@ -3300,6 +3314,15 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
         en_para |= lab_
         if os.environ.get("MT_DBG"):
             print("label only", repr(ws[0]["text"]), int(cx), int(cy), "ring", int(ring.sum()))
+    def relocated_line(b):
+        terms = set(re.findall(r"[A-Z]{3,}", b["text"].upper()))
+        if len(terms) < 2:
+            return False
+        bx, by = b["x"] + b["w"] / 2, b["y"] + b["h"] / 2
+        return any(terms == set(re.findall(r"[A-Z]{3,}", label.upper()))
+                   and max(b["h"], h) < np.hypot(x - bx, y - by) < 4 * max(b["h"], h)
+                   for x, y, h, label in en_src_lines([en_words], [Wf]))
+
     for i in sorted(take):
         cx, cy, ws = cands[i]
         on = [b for b in (src_words or []) if text[int(cy), int(cx)] and cv2.pointPolygonTest(
@@ -3307,6 +3330,11 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
                            float(np.degrees(b.get("r", 0))))).astype(np.float32), (float(cx), float(cy)), False) >= 0]
         if os.environ.get("MT_DBG"):
             print("take", repr(ws[0]["text"]), int(cx), int(cy), "text", bool(text[int(cy), int(cx)]), "on", [b["text"] for b in on])
+        # A matching line identifies the source text under the label as already translated
+        # ("GONG" lands on the Portuguese credit by the kept "BLOM").
+        nearest = int(d[i].argmin())
+        relocated = (d[i, nearest] < 0.2 * W and nearest + 1 in lettered_components
+                     and any(relocated_line(b) for b in on))
         if any(re.sub(r"[^A-Z]", "", b["text"].upper()) == norm(i) for b in on):
             # the source letters the same word there ("DORORON"): its own effect, which stays
             for b in on:
@@ -3314,7 +3342,7 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
                     m = max(4, int(0.6 * min(b["w"], b["h"])))
                     cv2.fillPoly(out, [cv2.boxPoints(((b["x"] + b["w"] / 2, b["y"] + b["h"] / 2), (b["w"] + 2 * m, b["h"] + 2 * m),
                                                       float(np.degrees(b.get("r", 0))))).astype(np.int32)], 1)
-        elif on and min(max(b["h"], w["h"] * sc) / min(b["h"], w["h"] * sc) for b in on for w in ws) < 1.5:
+        elif on and not relocated and min(max(b["h"], w["h"] * sc) / min(b["h"], w["h"] * sc) for b in on for w in ws) < 1.5:
             # source dialogue of the same size under it ("ESSA NÃO!!" / "DAMN!"): the English
             # line is that bubble's translation, not a label
             for w in ws:
@@ -3327,13 +3355,17 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
         same_src = any(_same_word(b["text"], w["text"]) or (len(lt(w["text"])) >= 3 and lt(w["text"]) in lt(b["text"]))
                        for b in kept_src for w in ws)
         for w in ws:
-            g = (0.4 if same_src else 1.0) * w["h"] * sc
+            g = (0.4 if same_src or relocated else 1.0) * w["h"] * sc
             box = [cv2.boxPoints(((cx, cy), (w["w"] * sc + 2 * g, w["h"] * sc + 2 * g),
                                   float(np.degrees(w.get("r", 0))))).astype(np.int32)]
             # a label lettered over the source's own dialogue (a credit line): the source text
             # there still goes, so the label's ink is erased from the English guide instead
-            cv2.fillPoly(erase if text[int(cy), int(cx)] else out, box, 1)
-    return out > 0, en_text > 0, erase > 0, en_para > 0
+            if text[int(cy), int(cx)]:
+                cv2.fillPoly(erase, box, 1)
+                erased_words.add(id(w))
+            else:
+                cv2.fillPoly(out, box, 1)
+    return out > 0, en_text > 0, erase > 0, en_para > 0, erased_words
 
 
 def drop_sfx(mask, keep, text, en_text=None, en_para=None, en_lines=None):
@@ -4018,22 +4050,24 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         source_art = np.zeros_like(source_balloon)
     for j, (en, en_sr, Wf, Ws, S, a) in enumerate(en_items):
         source = out
+        excluded = exclude[j] if exclude else None
         src_rects = [((S * (b["x"] + b["w"] / 2), S * (b["y"] + b["h"] / 2)), (S * b["w"], S * b["h"]),
                       float(np.degrees(b.get("r", 0)))) for b in src_words] if src_words else None
         ms, field, n_stray, wm, swm = text_mask_small(a, en, Ws, local=local, stray=stray,
                                                  words=words[j] if words else None, want_words=True,
                                                  src_rects=src_rects,
-                                                 exclude=exclude[j] if exclude else None)
+                                                 exclude=excluded)
         stray_added += n_stray
         mask = cv2.resize(ms, (Wd, H), interpolation=cv2.INTER_LINEAR)
         if sfx_k is not None:  # the source's own translated sound effects stay as printed
             original_mask = mask
             en_words = words[j] if words else None
-            k_j, t_j, e_j, p_j = en_sfx_labels(
+            k_j, t_j, e_j, p_j, erased_words = en_sfx_labels(
                 sfx_k, sfx_t, en_words, Wf, sfx_c, src_words, repeated_labels=repeated_labels,
                 page=th_gray)
             mask, jp = drop_sfx(mask, k_j, sfx_t | t_j, t_j, p_j, en_line_mask(en_words, Wf, (H, Wd)))
-            en_ln = sfx_english_line_mask(en_words, Wf, k_j)
+            # Build the English line mask from the reads still eligible for paste ("GONG" is erased).
+            en_ln = sfx_english_line_mask([w for w in en_words or [] if id(w) not in erased_words], Wf, k_j)
             dropped = (original_mask > 127) & (mask <= 127) & en_ln
             jp |= e_j
             mask = unread_sfx(mask, th, en, Wf, en_words, src_words, sfx_t)
@@ -4070,6 +4104,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         en_l = warp_lettering(en, None, Wf, S, (Wd, H)) if en_sr is not None else None
         v = cv2.warpAffine(np.full(en.shape[:2], 255, np.uint8), Wf, (Wd, H),
                            flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
+        shifts = ()
         if field is not None:
             # the field lives in TH-small coords: /S gives TH full-res px, so it lands on en_w
             fdx, fdy, used, total, mx = field
@@ -4079,12 +4114,19 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             if en_l is not None:
                 en_l = shift_remap(en_l, dx, dy, value=(255, 255, 255))
             v = shift_remap(v, dx, dy, interp=cv2.INTER_NEAREST)
+            shifts = (dx, dy)
             stats.append((mx, used, total))
+        if excluded:
+            omitted = warp_exclusions(en.shape[:2], excluded, Wf, (Wd, H), *shifts)
+            mask[omitted] = 0
+            v[omitted] = 0
         # whole English glyphs: the mask comes from where the editions differ and Lens's lines, so
         # a letter of a line Lens missed that runs past the source's lettering is cut at its edge
         # ("HA HA" in a bubble, OP 1197 p3). A glyph mostly inside the mask goes in whole
         g_ = cv2.cvtColor(en_w, cv2.COLOR_BGR2GRAY)
         gi = (g_ < 110).astype(np.uint8)
+        if excluded:
+            gi[omitted] = 0
         gn, glab, gst, _ = cv2.connectedComponentsWithStats(gi, connectivity=8)
         if gn > 1:
             mk = mask > 127
@@ -4095,6 +4137,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             part[0] = False
             if part.any():
                 add = cv2.dilate(part[glab].astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+                if excluded:
+                    add &= ~omitted
                 if sfx_k is not None:
                     add &= ~sfx_k & ~kept
                 mask = np.where(add, np.maximum(mask, 255), mask).astype(mask.dtype)
@@ -4122,6 +4166,9 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 en_c = cv2.LUT(en_c, lut)
         if tone:
             en_c = tone_match(en_c, th, mask, v, full > 0)
+        if excluded:
+            # Keep the plate out of the English guide and the feather around nearby lettering.
+            en_c[omitted] = source[omitted]
         if sfx_k is not None and paste_dialogue is not None:
             en_ln |= paste_dialogue
         compose = os.environ.get("MT_COMPOSE") or ("synth" if rebuild else "old")
@@ -4246,6 +4293,9 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             mask = fixed
         if compose == "synth":
             restore_straight_rules(out, source, g_, mask)
+        if excluded:
+            out[omitted] = source[omitted]
+            mask[omitted] = 0
         full = np.maximum(full, mask)
     if sfx_k is not None:
         # Use the original print in source-selected balloons and around the rim of translated
@@ -4410,8 +4460,13 @@ def _fill_plate(res, tg, box, ok, ring, wsl, feather=4):
     rw = ring[wsl]
     pl = np.zeros(tw.shape, bool)
     pl[y0 - wy0:y1 - wy0, x0 - wx0:x1 - wx0] = True
-    toned = [donor_tone(d, tg, ring & v)[wsl] for d, v in ok]
+    prints = [d[wsl] for d, _ in ok]
     vs = [v[wsl] for _, v in ok]
+    # Fit the curve on shared art in the ring so nearby translated text cannot wash out
+    # the donor's dots (the German screen beneath the Portuguese plate on OP 1199 p11).
+    tb = B(tw, 2)
+    toned = [donor_tone(d, tw, rw & v & (np.abs(B(d, 2) - tb) < 35))
+             for d, v in zip(prints, vs)]
     # lettering: a dense patch of the plate where a donor differs from most other donors (its
     # own end line, "CONTINUARÁ", "À suivre.", with the white outline round it); a lighter or
     # bolder scan of the same art differs only in thin traces along its lines
@@ -4495,8 +4550,8 @@ def _fill_plate(res, tg, box, ok, ring, wsl, feather=4):
         disk = lambda r: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
         band = (cv2.dilate(pl.astype(np.uint8), disk(24)) > 0) & ~(cv2.dilate(pl.astype(np.uint8), disk(feather + 2)) > 0)
         gr = ink_s / np.maximum(ink_d, 1.0)
-        # on a screen both sides, and not where the art itself differs (a line in one only)
-        samp = (band & vs[j0] & (ink_s > 12) & (ink_d > 12) & (gr > 0.25) & (gr < 4.0)).astype(np.float32)
+        # Measure shared tone away from mismatched strokes (the book's edge on OP 1199 p11).
+        samp = (band & vs[j0] & (ink_s > 12) & (ink_d > 12) & (np.abs(ink_s - ink_d) < 20)).astype(np.float32)
         if samp.sum() > 200:
             # local (a screen's dots can print lighter beside the plate's top and heavier beside
             # its foot), and inside the plate the nearest measured gain
