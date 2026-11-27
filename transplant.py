@@ -2725,14 +2725,20 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     res[0][keep] = source[keep]
     # A rebuild that runs into a large solid black shape keeps the English page's soft rim or the
     # model's grey ramp for it, and the shape's edge reads as a grey smudge (KB 140 p5: the hair
-    # beside the caption's last lines). A black area that big is art, not lettering (letters are
-    # thin): carry the print's own black into the rebuilt area wherever it covers that shape, and
-    # the screen dots right beside it, so the edge stays crisp.
-    nb, blab, bst, _ = cv2.connectedComponentsWithStats((sg < 45).astype(np.uint8))
+    # beside the caption's last lines). Such a shape is art, not lettering: it is big and runs on
+    # outside the lettering mask (a display glyph is big but lies inside it), so carry the print's
+    # own black into the rebuilt area wherever it covers the shape, and the screen dots right
+    # beside it, so the edge stays crisp.
+    dark = (sg < 45).astype(np.uint8)
+    nb, blab, bst, _ = cv2.connectedComponentsWithStats(dark)
     art = (bst[:, cv2.CC_STAT_AREA] >= 1500) & (bst[:, cv2.CC_STAT_WIDTH] >= 60) & \
           (bst[:, cv2.CC_STAT_HEIGHT] >= 60)
+    # (a display glyph is large and black too, but it is the lettering being replaced: it lies in
+    # the mask, while the art round a caption runs on past it)
+    outside = np.bincount(blab[dark > 0], weights=(alpha[dark > 0] <= 0.05).astype(np.float32), minlength=nb)
+    art &= outside >= 0.4 * np.maximum(bst[:, cv2.CC_STAT_AREA], 1)
     art[0] = False
-    art = art[blab] & (sg < 45)
+    art = art[blab] & (dark > 0)
     rebuilt = res[1] > 0
     # (the English paste's feather round the hole is no better a guide there)
     here = rebuilt | ((cv2.dilate(rebuilt.astype(np.uint8), ell(3)) > 0) & (alpha > 0.05))
