@@ -2190,6 +2190,35 @@ def restore_caption_strands(out, source, english, composed, area, words, donors)
     return take
 
 
+def paper_kept(source, mask, strokes):
+    """Keep the parts of a tone rebuild whose print round them is screen, not bare paper.
+
+    The screen round English lettering can only be continued where the Portuguese print shows
+    dots: where the print just outside a rebuilt region is white paper, the region is a balloon
+    or a margin, so it stays white (KB 140 p6's bubble, KB 139 p0's credit strip). The print's
+    own strokes are left out of the ring, so only the print that was erased decides.
+    """
+    ellipse = lambda r: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2)
+    detail = source - cv2.GaussianBlur(source, (0, 0), 2)
+    notes = cv2.dilate(strokes.astype(np.uint8), ellipse(2)) > 0
+    _, regions, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+    decided = np.ones(len(stats), bool)
+    for region, (x, y, w, h, size) in enumerate(stats[1:], 1):
+        if size < 40:
+            continue
+        sl = np.s_[max(0, y - 10):y + h + 10, max(0, x - 10):x + w + 10]
+        here = (regions[sl] == region).astype(np.uint8)
+        ring = cv2.dilate(here, ellipse(8)) > 0
+        ring &= ~(cv2.dilate(here, ellipse(3)) > 0) & ~notes[sl]
+        if ring.sum() < 60:
+            continue
+        paper = np.mean(source[sl][ring] >= 235)
+        speck = np.mean(np.abs(detail[sl][ring]) > 10)
+        if paper >= 0.9 and speck < 0.25:
+            decided[region] = False
+    return decided[regions]
+
+
 def restore_screen_halos(out, source, english, english_tone, letter, soft, area, dots, strokes,
                          words, src_words, donors):
     """Restore the original screen outside the actual English glyph outlines."""
@@ -2206,6 +2235,7 @@ def restore_screen_halos(out, source, english, english_tone, letter, soft, area,
     broad = stats[:, cv2.CC_STAT_AREA] >= 60
     broad[0] = False
     target = pale & (cv2.dilate(broad[groups].astype(np.uint8), ellipse(6)) > 0)
+    target &= paper_kept(source, target, strokes)
     if not target.any():
         return target
 
@@ -2227,6 +2257,7 @@ def restore_screen_halos(out, source, english, english_tone, letter, soft, area,
         remaining = area & overlap & vicinity & ~used
         outside = cv2.dilate((english < 115).astype(np.uint8), ellipse(max(1, SY_RING - 2))) == 0
         faded = remaining & outside & (english > 177) & (cv2.GaussianBlur(composed, (0, 0), 2) > 185)
+        faded &= paper_kept(source, faded, strokes)
         used |= restore_caption_screen(out, source, composed, faded, clean, donors)
         used |= restore_caption_strands(out, source, english, composed, area & ~used, words, donors)
     return used
