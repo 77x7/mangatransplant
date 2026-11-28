@@ -765,6 +765,7 @@ LA_GROW = int(os.environ.get("LA_GROW", 6))          # full-res px added round e
 LA_FEATHER = float(os.environ.get("LA_FEATHER", 6))  # full-res px over which the patch fades into the source
 CO_CHROMA = int(os.environ.get("CO_CHROMA", 40))     # channel spread that is coloured print, not a grey scan
 CO_SHARE = float(os.environ.get("CO_SHARE", 0.05))   # share of a text block that has to be coloured
+CO_RING = int(os.environ.get("CO_RING", 24))         # full-res px round a coloured block: where its tint is measured
 
 
 def english_only_ink(tg, eg):
@@ -836,6 +837,31 @@ def colour_letter_block(th, en_c, mask, valid):
     keep = share >= CO_SHARE
     keep[0] = False
     return keep[lab] & block
+
+
+def colour_block_paste(th, en_c, block, mask, valid):
+    """The coloured block's English pixels, its flat fields taking the source print's own ink.
+
+    The two presses print the same flat colour a few levels apart (the yellow credits band: 14 in
+    red), so the English pixels alone leave a paler patch where the source's lettering was. The
+    offset is measured per channel on a ring of flat coloured print round the block; the block's
+    letters keep the English ink so they keep their hue.
+    """
+    out = en_c.copy()
+    if not block.any():
+        return out
+    spread = lambda im: im.astype(np.int16).max(2) - im.astype(np.int16).min(2)
+    grey = lambda im: cv2.cvtColor(im, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    detail = lambda im: np.abs(grey(im) - cv2.GaussianBlur(grey(im), (0, 0), 2))
+    field = lambda im: (spread(im) > CO_CHROMA) & (detail(im) < 6)
+    grow = lambda m_, r: cv2.dilate(m_.astype(np.uint8), np.ones((2 * r + 1,) * 2, np.uint8)) > 0
+    ring = grow(block, CO_RING) & ~grow(block, 2) & (valid > 0) & ~(mask > 127) & field(th)
+    if ring.sum() < 300:
+        return out
+    bias = np.median(th[ring].astype(np.float32) - en_c[ring].astype(np.float32), axis=0)
+    take = block & field(en_c)
+    out[take] = np.clip(en_c[take].astype(np.float32) + bias, 0, 255).astype(np.uint8)
+    return out
 
 
 SY_PATCH = int(os.environ.get("SY_PATCH", 16))     # full-res px: square copied from the source print per step
@@ -4922,7 +4948,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             if colour_block.any():
                 # A block printed in colour is pasted whole in colour: the grey letter composite
                 # and the hole rebuild only approximate its tint (the Dandadan logo).
-                out[colour_block] = en_c[colour_block]
+                out[colour_block] = colour_block_paste(th, en_c, colour_block, mask, v)[colour_block]
         if excluded:
             out[omitted] = source[omitted]
             mask[omitted] = 0
