@@ -671,9 +671,9 @@ def edge_blocks(words, Wf, size):
     sc = float(np.sqrt(abs(np.linalg.det(F[:, :2]))))  # EN px -> full-res px
     boxed = []
     for w in words:
-        p = F @ np.array([[w["x"], w["y"], 1.0], [w["x"] + w["w"], w["y"], 1.0],
-                          [w["x"], w["y"] + w["h"], 1.0],
-                          [w["x"] + w["w"], w["y"] + w["h"], 1.0]]).T
+        c = (w["x"] + w["w"] / 2, w["y"] + w["h"] / 2)
+        pts = cv2.boxPoints((c, (w["w"], w["h"]), float(np.degrees(w.get("r", 0)))))
+        p = F @ np.c_[pts, np.ones(4)].T
         boxed.append((float(p[0].min()), float(p[1].min()), float(p[0].max()), float(p[1].max()),
                       w["h"] * sc))
     n = len(boxed)
@@ -702,8 +702,8 @@ def edge_blocks(words, Wf, size):
                  for i in idx)
         dy = max(max(0.0, EDGE_LINE_PAD - boxed[i][1]) - max(0.0, boxed[i][3] - (H - 1 - EDGE_LINE_PAD))
                  for i in idx)
-        if not dx and not dy:
-            continue
+        if max(abs(dx), abs(dy)) < 1.0:
+            continue  # inside the pad already: nothing is cut
         pad = max(8.0, abs(dx), abs(dy))
         out.append((dx, dy, (int(max(0, min(boxed[i][0] for i in idx) - pad)),
                              int(max(0, min(boxed[i][1] for i in idx) - pad)),
