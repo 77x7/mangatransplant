@@ -3080,6 +3080,14 @@ def _kana_misread(text):
     return bool(t) and len(t) <= 3 and bool(re.search(r"[a-z]", t))
 
 
+def _piece(a, b):
+    """One Lens read of a word, the other its part or its longer read ("GTONK" / "GTON",
+    "URGLRRP!" / "HURGLRRP!"): the same word boxed twice, not a line above or below it."""
+    la = re.sub(r"[^A-Z]", "", a.upper())
+    lb = re.sub(r"[^A-Z]", "", b.upper())
+    return la != lb and min(len(la), len(lb)) >= 2 and (la in lb or lb in la)
+
+
 def _en_lone(en_words):
     """The English page's lone label words: one uncommon word, no sentence punctuation."""
     out = []
@@ -3826,7 +3834,7 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
         {p_ for w in _en_lone(en_words) for p_ in re.split(r"[^A-Z]+", w["text"].upper()) if len(p_) >= 3}
     # a line of nothing but the page's label words ("DOOM CLAK-CLAK", misread "DOONM") or
     # letters off the art is labels, not dialogue
-    lab_p = lambda p_: any(p_ == q or _same_word(p_, q) for q in parts)
+    lab_p = lambda p_: any(p_ == q or _same_word(p_, q) or _piece(p_, q) for q in parts)
     # A paired repeated label can have other rows of the same sound beside the effect.
     repeated = [w for w in en_words if _repeated_sfx(w["text"]) in repeated_labels]
     nearby_repeats = set()
@@ -3931,7 +3939,10 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
             cands.append((cx, cy, [w]))
     # a misread of a dialogue line ("DAMNI" for the stacked "DAMN!") is that line, not a label
     inbox = lambda w, x, y: abs(x - w["x"] - w["w"] / 2) < w["w"] / 2 + 2 and abs(y - w["y"] - w["h"] / 2) < w["h"] / 2 + 2
-    cands = [c for c in cands if not any(inbox(o, c[2][0]["x"] + c[2][0]["w"] / 2, c[2][0]["y"] + c[2][0]["h"] / 2) for o in dia)]
+    # (a read of the same word, "ONK" of "GTONK", is that label read again, not a dialogue line)
+    cands = [c for c in cands
+             if not any(inbox(o, c[2][0]["x"] + c[2][0]["w"] / 2, c[2][0]["y"] + c[2][0]["h"] / 2)
+                        and not any(_piece(o["text"], w["text"]) for w in c[2]) for o in dia)]
     erase = np.zeros((H, W), np.uint8)
     erased_words = set()
     if not cands:
