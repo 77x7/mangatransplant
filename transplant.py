@@ -3543,10 +3543,12 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
             x_, y_, w_, h_, a_ = pst[label]
             closed = not (x_ == 0 or y_ == 0 or x_ + w_ == W or y_ + h_ == H)
             inbub.append(closed and a_ < 15 * ln["w"] * ln["h"])
-            # (a balloon's paper leaves a white margin round its lettering; a hat brim's white
-            # strip runs to the line's edge, "CHAK" on the brim by the cleaver)
-            m_ = 0.4 * min(ln["w"], ln["h"])
-            surround.append(closed and ln["x"] - x_ >= m_ and (x_ + w_) - (ln["x"] + ln["w"]) >= m_
+            # (a balloon's paper leaves a white margin round its lettering and fills its outline;
+            # a hat brim's white strip runs to the line's edge and winds along the art, "CHAK" on
+            # the brim by the cleaver)
+            m_ = 0.25 * min(ln["w"], ln["h"])
+            fill = a_ / max(1.0, w_ * h_)
+            surround.append(closed and fill >= 0.4 and ln["x"] - x_ >= m_ and (x_ + w_) - (ln["x"] + ln["w"]) >= m_
                             and ln["y"] - y_ >= m_ and (y_ + h_) - (ln["y"] + ln["h"]) >= m_)
             if inbub[-1] and len(ln["tok"]) >= 2:
                 balloons.setdefault(label, []).append(len(flags))
