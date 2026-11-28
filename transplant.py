@@ -4998,8 +4998,9 @@ class EnglishWords:
 
 
 END_PLATE = re.compile(r"to be continued|next chapter|continued|final chapter|the end", re.I)
-# the source edition's own end line ("À suivre !"), which the English plate used to cover
-SRC_END = re.compile(r"suivre|continuar|continua|fortsetzung|ติดตาม|bersambung|продолжение|còn tiếp", re.I)
+# the source edition's own end line ("À suivre !"), which the English plate used to cover;
+# "fim" (Portuguese "the end") whole-word only: end_plate still requires a dark plate behind it
+SRC_END = re.compile(r"suivre|continuar|continua|fortsetzung|ติดตาม|bersambung|продолжение|còn tiếp|\bfim\b", re.I)
 
 
 
@@ -5099,6 +5100,17 @@ def _fill_plate(res, tg, box, ok, ring, wsl, feather=4):
                                                 float(np.degrees(r)))).astype(np.int32)], 1)
             own.append(m > 0)
             let.append(1.0 if (own[-1] & pl).any() else 0.0)
+    # A short end word ("FIN" on a Sakamoto Days plate) is under Lens' line length, and where the
+    # source plate is drawn over blank paper the difference from most other donors marks every
+    # donor at once: the ink one donor prints that no other does, measured against the others'
+    # median, which a print that is merely darker does not match (the German screen on OP 1199 p11)
+    if len(ok) > 1:
+        stk = np.stack(bl)
+        for j, v in enumerate(vs):
+            med = np.median(np.delete(stk, j, axis=0), axis=0)
+            dens = cv2.boxFilter(((bl[j] < 128) & (med > bl[j] + 60) & v).astype(np.float32), -1, (31, 31))
+            let[j] = max(let[j], float(dens[pl].max()) if pl.any() else 0.0)
+            own[j] |= cv2.dilate((dens > 0.2).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
     # among the clean ones, the print most like the source's round the plate (2 px tone; the
     # worst tenth left out, so a donor's own lettering in the ring does not count)
     def terr(t, v):
