@@ -4509,6 +4509,8 @@ def unread_sfx(mask, th, en, Wf, en_words, text, source_balloon):
             out[(lb > 0) & (text == 0)] = 0
     if os.environ.get("MT_DBG"):
         print("unread sfx:", int(mine.sum()), "part(s) kept as printed", flush=True)
+        if logo is not None:
+            print("soft title logo:", int(np.count_nonzero(logo)), "px kept as printed", flush=True)
     return out, exterior
 
 
