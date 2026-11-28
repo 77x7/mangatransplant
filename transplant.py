@@ -3080,6 +3080,37 @@ def _kana_misread(text):
     return bool(t) and len(t) <= 3 and bool(re.search(r"[a-z]", t))
 
 
+def _line_h(w):
+    """A Lens word's letter height: a line set down the page is as tall as it is long (its width
+    is the letters' height)."""
+    return min(w["w"], w["h"])
+
+
+def _piece(a, b):
+    """One Lens read of a word, the other its part or its longer read ("GTONK" / "GTON",
+    "URGLRRP!" / "HURGLRRP!"): the same word boxed twice, not a line above or below it."""
+    la = re.sub(r"[^A-Z]", "", a.upper())
+    lb = re.sub(r"[^A-Z]", "", b.upper())
+    return la != lb and min(len(la), len(lb)) >= 2 and (la in lb or lb in la)
+
+
+def _rows_apart(a, b):
+    """b is set as the row above or below a: apart across a's own line by about a line, and
+    overlapping along it. A line running down the page (or a word turned a quarter) is boxed
+    tall, so the spacing follows the line's own axis, not the page's ("HURGLRRP!" column)."""
+    if a is b:
+        return False
+    ay, ax = a["y"] + a["h"] / 2, a["x"] + a["w"] / 2
+    by, bx = b["y"] + b["h"] / 2, b["x"] + b["w"] / 2
+    if a["w"] >= a["h"]:
+        across, la, lb = abs(by - ay), a["w"], b["w"]
+        along = abs(bx - ax)
+    else:
+        across, la, lb = abs(bx - ax), a["h"], b["h"]
+        along = abs(by - ay)
+    return 0.5 * _line_h(a) < across < 2.6 * _line_h(a) and 0.5 * (la + lb) - along > 0.3 * min(la, lb)
+
+
 def _en_lone(en_words):
     """The English page's lone label words: one uncommon word, no sentence punctuation."""
     out = []
@@ -3492,6 +3523,26 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         c = ln["rect"][0]
         if any(np.hypot(cx - c[0], cy - c[1]) < 2.5 * max(hl, eh) for cx, cy, eh, _ in en_pos or []):
             flags[i] = (True, flags[i][1])
+    # The source's own small label for the same effect the English page letters ("BRUK BRUK" under
+    # the kana the English calls "RIIIIP" / "THROB", "VOR" / "GH..." beside "HURGLRRP!"): one or
+    # two rare words with no sentence's punctuation, which can end in the effect's ellipsis and can
+    # sit on paper the print reads as a bubble (a white hat brim), right where the English page
+    # letters its own label. (Owner: the Portuguese label stays whole, the English one goes.)
+    def en_label(t):
+        tok = _label_tok(t)
+        return bool(tok) and " " not in tok and len(tok) >= 3 and tok.upper() not in _COMMON \
+            and not re.search(r"[,.?;:]\s*$", t)
+    for i, (ln, p) in enumerate(zip(lines, para)):
+        toks = re.sub(r"[^A-Za-zÀ-ÿ ]", " ", ln["text"]).upper().split()
+        if flags[i][0] or p or ln["prose"] or laugh(ln) or sent[i] or not 0 < len(toks) <= 2 \
+                or any(len(t) < 2 or t in _COMMON for t in toks) or re.search(r"[,?;:!]", ln["text"]) \
+                or re.search(r"(?<!\.)\.\s*$", ln["text"]) or (inbub[i] and (flats[i] >= 0.5 or len(toks) > 1)):
+            continue
+        hl = min(ln["w"], ln["h"])
+        c = ln["rect"][0]
+        if any(np.hypot(cx - c[0], cy - c[1]) < 4 * max(hl, eh) and en_label(t)
+               for cx, cy, eh, t in en_lines or []):
+            flags[i] = (True, flags[i][1])
     # a cry cut off by a dash on the art, out of any bubble or sentence and spelt as a cry ("VAH-" and
     # "GYAAH-" of a crowd, OP 1199 p1, whose English labels Lens did not read): an effect, though
     # the dash reads as punctuation
@@ -3772,9 +3823,8 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
     en_para = np.zeros((H, W), np.uint8)
     lbox = lambda w: cv2.boxPoints((tuple(inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])),
                                     (w["w"] * sc, w["h"] * sc), float(np.degrees(w.get("r", 0))))).astype(np.int32)
-    stk = lambda w, o: (o is not w and 0.5 * w["h"] < abs((o["y"] + o["h"] / 2) - (w["y"] + w["h"] / 2)) < 2.6 * min(w["h"], o["h"])
-                        and 0.7 * w["h"] < o["h"] < 1.4 * w["h"]
-                        and min(o["x"] + o["w"], w["x"] + w["w"]) - max(o["x"], w["x"]) > 0.3 * min(o["w"], w["w"]))
+    stk = lambda w, o: (o is not w and not _piece(w["text"], o["text"]) and _rows_apart(w, o)
+                        and 0.7 * _line_h(w) < _line_h(o) < 1.4 * _line_h(w))
     pl = [w for w in en_words if re.sub(r"[^A-Za-z]", "", w["text"]) and any(stk(w, o) for o in en_words)]
     # paragraphs: lines chained by stacking (union-find)
     par = list(range(len(pl)))
@@ -3810,8 +3860,27 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
             if 0 <= x < W and 0 <= y < H and distance_to_keep[y, x] < max(40.0, min(4 * w["h"] * sc, 100.0)):
                 nearby_repeats.add(id(w))
 
+    # The source's own small label, kept for the same Japanese effect: an English row beside it
+    # is a label too, though it is set in two rows and is no lone word on the page
+    # ("BRUK BRUK" under the kana where English letters "RIIIIP" / "THROB").
+    def src_label_at(w):
+        tok = _label_tok(w["text"])
+        if not tok or " " in tok or len(tok) < 3 or tok.upper() in _COMMON \
+                or re.search(r"[.,?;:!]\s*$", w["text"]):
+            return None
+        cx, cy = inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
+        hh = min(w["w"], w["h"]) * sc
+        for b in src_words or []:
+            bx, by = b["x"] + b["w"] / 2, b["y"] + b["h"] / 2
+            bh = min(b["w"], b["h"])
+            # (a label of its own size, not the big effect beside it)
+            if 0 <= int(by) < H and 0 <= int(bx) < W and keep[int(by), int(bx)] and bh < 2.2 * hh \
+                    and np.hypot(bx - cx, by - cy) < 4 * max(hh, bh):
+                return b
+        return None
+
     def label_ish(w):
-        if id(w) in nearby_repeats:
+        if id(w) in nearby_repeats or src_label_at(w) is not None:
             return True
         t = w["text"]
         tokens = re.findall(r"[A-Z]+", t.upper())
@@ -3874,17 +3943,14 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
         # a label stands alone; a word stacked in a column of lines is dialogue ("REGEN-ERATIVE")
         # (a lone letter under it is a misread of the art, "C" under "FWOOO" on OP 1199 p2)
         stacked = any(o is not w and not _kana_misread(o["text"]) and not noise(o["text"])
-                      and 0.5 * w["h"] < abs((o["y"] + o["h"] / 2) - (w["y"] + w["h"] / 2)) < 2.6 * w["h"]
-                      and min(o["x"] + o["w"], w["x"] + w["w"]) - max(o["x"], w["x"]) > 0.3 * min(o["w"], w["w"])
-                      for o in en_words)
+                      and not _piece(w["text"], o["text"]) and _rows_apart(w, o) for o in en_words)
         if len(tok) < 2 or (stacked and not label_ish(w)):
             dia.append(w)
             # a paragraph's line Lens boxed too tall, run on into a label beside it ("REGEN-" read
             # with "BLUB"), stacked on a kept paragraph's line: it is still the paragraph's
             mid = lambda o: tuple(np.clip((inv @ np.array([o["x"] + o["w"] / 2, o["y"] + o["h"] / 2, 1.0])).astype(int),
                                           0, [W - 1, H - 1]))
-            nb = [o for o in en_words if o is not w and 0.5 * w["h"] < abs((o["y"] + o["h"] / 2) - (w["y"] + w["h"] / 2)) < 2.6 * w["h"]
-                  and min(o["x"] + o["w"], w["x"] + w["w"]) - max(o["x"], w["x"]) > 0.3 * min(o["w"], w["w"])]
+            nb = [o for o in en_words if o is not w and _rows_apart(w, o)]
             above = [o for o in nb if o["y"] < w["y"] and en_para[mid(o)[1], mid(o)[0]]]
             below = [o for o in nb if o["y"] > w["y"] and en_para[mid(o)[1], mid(o)[0]]]
             if len(tok) >= 2 and (above or below):
@@ -3903,7 +3969,10 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
             cands.append((cx, cy, [w]))
     # a misread of a dialogue line ("DAMNI" for the stacked "DAMN!") is that line, not a label
     inbox = lambda w, x, y: abs(x - w["x"] - w["w"] / 2) < w["w"] / 2 + 2 and abs(y - w["y"] - w["h"] / 2) < w["h"] / 2 + 2
-    cands = [c for c in cands if not any(inbox(o, c[2][0]["x"] + c[2][0]["w"] / 2, c[2][0]["y"] + c[2][0]["h"] / 2) for o in dia)]
+    # (a read of the same word, "ONK" of "GTONK", is that label read again, not a dialogue line)
+    cands = [c for c in cands
+             if not any(inbox(o, c[2][0]["x"] + c[2][0]["w"] / 2, c[2][0]["y"] + c[2][0]["h"] / 2)
+                        and not any(_piece(o["text"], w["text"]) for w in c[2]) for o in dia)]
     erase = np.zeros((H, W), np.uint8)
     erased_words = set()
     if not cands:
@@ -3957,6 +4026,11 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
     # source drew none: "RMB / RMB" by ゴゴ, which the Portuguese edition left out)
     take = {i for i in take if not all(id(w) in weak for w in cands[i][2])
             or d[i].min() < max(40.0, min(4 * cands[i][2][0]["h"] * sc, 100.0))}
+    # An English label beside a label of the source's own, kept for the same effect: it goes
+    # too, wherever the two editions put their words round the kana.
+    for i in range(len(cands)):
+        if i not in take and any(src_label_at(w) is not None for w in cands[i][2]):
+            take.add(i)
     # An English effect on solid ink where the source drew none goes in as its English label
     # alone: the Japanese effect lettered beside it is the English page's art, white-edged on the
     # black, which the lettering mask cuts in half ("RMB" stays on Kagurabachi's black hair, its
