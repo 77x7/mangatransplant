@@ -4301,7 +4301,8 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
         same_src = any(_same_word(b["text"], w["text"]) or (len(lt(w["text"])) >= 3 and lt(w["text"]) in lt(b["text"]))
                        for b in kept_src for w in ws)
         for w in ws:
-            g = (0.4 if same_src or relocated else 1.0) * w["h"] * sc
+            paired_w = in_paired(w)
+            g = (0.4 if same_src or relocated or paired_w else 1.0) * w["h"] * sc
             box = [cv2.boxPoints(((cx, cy), (w["w"] * sc + 2 * g, w["h"] * sc + 2 * g),
                                   float(np.degrees(w.get("r", 0))))).astype(np.int32)]
             # a label lettered over the source's own dialogue (a credit line): the source text
