@@ -649,6 +649,69 @@ def warp_lettering(en, en_sr, Wf, S, size):
                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=(255, 255, 255))
 
 
+EDGE_LINE_PAD = 4    # full-res px an English line keeps from the page border it would cross
+EDGE_BLOCK_NEAR = 2.5  # line heights: English lines this close in y are lines of one text block
+EDGE_DIFF = 60       # grey gap to the source print that marks a letter (either edition's)
+
+
+def edge_blocks(words, Wf, size):
+    """English text blocks the source page's border cuts, and how far to slide each one in.
+
+    The English scan is generally the wider of the two: the warp lines its art up with the source's,
+    so its page edge then falls outside the source page and lettering near that edge lands past the
+    output's border, losing its first letters (Spy x Family 144 p10: "CHANGE", "CONTEXT",
+    "RELATIONSHIPS." cut at the bottom left). A block is slid in whole, so its lines keep the
+    block's own layout, by the smallest amount that keeps every line EDGE_LINE_PAD px inside.
+    Returns [(dx, dy, (x0, y0, x1, y1)), ...]: the slide and the block's box, in full-res px.
+    """
+    H, W = size[1], size[0]
+    if not words:
+        return []
+    F = cv2.invertAffineTransform(Wf)
+    sc = float(np.sqrt(abs(np.linalg.det(F[:, :2]))))  # EN px -> full-res px
+    boxed = []
+    for w in words:
+        p = F @ np.array([[w["x"], w["y"], 1.0], [w["x"] + w["w"], w["y"], 1.0],
+                          [w["x"], w["y"] + w["h"], 1.0],
+                          [w["x"] + w["w"], w["y"] + w["h"], 1.0]]).T
+        boxed.append((float(p[0].min()), float(p[1].min()), float(p[0].max()), float(p[1].max()),
+                      w["h"] * sc))
+    n = len(boxed)
+    parent = list(range(n))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(n):
+        x0, y0, x1, y1, h = boxed[i]
+        for j in range(i):
+            o0, p0, o1, p1, g = boxed[j]
+            overlap = min(x1, o1) - max(x0, o0)
+            if overlap > 0.3 * max(1.0, min(x1 - x0, o1 - o0)) and \
+                    max(y0, p0) - min(y1, p1) < EDGE_BLOCK_NEAR * max(h, g):
+                parent[root(i)] = root(j)
+    groups = {}
+    for i in range(n):
+        groups.setdefault(root(i), []).append(i)
+    out = []
+    for idx in groups.values():
+        dx = max(max(0.0, EDGE_LINE_PAD - boxed[i][0]) - max(0.0, boxed[i][2] - (W - 1 - EDGE_LINE_PAD))
+                 for i in idx)
+        dy = max(max(0.0, EDGE_LINE_PAD - boxed[i][1]) - max(0.0, boxed[i][3] - (H - 1 - EDGE_LINE_PAD))
+                 for i in idx)
+        if not dx and not dy:
+            continue
+        pad = max(8.0, abs(dx), abs(dy))
+        out.append((dx, dy, (int(max(0, min(boxed[i][0] for i in idx) - pad)),
+                             int(max(0, min(boxed[i][1] for i in idx) - pad)),
+                             int(min(W, max(boxed[i][2] for i in idx) + pad)),
+                             int(min(H, max(boxed[i][3] for i in idx) + pad)))))
+    return out
+
+
 HALFTONE_REGULAR = 30.0  # spectrum peak/median above this: a regular dot grid, not random stipple
 
 
@@ -4718,6 +4781,29 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             en_all[v > 0] = en_lc[v > 0]
             sel = (v > 0) & choice
             en_all[sel] = en_c[sel]
+        # A block the page border cuts (the English page is the wider scan) is slid in whole: its
+        # lettering is re-warped at the slide and its old place is left to the print, so the hole's
+        # rebuild fills it and the letters land whole (Spy x Family 144 p10's monologue).
+        for nx, ny, bb in edge_blocks(words[j] if words else None, Wf, (Wd, H)):
+            Wfs = Wf.copy()
+            Wfs[:, 2] -= nx * Wfs[:, 0] + ny * Wfs[:, 1]
+            sl = np.s_[bb[1]:bb[3], bb[0]:bb[2]]
+            slid = warp_lettering(en, en_sr, Wfs, S, (Wd, H))
+            if shifts:
+                slid = shift_remap(slid, *shifts, value=(255, 255, 255))
+            slid = clean_lettering(slid, sharpen=en_l is None)
+            sg = cv2.cvtColor(th[sl], cv2.COLOR_BGR2GRAY).astype(np.int16)
+            ink = lambda im: cv2.dilate((np.abs(cv2.cvtColor(im[sl], cv2.COLOR_BGR2GRAY)
+                                                .astype(np.int16) - sg) > EDGE_DIFF)
+                                        .astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+            old, new = ink(en_c) & (mask[sl] > 127), ink(slid)
+            patch = en_c[sl]
+            patch[old] = th[sl][old]
+            patch[new] = slid[sl][new]
+            grow = new & (v[sl] == 0)
+            mask[sl] = np.where(new, 255, mask[sl]).astype(mask.dtype)
+            v[sl] = np.where(grow, 255, v[sl]).astype(v.dtype)
+            en_all[v > 0] = en_c[v > 0]
         en_valid |= v
         if curve:
             lut = tone_curve(th, en_c, v, mask)
