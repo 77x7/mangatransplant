@@ -3918,6 +3918,10 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
         if not tok or " " in tok or len(tok) < 3 or tok.upper() in _COMMON \
                 or re.search(r"[.,?;:!]\s*$", w["text"]):
             return None
+        # (a label is set alone or in a pair of rows, not as one line of a paragraph)
+        if sum(1 for o in en_words if o is not w and not _kana_misread(o["text"]) and not noise(o["text"])
+               and not _piece(w["text"], o["text"]) and _rows_apart(w, o)) > 1:
+            return None
         cx, cy = inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
         hh = min(w["w"], w["h"]) * sc
         for b in src_words or []:
