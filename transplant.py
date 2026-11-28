@@ -4542,13 +4542,36 @@ def sfx_english_line_mask(en_words, Wf, keep):
     return mask > 0
 
 
+def wide_en_lines(en_words, Wf, width):
+    """English reads wide enough to be a title or a credit line, never a sound-effect label."""
+    sc = float(np.sqrt(abs(np.linalg.det(Wf[:, :2]))))
+    return [w for w in en_words or [] if w["w"] >= max(0.4 * width * sc, 10 * w["h"])
+            and len(_label_tok(w["text"]).split()) >= 3]
+
+
+def display_line_letters(clipped, en_words, Wf, shape):
+    """Letters of a wide translated line (a credit, a title) that a kept effect cut: the line's
+    own band goes back whole across the effect, its letters on top of it where they cross."""
+    H, W = shape
+    over = np.zeros((H, W), bool)
+    for center, (bw, bh), angle in word_boxes_small(wide_en_lines(en_words, Wf, W), Wf):
+        pad = 0.25 * min(bw, bh)
+        box = cv2.boxPoints((center, (bw + 2 * pad, bh + 2 * pad), angle)).astype(np.int32)
+        x, y, w, h = cv2.boundingRect(box)
+        x0, y0, x1, y1 = max(x, 0), max(y, 0), min(x + w, W), min(y + h, H)
+        if x0 >= x1 or y0 >= y1 or not clipped[y0:y1, x0:x1].any():
+            continue
+        line = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        cv2.fillPoly(line, [box], 1, offset=(-x0, -y0))
+        over[y0:y1, x0:x1] |= line > 0
+    return over
+
+
 def display_line_paper(gray, clipped, core, text, en_words, Wf):
     """Paper under a wide translated line clipped by the margin of nearby kept lettering."""
     H, W = gray.shape
     restored = np.zeros_like(clipped)
-    sc = float(np.sqrt(abs(np.linalg.det(Wf[:, :2]))))
-    lines = [w for w in en_words or [] if w["w"] >= max(0.4 * W * sc, 10 * w["h"])
-             and len(_label_tok(w["text"]).split()) >= 3]
+    lines = wide_en_lines(en_words, Wf, W)
     for center, (bw, bh), angle in word_boxes_small(lines, Wf):
         pad = 0.25 * min(bw, bh)
         box = cv2.boxPoints((center, (bw + 2 * pad, bh + 2 * pad), angle)).astype(np.int32)
@@ -5281,6 +5304,13 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 display &= (v > 0) & ~(e_j | gone | source_art | source_balloon)
                 alpha[display, 0] = np.maximum(alpha[display, 0], original_mask[display] / 255)
                 full[display] = np.maximum(full[display], original_mask[display])
+                # A credit line or a title runs on across a kept effect's margin: the whole line
+                # is pasted, its letters on top of the effect where they cross (Ichi 107 p0's
+                # "Story by Osamu Nishi  Art by Shiro Usazaki" cut at the kept ZUAH).
+                letters = display_line_letters(clipped, en_words, Wf, (H, Wd))
+                letters &= (v > 0) & ~(e_j | gone | source_art | source_balloon)
+                alpha[letters, 0] = np.maximum(alpha[letters, 0], original_mask[letters] / 255)
+                full[letters] = np.maximum(full[letters], original_mask[letters])
         out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
         if compose == "synth" and SY_RESTYLE and donors and src_rects and words and words[j]:
             eligible = np.where(~(kept | speech), mask, 0) if sfx_k is not None else mask
