@@ -3111,6 +3111,18 @@ def _rows_apart(a, b):
     return 0.5 * _line_h(a) < across < 2.6 * _line_h(a) and 0.5 * (la + lb) - along > 0.3 * min(la, lb)
 
 
+def _stacked(a, b):
+    """b set as the row above or below a: the page's line spacing for a line set across it, and
+    the line's own axis for one running down it (a word turned a quarter is boxed tall, which the
+    page's spacing would measure as a column of text, "HURGLRRP!")."""
+    if a is b:
+        return False
+    if a["h"] > 1.2 * a["w"]:
+        return _rows_apart(a, b)
+    return (0.5 * a["h"] < abs((b["y"] + b["h"] / 2) - (a["y"] + a["h"] / 2)) < 2.6 * a["h"]
+            and min(b["x"] + b["w"], a["x"] + a["w"]) - max(b["x"], a["x"]) > 0.3 * min(a["w"], b["w"]))
+
+
 def _row_counts(ws):
     """Each word's rows: how many letters of its own set of lettering sit above or below it, joined
     through the ones between (a paragraph of three or more rows is dialogue, a label one or two).
@@ -3142,7 +3154,7 @@ def _row_counts(ws):
             if _kana_misread(wa["text"]) or _kana_misread(wb["text"]) or noise(wa["text"]) \
                     or noise(wb["text"]) or _piece(wa["text"], wb["text"]):
                 continue
-            if _rows_apart(wa, wb) or _rows_apart(wb, wa):
+            if _stacked(wa, wb) or _stacked(wb, wa):
                 par[root(a)] = root(b)
     size = {}
     for i in live:
@@ -3851,7 +3863,7 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
     en_para = np.zeros((H, W), np.uint8)
     lbox = lambda w: cv2.boxPoints((tuple(inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])),
                                     (w["w"] * sc, w["h"] * sc), float(np.degrees(w.get("r", 0))))).astype(np.int32)
-    stk = lambda w, o: (o is not w and not _piece(w["text"], o["text"]) and _rows_apart(w, o)
+    stk = lambda w, o: (o is not w and not _piece(w["text"], o["text"]) and _stacked(w, o)
                         and 0.7 * _line_h(w) < _line_h(o) < 1.4 * _line_h(w))
     pl = [w for w in en_words if re.sub(r"[^A-Za-z]", "", w["text"]) and any(stk(w, o) for o in en_words)]
     # paragraphs: lines chained by stacking (union-find)
@@ -3952,14 +3964,14 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
         # a label stands alone; a word stacked in a column of lines is dialogue ("REGEN-ERATIVE")
         # (a lone letter under it is a misread of the art, "C" under "FWOOO" on OP 1199 p2)
         stacked = any(o is not w and not _kana_misread(o["text"]) and not noise(o["text"])
-                      and not _piece(w["text"], o["text"]) and _rows_apart(w, o) for o in en_words)
+                      and not _piece(w["text"], o["text"]) and _stacked(w, o) for o in en_words)
         if len(tok) < 2 or (stacked and not label_ish(w)):
             dia.append(w)
             # a paragraph's line Lens boxed too tall, run on into a label beside it ("REGEN-" read
             # with "BLUB"), stacked on a kept paragraph's line: it is still the paragraph's
             mid = lambda o: tuple(np.clip((inv @ np.array([o["x"] + o["w"] / 2, o["y"] + o["h"] / 2, 1.0])).astype(int),
                                           0, [W - 1, H - 1]))
-            nb = [o for o in en_words if o is not w and _rows_apart(w, o)]
+            nb = [o for o in en_words if o is not w and _stacked(w, o)]
             above = [o for o in nb if o["y"] < w["y"] and en_para[mid(o)[1], mid(o)[0]]]
             below = [o for o in nb if o["y"] > w["y"] and en_para[mid(o)[1], mid(o)[0]]]
             if len(tok) >= 2 and (above or below):
