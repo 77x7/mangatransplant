@@ -3112,42 +3112,30 @@ def _rows_apart(a, b):
 
 
 def _row_counts(ws):
-    """Each word's rows: how many letters of its own set of lettering sit above or below it, joined
-    through the ones between (a paragraph of three or more rows is dialogue, a label one or two).
-    One word read twice at the same spot is one row, a letter or two off the art is none."""
+    """Each word's rows: how many distinct letters of its own set of lettering sit above or below
+    it, joined through the ones between (a paragraph of three or more rows is dialogue, a label one
+    or two). One word read twice is one row, a letter or two off the art is none."""
     noise = lambda t: len(re.sub(r"[^A-Za-z]", "", t)) <= 2
     letters = [re.sub(r"[^A-Z]", "", w["text"].upper()) for w in ws]
-    live = set(range(len(ws)))
-    for a in range(len(ws)):
-        for b in range(a + 1, len(ws)):
-            if not letters[a] or letters[a] != letters[b]:
-                continue
-            wa, wb = ws[a], ws[b]
-            small = min(wa["w"], wa["h"], wb["w"], wb["h"])
-            if abs((wa["x"] + wa["w"] / 2) - (wb["x"] + wb["w"] / 2)) < 0.8 * small \
-                    and abs((wa["y"] + wa["h"] / 2) - (wb["y"] + wb["h"] / 2)) < 0.8 * small:
-                live.discard(a if wa["w"] * wa["h"] < wb["w"] * wb["h"] else b)
-    par = {i: i for i in live}
+    par = list(range(len(ws)))
 
     def root(i):
         while par[i] != i:
             par[i] = par[par[i]]
             i = par[i]
         return i
-    for a in live:
-        for b in live:
-            if b <= a:
-                continue
+    for a in range(len(ws)):
+        for b in range(a + 1, len(ws)):
             wa, wb = ws[a], ws[b]
             if _kana_misread(wa["text"]) or _kana_misread(wb["text"]) or noise(wa["text"]) \
                     or noise(wb["text"]) or _piece(wa["text"], wb["text"]):
                 continue
             if _rows_apart(wa, wb) or _rows_apart(wb, wa):
                 par[root(a)] = root(b)
-    size = {}
-    for i in live:
-        size[root(i)] = size.get(root(i), 0) + 1
-    return [size.get(root(j), 99) if j in live else 99 for j in range(len(ws))]
+    rows = []
+    for i in range(len(ws)):
+        rows.append(len({letters[j] or "#%d" % j for j in range(len(ws)) if root(j) == root(i)}))
+    return rows
 
 
 def _en_lone(en_words):
