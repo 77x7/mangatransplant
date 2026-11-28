@@ -3374,21 +3374,26 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         if not any(flags[i][0] for i in candidates):
             continue
         x, y, w, h, _ = pst[label]
-        region = (plab[y:y + h, x:x + w] == label).astype(np.uint8)
+        white = (plab[y:y + h, x:x + w] == label).astype(np.uint8)
+        region = white.copy()
         contours, _ = cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(region, contours, -1, 1, cv2.FILLED)
         group = []
+        on_art = set()
         for i in candidates:
             rect = lines[i]["rect"]
             cx, cy = map(int, rect[0])
             if not (x <= cx < x + w and y <= cy < y + h and region[cy - y, cx - x]):
                 continue
-            if flags[i][0] and not dialogue[i]:
-                # A sound effect crossing the rim can pick up the same paper in its OCR ring.
+            if flags[i][0] and (flats[i] < 0.4 or not dialogue[i]):
                 points = cv2.boxPoints(rect).astype(np.int32)
                 box = np.zeros_like(region)
                 cv2.fillPoly(box, [points - np.array([x, y], np.int32)], 1)
-                if np.count_nonzero(box & region) < 0.9 * cv2.contourArea(points):
+                area = cv2.contourArea(points)
+                if flats[i] < 0.4 and np.count_nonzero(box & white) < 0.4 * area:
+                    on_art.add(i)
+                # A sound effect crossing the rim can pick up the same paper in its OCR ring.
+                if not dialogue[i] and np.count_nonzero(box & region) < 0.9 * area:
                     continue
             group.append(i)
         if not any(flags[i][0] for i in group):
@@ -3430,6 +3435,10 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
             if all((not dialogue[i] or i in split_name) and (flags[i][0] or len(lines[i]["tok"]) < 2)
                    for i in enclosed):
                 source_balloon[y:y + h, x:x + w] |= region
+            continue
+        # Filled contours can include effects on textured art (SHAK and ZUUUM).
+        group = [i for i in group if i not in on_art]
+        if not any(flags[i][0] for i in group):
             continue
         # Lens can read a lyric as a display word on one row ("RORON") and dialogue on
         # the others. Resolve the mixed decision in favor of the complete English balloon.
