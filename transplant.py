@@ -4326,6 +4326,63 @@ def unread_sfx_exterior(lab, candidates, source_ink, english_ink, gray, text, di
     return effect[parts]
 
 
+def soft_logo_parts(mask, th, en, Wf, en_words, text):
+    """Mask parts an English edition prints its own soft title logo over the source's own print.
+
+    The Portuguese edition draws its chapter title logo as art (魔男のイチ on Ichi 107 p0) and the
+    English edition replaced it with its own, lettered soft grey where the English page's text is
+    solid black. The source logo stays as printed and the English logo is not pasted over it: a
+    part under such a logo, the source's own heavy print beneath it, is no lettering. Returns a
+    bool mask of those mask parts, or None when the page has no such logo."""
+    if not en_words or not mask.any():
+        return None
+    H, W = mask.shape
+    inv = cv2.invertAffineTransform(Wf)
+    raw = cv2.cvtColor(en, cv2.COLOR_BGR2GRAY)
+    tg = cv2.GaussianBlur(cv2.cvtColor(th, cv2.COLOR_BGR2GRAY), (0, 0), 1.5)
+    eg = cv2.GaussianBlur(cv2.warpAffine(raw, Wf, (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                         borderValue=255), (0, 0), 1.5)
+    # (the source's own print that the English page erased)
+    sonly = (tg < 100) & (eg > tg + 60)
+    # (a logo is drawn at twice the page's dialogue lettering)
+    lh = float(np.median([w["h"] for w in en_words])) or 1.0
+    boxes = []
+    for w in en_words:
+        if w["h"] < 2.0 * lh:
+            continue
+        g = raw[int(w["y"]):int(w["y"] + w["h"]), int(w["x"]):int(w["x"] + w["w"])]
+        ink = g[g < 200]
+        # (a logo's ink is soft grey, never the solid black of lettering)
+        if ink.size < 400 or np.count_nonzero(ink < 60) > 0.2 * ink.size:
+            continue
+        q = cv2.transform(np.float32([[[w["x"], w["y"]], [w["x"] + w["w"], w["y"]],
+                                       [w["x"] + w["w"], w["y"] + w["h"]],
+                                       [w["x"], w["y"] + w["h"]]]]), inv)[0].astype(np.int32)
+        bm = np.zeros((H, W), np.uint8)
+        cv2.fillPoly(bm, [q], 1)
+        sel = bm > 0
+        # (the source's own heavy print under it, a tenth of the logo's own area)
+        s = int(np.count_nonzero(sonly & sel))
+        if s < 300 or s < 0.1 * np.count_nonzero(sel):
+            continue
+        # (and no source lettering read there: a soft title over the source's own text is that
+        # text's translation, which still goes in)
+        if np.count_nonzero(text & sel) > 0.15 * np.count_nonzero(sel):
+            continue
+        boxes.append(sel)
+    if not boxes:
+        return None
+    n, lab, st, _ = cv2.connectedComponentsWithStats((mask > 127).astype(np.uint8))
+    hit = np.zeros(n, np.int64)
+    for sel in boxes:
+        hit += np.bincount(lab[sel], minlength=n)
+    area = st[:, cv2.CC_STAT_AREA]
+    # (a part the logo sits on: a tenth of the part under the logo's box)
+    keep = hit > 0.1 * np.maximum(area, 1)
+    keep[0] = False
+    return (keep[lab] & (mask > 127)) if keep.any() else None
+
+
 def unread_sfx(mask, th, en, Wf, en_words, text, source_balloon):
     """The source's own sound effect that Lens did not read (a diagonal "CRRRR" over the English
     page's Japanese ギギ, OP 1197 p3): a lettering-mask component with no English line and no
@@ -4411,9 +4468,14 @@ def unread_sfx(mask, th, en, Wf, en_words, text, source_balloon):
         line_height = np.median([min(w["w"], w["h"]) for w in en_words]) * sc
         exterior = unread_sfx_exterior(lab, candidates, source_ink, english_ink, g0, text, dialogue,
                                        source_balloon, line_height)
-    if not mine.any():
+    # (nor a part under the English page's own soft title logo: the Portuguese edition's title
+    # logo stays as printed, and the English grey logo is not pasted over it, Ichi 107 p0)
+    logo = soft_logo_parts(mask, th, en, Wf, en_words, text)
+    if not mine.any() and logo is None:
         return mask, exterior
     out = mask.copy()
+    if logo is not None:
+        out[logo] = 0
     drop = mine[lab]
     out[drop] = 0
     # the rest of the mask over the effect's own strokes (a part near a line, "AAAA"'s feet)
