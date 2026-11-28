@@ -3178,26 +3178,6 @@ def en_src_pos(words, Wfs):
     return out
 
 
-def en_src_labels(words, Wfs):
-    """The English page's own small labels in source px: one uncommon word set alone or in a pair
-    of rows ("RIIIIP" / "THROB"), never a line of a paragraph ("Gotta / make the / exterior")."""
-    out = []
-    for ws, Wf in zip(words or [], Wfs):
-        if not ws:
-            continue
-        inv = cv2.invertAffineTransform(Wf)
-        sc = float(np.sqrt(abs(np.linalg.det(inv[:, :2]))))
-        rows = _row_counts(ws)
-        for j, w in enumerate(ws):
-            tok = _label_tok(w["text"])
-            if rows[j] > 2 or not tok or " " in tok or len(tok) < 3 or tok.upper() in _COMMON \
-                    or re.search(r"[.,?;:-]\s*$", w["text"]):
-                continue
-            cx, cy = inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
-            out.append((float(cx), float(cy), _line_h(w) * sc, w["text"]))
-    return out
-
-
 def en_src_lines(words, Wfs):
     """Every English Lens line in source px: (cx, cy, h, text) each."""
     out = []
