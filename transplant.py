@@ -3939,6 +3939,58 @@ def balloon_sfx_exterior(gray, original, mask, keep, text, en_text, en_para, sou
     return restore
 
 
+def restore_clipped_balloon_paper(out, source, gray, english, original, mask, text, en_text, valid, protected):
+    """Clear the clipped lettering and shifted rim around a single short translation."""
+    lost = (original > 127) & (mask <= 127) & valid
+    if not lost.any() or not text.any() or not en_text.any():
+        return
+    band = cv2.dilate(text.astype(np.uint8), np.ones((17, 17), np.uint8)) > 0
+    if not (lost & band).any():
+        return
+    H, W = gray.shape
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((gray > 200).astype(np.uint8), connectivity=4)
+    for i in np.unique(labels[en_text & band]):
+        x, y, w, h, area = stats[i]
+        if i == 0 or area < 1000 or x == 0 or y == 0 or x + w == W or y + h == H:
+            continue
+        sl = np.s_[y:y + h, x:x + w]
+        room = (labels[sl] == i).astype(np.uint8)
+        if not (room & lost[sl] & band[sl]).any():
+            continue
+        contours, _ = cv2.findContours(room, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(room, contours, -1, 1, cv2.FILLED)
+        interior = cv2.erode(room, np.ones((9, 9), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+        line = interior & en_text[sl]
+        if not line.any() or (interior & text[sl]).sum() < 1.8 * line.sum():
+            continue
+        if cv2.connectedComponents(line.astype(np.uint8))[0] != 2:
+            continue
+        eg = english[sl]
+        _, en_labels = cv2.connectedComponents((eg > 220).astype(np.uint8), connectivity=4)
+        ids, counts = np.unique(en_labels[line & (eg > 220)], return_counts=True)
+        if not len(ids):
+            continue
+        en_room = (en_labels == ids[counts.argmax()]).astype(np.uint8)
+        if (interior & (en_room > 0)).sum() < 0.6 * area:
+            continue
+        contours, _ = cv2.findContours(en_room, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(en_room, contours, -1, 1, cv2.FILLED)
+        # The English rim can land inside the source box when the new text is short
+        # ("SO..." over "...ENTÃO, É O SEGUINTE."). Its clipped strokes are on source paper.
+        output = out[sl]
+        ink = cv2.cvtColor(output, cv2.COLOR_BGR2GRAY) < 245
+        paper = interior & band[sl] & valid[sl] & ~protected[sl]
+        if not (paper & ink & (en_room == 0) & (eg < 150) & (gray[sl] > 245)).any():
+            continue
+        letters = cv2.dilate((line & (eg < 245)).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+        repair = paper & ~letters & (cv2.dilate(ink.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)
+        # Copy the original paper at the rim to keep its antialiased edge.
+        fringe = (labels[sl] == i) & ~interior & band[sl] & valid[sl] & ~protected[sl] & ~letters & ink
+        output[repair] = 255
+        output[fringe] = source[sl][fringe]
+        mask[sl][repair | fringe] = 255
+
+
 def outlined_sfx_parts(tg, eg, lab, st, eligible, labels):
     """Find light glyph interiors edged with dark ink on mid-grey print (CLANG on KB 140)."""
     outlined = np.zeros(len(st), bool)
@@ -4948,6 +5000,9 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             restore_punctuation(out, source, punctuation_guide, mask,
                                 original_mask if sfx_k is not None else mask, v > 0, protected,
                                 punctuation_rects, S)
+            if sfx_k is not None:
+                restore_clipped_balloon_paper(out, source, th_gray, g_, original_mask, mask, sfx_t,
+                                             en_ln, v > 0, protected)
         if excluded:
             out[omitted] = source[omitted]
             mask[omitted] = 0
