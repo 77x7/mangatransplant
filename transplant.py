@@ -4008,6 +4008,92 @@ def restore_clipped_balloon_paper(out, source, gray, english, original, mask, te
         mask[sl][repair | fringe] = 255
 
 
+def restore_resized_balloon_paper(out, source, gray, english, lettering, mask, text, en_text, valid, protected):
+    """Re-letter closed source balloons with a substantially different English outline."""
+    if not text.any() or not en_text.any():
+        return
+    height, width = gray.shape
+
+    def components(page):
+        _, labels, shapes, _ = cv2.connectedComponentsWithStats((page > 220).astype(np.uint8), connectivity=4)
+        x, y, w, h, size = shapes.T
+        closed = (size >= 1000) & (x > 0) & (y > 0) & (x + w < width) & (y + h < height)
+        closed[0] = False
+        return labels, shapes, closed
+
+    src_labels, src_shapes, src_closed = components(gray)
+    ids = np.unique(src_labels[text & en_text & (mask > 127)])
+    candidates = ids[src_closed[ids]]
+    if not len(candidates):
+        return
+    en_labels, en_shapes, en_closed = components(english)
+    edge = np.ones((7, 7), np.uint8)
+    inset = np.ones((11, 11), np.uint8)
+    ocr_fringe = np.ones((17, 17), np.uint8)
+
+    def balloon(labels, label, page, boxes):
+        room = (labels == label).astype(np.uint8)
+        contours, _ = cv2.findContours(room, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        outline = max(contours, key=cv2.contourArea)
+        cv2.drawContours(room, [outline], -1, 1, cv2.FILLED)
+        rim = (cv2.dilate(room, edge) > 0) & (room == 0)
+        inside = cv2.erode(room, inset, borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+        ink = inside & (page < 240)
+        # Dark rims and OCR support distinguish smooth speech paper from holes in the art.
+        if ((page[rim] < 180).mean() < 0.8 or not ink.any()
+                or np.count_nonzero(ink & boxes) < 0.8 * ink.sum()):
+            return None, None, None
+        return room > 0, inside, ink
+
+    for i in candidates:
+        x, y, w, h, _ = src_shapes[i]
+        sl = np.s_[y:y + h, x:x + w]
+        hits = en_labels[sl][en_text[sl] & (src_labels[sl] == i)]
+        ids, counts = np.unique(hits[en_closed[hits]], return_counts=True)
+        if not len(ids):
+            continue
+        j = ids[counts.argmax()]
+        ex, ey, ew, eh, _ = en_shapes[j]
+        x0, y0 = max(0, min(x, ex) - 6), max(0, min(y, ey) - 6)
+        x1, y1 = min(width, max(x + w, ex + ew) + 6), min(height, max(y + h, ey + eh) + 6)
+        sl = np.s_[y0:y1, x0:x1]
+        src, inside, _ = balloon(src_labels[sl], i, gray[sl], text[sl])
+        eng, eng_inside, ink = balloon(en_labels[sl], j, english[sl], en_text[sl])
+        if src is None or eng is None:
+            continue
+        # The smaller rim should lie almost wholly inside the larger one (ordinary alignment
+        # shifts move the two contours by a few pixels and leave their areas about equal).
+        common = np.count_nonzero(src & eng)
+        smaller, larger = sorted((src.sum(), eng.sum()))
+        if common < 0.95 * smaller or smaller > 0.72 * larger:
+            continue
+        # One room can open into another through a panel divider. Keep neighboring dialogue.
+        area = cv2.dilate((src | eng).astype(np.uint8), edge) > 0
+        en_near = cv2.dilate(eng.astype(np.uint8), ocr_fringe) > 0
+        if ((area & (~valid[sl] | protected[sl])).any()
+                or (src & ~en_near & en_text[sl] & (english[sl] < 160)).any()):
+            continue
+        lx, ly, lw, lh = cv2.boundingRect(ink.astype(np.uint8))
+        moments = cv2.moments(inside.astype(np.uint8), binaryImage=True)
+        dx = round(moments["m10"] / moments["m00"] - (lw - 1) / 2)
+        dy = round(moments["m01"] / moments["m00"] - (lh - 1) / 2)
+        if dx < 2 or dy < 2 or dx + lw + 2 > x1 - x0 or dy + lh + 2 > y1 - y0:
+            continue
+        placed = np.s_[dy - 2:dy + lh + 2, dx - 2:dx + lw + 2]
+        if not inside[placed].all():
+            continue
+        letters = np.s_[ly - 2:ly + lh + 2, lx - 2:lx + lw + 2]
+        paste = eng_inside[letters]
+        # Keep the source outline and art. Move the whole English text block onto its white
+        # paper, including punctuation outside OCR boxes ("I DON'T CARE." in Spy x Family).
+        output = out[sl]
+        output[area] = source[sl][area]
+        output[inside] = 255
+        output[placed][paste] = lettering[sl][letters][paste]
+        mask[sl][area] = 0
+        mask[sl][inside] = 255
+
+
 def outlined_sfx_parts(tg, eg, lab, st, eligible, labels):
     """Find light glyph interiors edged with dark ink on mid-grey print (CLANG on KB 140)."""
     outlined = np.zeros(len(st), bool)
@@ -5020,6 +5106,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             if sfx_k is not None:
                 restore_clipped_balloon_paper(out, source, th_gray, g_, original_mask, mask, sfx_t,
                                              en_ln, v > 0, protected)
+                restore_resized_balloon_paper(out, source, th_gray, g_, punctuation_guide, mask,
+                                             sfx_t, en_ln, v > 0, protected)
         if excluded:
             out[omitted] = source[omitted]
             mask[omitted] = 0
