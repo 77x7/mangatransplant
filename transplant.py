@@ -5115,12 +5115,15 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             reg = np.zeros(th.shape[:2], np.uint8)
             for q in quads:
                 cv2.fillPoly(reg, [np.round(q).astype(np.int32)], 1)
-            # Lens leaves trailing punctuation and a stroke's ends outside its box; other lines close
-            # by (a balloon set over the caption's band) keep theirs out of this block's slide
+            # Lens leaves trailing punctuation and a stroke's ends outside its box.
             reg = cv2.dilate(reg, np.ones((21, 21), np.uint8))
+            # Protect other lines where they are and where the shifted sample would copy them
+            # (HOLDING and HANA in a balloon over the ticker). Allow a pixel for interpolation.
+            other_lines = np.zeros_like(reg)
             for q in others:
-                cv2.fillPoly(reg, [np.round(q).astype(np.int32)], 0)
-            reg = reg > 0
+                cv2.fillPoly(other_lines, [np.round(q).astype(np.int32)], 1)
+                cv2.fillPoly(other_lines, [np.round(q + (nx, ny)).astype(np.int32)], 1)
+            reg = (reg > 0) & (cv2.dilate(other_lines, np.ones((3, 3), np.uint8)) == 0)
             ys, xs = np.nonzero(reg)
             if not len(xs):
                 continue
