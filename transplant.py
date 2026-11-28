@@ -650,19 +650,21 @@ def warp_lettering(en, en_sr, Wf, S, size):
 
 
 EDGE_LINE_PAD = 4    # full-res px an English line keeps from the page border it would cross
-EDGE_BLOCK_NEAR = 2.5  # line heights: English lines this close in y are lines of one text block
-EDGE_DIFF = 60       # grey gap to the source print that marks a letter (either edition's)
+EDGE_BLOCK_NEAR = 1.6  # line heights: a gap this small stacks two English lines in one block
 
 
 def edge_blocks(words, Wf, size):
-    """English text blocks the source page's border cuts, and how far to slide each one in.
+    """English text blocks the source page's border cuts, how far to slide each, and its area.
 
     The English scan is generally the wider of the two: the warp lines its art up with the source's,
-    so its page edge then falls outside the source page and lettering near that edge lands past the
-    output's border, losing its first letters (Spy x Family 144 p10: "CHANGE", "CONTEXT",
-    "RELATIONSHIPS." cut at the bottom left). A block is slid in whole, so its lines keep the
+    so its own page edge then falls outside the source page and lettering near that edge lands past
+    the output's border, losing its first letters (Spy x Family 144 p10: "CHANGE", "CONTEXT",
+    "RELATIONSHIPS." cut at the bottom left). A block is slid in whole so its lines keep the
     block's own layout, by the smallest amount that keeps every line EDGE_LINE_PAD px inside.
-    Returns [(dx, dy, (x0, y0, x1, y1)), ...]: the slide and the block's box, in full-res px.
+    Lines stack into a block only where they are one above the other: a caption's box slants across
+    the column beside it (Sakamoto 284 p3) and must not drag that column's lines along.
+    Returns [(dx, dy, [quad, ...], [other quad, ...], [index, ...]), ...]: the slide, its lines'
+    quads, the quads of the page's other lines, and its lines' indices in `words`, full-res px.
     """
     H, W = size[1], size[0]
     if not words:
@@ -675,7 +677,7 @@ def edge_blocks(words, Wf, size):
         pts = cv2.boxPoints((c, (w["w"], w["h"]), float(np.degrees(w.get("r", 0)))))
         p = F @ np.c_[pts, np.ones(4)].T
         boxed.append((float(p[0].min()), float(p[1].min()), float(p[0].max()), float(p[1].max()),
-                      w["h"] * sc))
+                      w["h"] * sc, p.T))
     n = len(boxed)
     parent = list(range(n))
 
@@ -686,29 +688,51 @@ def edge_blocks(words, Wf, size):
         return i
 
     for i in range(n):
-        x0, y0, x1, y1, h = boxed[i]
+        x0, y0, x1, y1, h = boxed[i][:5]
         for j in range(i):
-            o0, p0, o1, p1, g = boxed[j]
+            o0, p0, o1, p1, g = boxed[j][:5]
             overlap = min(x1, o1) - max(x0, o0)
+            gap = max(y0, p0) - min(y1, p1)
             if overlap > 0.3 * max(1.0, min(x1 - x0, o1 - o0)) and \
-                    max(y0, p0) - min(y1, p1) < EDGE_BLOCK_NEAR * max(h, g):
+                    max(h, g) < 1.5 * min(h, g) and \
+                    -0.25 * min(h, g) < gap < EDGE_BLOCK_NEAR * max(h, g):
                 parent[root(i)] = root(j)
     groups = {}
     for i in range(n):
         groups.setdefault(root(i), []).append(i)
+
+    def near(q, r):
+        a = cv2.contourArea(q.astype(np.float32))
+        b = cv2.contourArea(r.astype(np.float32))
+        inter = cv2.intersectConvexConvex(q.astype(np.float32), r.astype(np.float32))[0]
+        return inter > 0.5 * max(1.0, a + b - inter)
+
+    # a line Lens read twice, or a garbled second read on the same line, slides with it: two copies
+    # of one line that land apart would print doubled
+    blocks = [list(v) for v in groups.values()]
+    merged = []
+    while blocks:
+        b = blocks.pop()
+        grew = True
+        while grew:
+            grew = False
+            for k in range(len(blocks) - 1, -1, -1):
+                if any(near(boxed[i][5], boxed[j][5]) for i in b for j in blocks[k]):
+                    b += blocks.pop(k)
+                    grew = True
+        merged.append(b)
     out = []
-    for idx in groups.values():
+    for idx in merged:
         dx = max(max(0.0, EDGE_LINE_PAD - boxed[i][0]) - max(0.0, boxed[i][2] - (W - 1 - EDGE_LINE_PAD))
                  for i in idx)
         dy = max(max(0.0, EDGE_LINE_PAD - boxed[i][1]) - max(0.0, boxed[i][3] - (H - 1 - EDGE_LINE_PAD))
                  for i in idx)
         if max(abs(dx), abs(dy)) < 1.0:
             continue  # inside the pad already: nothing is cut
-        pad = max(8.0, abs(dx), abs(dy))
-        out.append((dx, dy, (int(max(0, min(boxed[i][0] for i in idx) - pad)),
-                             int(max(0, min(boxed[i][1] for i in idx) - pad)),
-                             int(min(W, max(boxed[i][2] for i in idx) + pad)),
-                             int(min(H, max(boxed[i][3] for i in idx) + pad)))))
+        # another line's letters (a balloon over the caption's band, Sakamoto 284 p3) are no part
+        # of this block's slide
+        out.append((dx, dy, [boxed[i][5] for i in idx],
+                    [boxed[i][5] for i in range(n) if i not in set(idx)], idx))
     return out
 
 
@@ -4782,27 +4806,35 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             sel = (v > 0) & choice
             en_all[sel] = en_c[sel]
         # A block the page border cuts (the English page is the wider scan) is slid in whole: its
-        # lettering is re-warped at the slide and its old place is left to the print, so the hole's
-        # rebuild fills it and the letters land whole (Spy x Family 144 p10's monologue).
-        for nx, ny, bb in edge_blocks(words[j] if words else None, Wf, (Wd, H)):
+        # lettering is re-warped at the slide, so the letters land whole and the hole's rebuild
+        # fills the strip they leave behind (Spy x Family 144 p10's monologue).
+        for nx, ny, quads, others, idx in edge_blocks(words[j] if words else None, Wf, (Wd, H)):
             Wfs = Wf.copy()
             Wfs[:, 2] -= nx * Wfs[:, 0] + ny * Wfs[:, 1]
-            sl = np.s_[bb[1]:bb[3], bb[0]:bb[2]]
             slid = warp_lettering(en, en_sr, Wfs, S, (Wd, H))
             if shifts:
                 slid = shift_remap(slid, *shifts, value=(255, 255, 255))
             slid = clean_lettering(slid, sharpen=en_l is None)
-            sg = cv2.cvtColor(th[sl], cv2.COLOR_BGR2GRAY).astype(np.int16)
-            ink = lambda im: cv2.dilate((np.abs(cv2.cvtColor(im[sl], cv2.COLOR_BGR2GRAY)
-                                                .astype(np.int16) - sg) > EDGE_DIFF)
-                                        .astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
-            old, new = ink(en_c) & (mask[sl] > 127), ink(slid)
-            patch = en_c[sl]
-            patch[old] = th[sl][old]
-            patch[new] = slid[sl][new]
-            grow = new & (v[sl] == 0)
-            mask[sl] = np.where(new, 255, mask[sl]).astype(mask.dtype)
-            v[sl] = np.where(grow, 255, v[sl]).astype(v.dtype)
+            reg = np.zeros(th.shape[:2], np.uint8)
+            for q in quads:
+                cv2.fillPoly(reg, [np.round(q).astype(np.int32)], 1)
+            # Lens leaves trailing punctuation and a stroke's ends outside its box; other lines close
+            # by (a balloon set over the caption's band) keep theirs out of this block's slide
+            reg = cv2.dilate(reg, np.ones((21, 21), np.uint8))
+            for q in others:
+                cv2.fillPoly(reg, [np.round(q).astype(np.int32)], 0)
+            reg = reg > 0
+            ys, xs = np.nonzero(reg)
+            if not len(xs):
+                continue
+            sl = np.s_[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+            reg = reg[sl]
+            # the block as the English edition prints it, slid: its letters, their glow and its art
+            # move together, so nothing of the old line is left to paste or to rebuild round
+            en_c[sl][reg] = slid[sl][reg]
+            for i in idx:  # the lines' own boxes move with them (reading order, punctuation restore)
+                words[j][i]["x"] -= nx * S
+                words[j][i]["y"] -= ny * S
             en_all[v > 0] = en_c[v > 0]
         en_valid |= v
         if curve:
