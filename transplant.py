@@ -3018,6 +3018,51 @@ def en_src_lines(words, Wfs):
     return out
 
 
+def _translated_speech(lines, flags, paper_labels, english, labels, shapes):
+    """Source lines mistaken for effects on paper that the English edition letters as speech."""
+    H, W = labels.shape
+    by_paper = {}
+    for x, y, h, text in english or []:
+        if not LATIN.search(text) or _kana_misread(text):
+            continue
+        x0, x1 = max(0, int(x - 1.5 * h)), min(W, int(x + 1.5 * h) + 1)
+        y0, y1 = max(0, int(y - 0.75 * h)), min(H, int(y + 0.75 * h) + 1)
+        if x0 >= x1 or y0 >= y1:
+            continue
+        sample = labels[y0:y1, x0:x1]
+        ids, counts = np.unique(sample, return_counts=True)
+        hit = ids[(ids > 0) & (counts > 0.45 * sample.size)]
+        if len(hit) == 1:
+            by_paper.setdefault(hit[0], []).append((x, y, h, text))
+    translated = set()
+    for i, (ln, (keep, _), label) in enumerate(zip(lines, flags, paper_labels)):
+        if not keep or label not in by_paper or _only_name(ln["text"]) or ln["chant"] or ln["repeats"]:
+            continue
+        (x, y), (w, h), angle = ln["rect"]
+        if abs(angle) > 15:
+            continue
+        near = [(ey, eh, t) for ex, ey, eh, t in by_paper[label]
+                if abs(ex - x) < max(0.35 * w, 0.8 * eh) and abs(ey - y) < 2.3 * max(h, eh)]
+        if not near or any(norm_text(t) == norm_text(ln["text"]) for _, _, t in near):
+            continue
+        # Brush dialogue can be far taller than the English print (ESPERA! over WAIT! / CALM / DOWN...).
+        # Count distinct rows: duplicate Lens reads on one baseline provide no evidence of a sentence.
+        rows = []
+        for ey, eh, t in sorted(near):
+            if not rows or ey - rows[-1][0] > 0.65 * eh:
+                rows.append((ey, norm_text(t)))
+        if len({t for _, t in rows}) >= 3:
+            translated.add(i)
+            continue
+        # A single punctuated English response inside a closed balloon also settles it (POIS / YES.).
+        px, py, pw, ph, _ = shapes[label]
+        if px > 0 and py > 0 and px + pw < W and py + ph < H and any(
+                re.search(r"[A-Za-z][.?]\s*$", t) and abs(ey - y) < 0.8 * max(h, eh)
+                for ey, eh, t in near):
+            translated.add(i)
+    return translated
+
+
 def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
              want_speech=False, want_source_balloon=False, want_repeated_labels=False, want_caption=False):
     """Full-res mask of the source edition's own translated sound effects (MT_KEEP_SFX=1).
@@ -3173,7 +3218,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
     # floating dialogue on art ("EM / KANAGAWA, / HÁ VÁRIAS"): a common word stacked with a
     # sentence's lines, whose own seeds are multi-word or punctuated lines, not common words
     sent = grow([ln["prose"] or ln["stop"] for ln in lines])
-    flags, flats, big_, inbub, balloons = [], [], [], [], {}
+    flags, flats, big_, inbub, balloons, paper_labels = [], [], [], [], {}, []
     # closed white areas (bubbles): a paper region that does not reach the page edge
     pn, plab, pst, _ = cv2.connectedComponentsWithStats((th_gray > 200).astype(np.uint8), connectivity=4)
     trails = lambda ln: re.search(r"\.\.|…", ln["text"])
@@ -3195,6 +3240,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         flats.append(flat)
         ls, cnt = np.unique(plab[(ring > 0) & (th_gray > 200)], return_counts=True)
         ls, cnt = ls[ls > 0], cnt[ls > 0]
+        paper_labels.append(ls[cnt.argmax()] if len(ls) and paper_pixels > 0.5 * n else 0)
         if len(ls):
             label = ls[cnt.argmax()]
             x_, y_, w_, h_, a_ = pst[label]
@@ -3409,6 +3455,12 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
             and all(t.startswith(tokens[0]) for t in tokens) and any(t != tokens[0] for t in tokens) \
             and not ln["stop"] and "," not in ln["text"]
         dialogue.append((common or ((ordinary or prose) and not (rhythm or ln["repeats"]))) and not _only_name(ln["text"]))
+    translated = _translated_speech(lines, flags, paper_labels, en_lines, plab, pst)
+    for i in translated:
+        flags[i] = (False, flags[i][1])
+        dialogue[i] = True
+        if os.environ.get("MT_DBG"):
+            print("translated speech:", repr(lines[i]["text"]), flush=True)
     for label, candidates in balloons.items():
         # Give overlapping reads of a prose line the same decision. An oversized
         # duplicate outside the balloon can otherwise cut through the nearby English art.
@@ -3422,21 +3474,26 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         if not any(flags[i][0] for i in candidates):
             continue
         x, y, w, h, _ = pst[label]
-        region = (plab[y:y + h, x:x + w] == label).astype(np.uint8)
+        white = (plab[y:y + h, x:x + w] == label).astype(np.uint8)
+        region = white.copy()
         contours, _ = cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(region, contours, -1, 1, cv2.FILLED)
         group = []
+        on_art = set()
         for i in candidates:
             rect = lines[i]["rect"]
             cx, cy = map(int, rect[0])
             if not (x <= cx < x + w and y <= cy < y + h and region[cy - y, cx - x]):
                 continue
-            if flags[i][0] and not dialogue[i]:
-                # A sound effect crossing the rim can pick up the same paper in its OCR ring.
+            if flags[i][0] and (flats[i] < 0.4 or not dialogue[i]):
                 points = cv2.boxPoints(rect).astype(np.int32)
                 box = np.zeros_like(region)
                 cv2.fillPoly(box, [points - np.array([x, y], np.int32)], 1)
-                if np.count_nonzero(box & region) < 0.9 * cv2.contourArea(points):
+                area = cv2.contourArea(points)
+                if flats[i] < 0.4 and np.count_nonzero(box & white) < 0.4 * area:
+                    on_art.add(i)
+                # A sound effect crossing the rim can pick up the same paper in its OCR ring.
+                if not dialogue[i] and np.count_nonzero(box & region) < 0.9 * area:
                     continue
             group.append(i)
         if not any(flags[i][0] for i in group):
@@ -3478,6 +3535,10 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
             if all((not dialogue[i] or i in split_name) and (flags[i][0] or len(lines[i]["tok"]) < 2)
                    for i in enclosed):
                 source_balloon[y:y + h, x:x + w] |= region
+            continue
+        # Filled contours can include effects on textured art (SHAK and ZUUUM).
+        group = [i for i in group if i not in on_art]
+        if not any(flags[i][0] for i in group):
             continue
         # Lens can read a lyric as a display word on one row ("RORON") and dialogue on
         # the others. Resolve the mixed decision in favor of the complete English balloon.
@@ -3531,6 +3592,14 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
                     ys.append(bc)
         if x0 < bx0 or x1 > bx1:
             ln["rect"] = ((float(x0 + x1) / 2, float(min(ys) + max(ys)) / 2), (float(x1 - x0), float(hl + max(ys) - min(ys))), 0.0)
+    # The source can stack two reads of one effect while Lens joins the English labels (FUNC / SNIFF SNIFF).
+    for i, ln in enumerate(lines):
+        if not en_repeats or not flags[i][0] or inbub[i] or ln["stop"] or not laugh(ln, False):
+            continue
+        cx, cy = ln["rect"][0]
+        size = min(ln["w"], ln["h"])
+        repeated_labels.update(sound for x, y, height, sound in en_repeats
+                               if 0.65 * height < size < 1.5 * height and np.hypot(cx - x, cy - y) < 1.3 * height)
     for ln, p, (sfx, g) in zip(lines, para, flags):
         # dialogue only claims its own box (a small margin): an effect drawn right beside a
         # paragraph keeps its full margin
@@ -3933,6 +4002,144 @@ def balloon_sfx_exterior(gray, original, mask, keep, text, en_text, en_para, sou
     if len(effect):
         restore = (outside > 0) & np.isin(outside, effect) & ~text
     return restore
+
+
+def restore_clipped_balloon_paper(out, source, gray, english, original, mask, text, en_text, valid, protected):
+    """Clear the clipped lettering and shifted rim around a single short translation."""
+    lost = (original > 127) & (mask <= 127) & valid
+    if not lost.any() or not text.any() or not en_text.any():
+        return
+    band = cv2.dilate(text.astype(np.uint8), np.ones((17, 17), np.uint8)) > 0
+    if not (lost & band).any():
+        return
+    H, W = gray.shape
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((gray > 200).astype(np.uint8), connectivity=4)
+    for i in np.unique(labels[en_text & band]):
+        x, y, w, h, area = stats[i]
+        if i == 0 or area < 1000 or x == 0 or y == 0 or x + w == W or y + h == H:
+            continue
+        sl = np.s_[y:y + h, x:x + w]
+        room = (labels[sl] == i).astype(np.uint8)
+        if not (room & lost[sl] & band[sl]).any():
+            continue
+        contours, _ = cv2.findContours(room, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(room, contours, -1, 1, cv2.FILLED)
+        interior = cv2.erode(room, np.ones((9, 9), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+        line = interior & en_text[sl]
+        if not line.any() or (interior & text[sl]).sum() < 1.8 * line.sum():
+            continue
+        if cv2.connectedComponents(line.astype(np.uint8))[0] != 2:
+            continue
+        eg = english[sl]
+        _, en_labels = cv2.connectedComponents((eg > 220).astype(np.uint8), connectivity=4)
+        ids, counts = np.unique(en_labels[line & (eg > 220)], return_counts=True)
+        if not len(ids):
+            continue
+        en_room = (en_labels == ids[counts.argmax()]).astype(np.uint8)
+        if (interior & (en_room > 0)).sum() < 0.6 * area:
+            continue
+        contours, _ = cv2.findContours(en_room, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(en_room, contours, -1, 1, cv2.FILLED)
+        # The English rim can land inside the source box when the new text is short
+        # ("SO..." over "...ENTÃO, É O SEGUINTE."). Its clipped strokes are on source paper.
+        output = out[sl]
+        ink = cv2.cvtColor(output, cv2.COLOR_BGR2GRAY) < 245
+        paper = interior & band[sl] & valid[sl] & ~protected[sl]
+        if not (paper & ink & (en_room == 0) & (eg < 150) & (gray[sl] > 245)).any():
+            continue
+        letters = cv2.dilate((line & (eg < 245)).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+        repair = paper & ~letters & (cv2.dilate(ink.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)
+        # Copy the original paper at the rim to keep its antialiased edge.
+        fringe = (labels[sl] == i) & ~interior & band[sl] & valid[sl] & ~protected[sl] & ~letters & ink
+        output[repair] = 255
+        output[fringe] = source[sl][fringe]
+        mask[sl][repair | fringe] = 255
+
+
+def restore_resized_balloon_paper(out, source, gray, english, lettering, mask, text, en_text, valid, protected):
+    """Re-letter closed source balloons with a substantially different English outline."""
+    if not text.any() or not en_text.any():
+        return
+    height, width = gray.shape
+
+    def components(page):
+        _, labels, shapes, _ = cv2.connectedComponentsWithStats((page > 220).astype(np.uint8), connectivity=4)
+        x, y, w, h, size = shapes.T
+        closed = (size >= 1000) & (x > 0) & (y > 0) & (x + w < width) & (y + h < height)
+        closed[0] = False
+        return labels, shapes, closed
+
+    src_labels, src_shapes, src_closed = components(gray)
+    ids = np.unique(src_labels[text & en_text & (mask > 127)])
+    candidates = ids[src_closed[ids]]
+    if not len(candidates):
+        return
+    en_labels, en_shapes, en_closed = components(english)
+    edge = np.ones((7, 7), np.uint8)
+    inset = np.ones((11, 11), np.uint8)
+    ocr_fringe = np.ones((17, 17), np.uint8)
+
+    def balloon(labels, label, page, boxes):
+        room = (labels == label).astype(np.uint8)
+        contours, _ = cv2.findContours(room, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        outline = max(contours, key=cv2.contourArea)
+        cv2.drawContours(room, [outline], -1, 1, cv2.FILLED)
+        rim = (cv2.dilate(room, edge) > 0) & (room == 0)
+        inside = cv2.erode(room, inset, borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+        ink = inside & (page < 240)
+        # Dark rims and OCR support distinguish smooth speech paper from holes in the art.
+        if ((page[rim] < 180).mean() < 0.8 or not ink.any()
+                or np.count_nonzero(ink & boxes) < 0.8 * ink.sum()):
+            return None, None, None
+        return room > 0, inside, ink
+
+    for i in candidates:
+        x, y, w, h, _ = src_shapes[i]
+        sl = np.s_[y:y + h, x:x + w]
+        hits = en_labels[sl][en_text[sl] & (src_labels[sl] == i)]
+        ids, counts = np.unique(hits[en_closed[hits]], return_counts=True)
+        if not len(ids):
+            continue
+        j = ids[counts.argmax()]
+        ex, ey, ew, eh, _ = en_shapes[j]
+        x0, y0 = max(0, min(x, ex) - 6), max(0, min(y, ey) - 6)
+        x1, y1 = min(width, max(x + w, ex + ew) + 6), min(height, max(y + h, ey + eh) + 6)
+        sl = np.s_[y0:y1, x0:x1]
+        src, inside, _ = balloon(src_labels[sl], i, gray[sl], text[sl])
+        eng, eng_inside, ink = balloon(en_labels[sl], j, english[sl], en_text[sl])
+        if src is None or eng is None:
+            continue
+        # The smaller rim should lie almost wholly inside the larger one (ordinary alignment
+        # shifts move the two contours by a few pixels and leave their areas about equal).
+        common = np.count_nonzero(src & eng)
+        smaller, larger = sorted((src.sum(), eng.sum()))
+        if common < 0.95 * smaller or smaller > 0.72 * larger:
+            continue
+        # One room can open into another through a panel divider. Keep neighboring dialogue.
+        area = cv2.dilate((src | eng).astype(np.uint8), edge) > 0
+        en_near = cv2.dilate(eng.astype(np.uint8), ocr_fringe) > 0
+        if ((area & (~valid[sl] | protected[sl])).any()
+                or (src & ~en_near & en_text[sl] & (english[sl] < 160)).any()):
+            continue
+        lx, ly, lw, lh = cv2.boundingRect(ink.astype(np.uint8))
+        moments = cv2.moments(inside.astype(np.uint8), binaryImage=True)
+        dx = round(moments["m10"] / moments["m00"] - (lw - 1) / 2)
+        dy = round(moments["m01"] / moments["m00"] - (lh - 1) / 2)
+        if dx < 2 or dy < 2 or dx + lw + 2 > x1 - x0 or dy + lh + 2 > y1 - y0:
+            continue
+        placed = np.s_[dy - 2:dy + lh + 2, dx - 2:dx + lw + 2]
+        if not inside[placed].all():
+            continue
+        letters = np.s_[ly - 2:ly + lh + 2, lx - 2:lx + lw + 2]
+        paste = eng_inside[letters]
+        # Keep the source outline and art. Move the whole English text block onto its white
+        # paper, including punctuation outside OCR boxes ("I DON'T CARE." in Spy x Family).
+        output = out[sl]
+        output[area] = source[sl][area]
+        output[inside] = 255
+        output[placed][paste] = lettering[sl][letters][paste]
+        mask[sl][area] = 0
+        mask[sl][inside] = 255
 
 
 def outlined_sfx_parts(tg, eg, lab, st, eligible, labels):
@@ -4949,6 +5156,11 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 # A block printed in colour is pasted whole in colour: the grey letter composite
                 # and the hole rebuild only approximate its tint (the Dandadan logo).
                 out[colour_block] = colour_block_paste(th, en_c, colour_block, mask, v)[colour_block]
+            if sfx_k is not None:
+                restore_clipped_balloon_paper(out, source, th_gray, g_, original_mask, mask, sfx_t,
+                                             en_ln, v > 0, protected)
+                restore_resized_balloon_paper(out, source, th_gray, g_, punctuation_guide, mask,
+                                             sfx_t, en_ln, v > 0, protected)
         if excluded:
             out[omitted] = source[omitted]
             mask[omitted] = 0
