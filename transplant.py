@@ -3900,9 +3900,14 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
             if 0 <= x < W and 0 <= y < H and distance_to_keep[y, x] < max(40.0, min(4 * w["h"] * sc, 100.0)):
                 nearby_repeats.add(id(w))
 
+    rows_of = {id(w): n for w, n in zip(en_words, _row_counts(en_words))}
+
     def label_ish(w):
         if id(w) in nearby_repeats:
             return True
+        # (a word set as one line of a paragraph is dialogue, whatever the page's labels are)
+        if rows_of.get(id(w), 99) > 2:
+            return False
         t = w["text"]
         tokens = re.findall(r"[A-Z]+", t.upper())
         return any(len(p) >= 3 for p in tokens) and all(len(p) <= 2 or lab_p(p) for p in tokens) \
@@ -4001,10 +4006,16 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
     n, lab = cv2.connectedComponents(keep.astype(np.uint8))
     d = np.array([[cv2.distanceTransform((lab != c).astype(np.uint8), cv2.DIST_L2, 5)[int(cy), int(cx)]
                    for c in range(1, n)] for cx, cy, _ in cands]).reshape(len(cands), n - 1)
+    def src_near(cx, cy, hh):
+        """Some line of the source's own print within reach: the English page's label goes only
+        where the source letters the same effect ("WEEOO" on paper the source left blank stays)."""
+        return any(np.hypot(b["x"] + b["w"] / 2 - cx, b["y"] + b["h"] / 2 - cy)
+                   < max(4 * max(hh, min(b["w"], b["h"])), 60.0) for b in src_words or [])
+
     take = set()
     # right next to an effect (labels measured 0-69 px from theirs)
     for i, (cx, cy, ws) in enumerate(cands):
-        if d[i].min() < max(40.0, min(4 * ws[0]["h"] * sc, 100.0)):
+        if d[i].min() < max(40.0, min(4 * ws[0]["h"] * sc, 100.0)) and src_near(cx, cy, ws[0]["h"] * sc):
             take.add(i)
     # an effect with no label beside it takes the nearest free one within a fifth of the page:
     # the two editions label the same Japanese effect at different ends ("BLOM" by お, "GONG" by ご)
@@ -4012,7 +4023,8 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
     for c in range(n - 1):
         if c in matched:
             continue
-        free = [i for i in range(len(cands)) if i not in take and d[i, c] < 0.2 * W]
+        free = [i for i in range(len(cands)) if i not in take and d[i, c] < 0.2 * W
+                and src_near(cands[i][0], cands[i][1], cands[i][2][0]["h"] * sc)]
         if free:
             take.add(min(free, key=lambda i: d[i, c]))
     # a repeated effect (ドン ドン) has its label repeated: the same word as a label taken, near a
