@@ -2970,6 +2970,51 @@ def en_src_lines(words, Wfs):
     return out
 
 
+def _translated_speech(lines, flags, paper_labels, english, labels, shapes):
+    """Source lines mistaken for effects on paper that the English edition letters as speech."""
+    H, W = labels.shape
+    by_paper = {}
+    for x, y, h, text in english or []:
+        if not LATIN.search(text) or _kana_misread(text):
+            continue
+        x0, x1 = max(0, int(x - 1.5 * h)), min(W, int(x + 1.5 * h) + 1)
+        y0, y1 = max(0, int(y - 0.75 * h)), min(H, int(y + 0.75 * h) + 1)
+        if x0 >= x1 or y0 >= y1:
+            continue
+        sample = labels[y0:y1, x0:x1]
+        ids, counts = np.unique(sample, return_counts=True)
+        hit = ids[(ids > 0) & (counts > 0.45 * sample.size)]
+        if len(hit) == 1:
+            by_paper.setdefault(hit[0], []).append((x, y, h, text))
+    translated = set()
+    for i, (ln, (keep, _), label) in enumerate(zip(lines, flags, paper_labels)):
+        if not keep or label not in by_paper or _only_name(ln["text"]) or ln["chant"] or ln["repeats"]:
+            continue
+        (x, y), (w, h), angle = ln["rect"]
+        if abs(angle) > 15:
+            continue
+        near = [(ey, eh, t) for ex, ey, eh, t in by_paper[label]
+                if abs(ex - x) < max(0.35 * w, 0.8 * eh) and abs(ey - y) < 2.3 * max(h, eh)]
+        if not near or any(norm_text(t) == norm_text(ln["text"]) for _, _, t in near):
+            continue
+        # Brush dialogue can be far taller than the English print (ESPERA! over WAIT! / CALM / DOWN...).
+        # Count distinct rows: duplicate Lens reads on one baseline provide no evidence of a sentence.
+        rows = []
+        for ey, eh, t in sorted(near):
+            if not rows or ey - rows[-1][0] > 0.65 * eh:
+                rows.append((ey, norm_text(t)))
+        if len({t for _, t in rows}) >= 3:
+            translated.add(i)
+            continue
+        # A single punctuated English response inside a closed balloon also settles it (POIS / YES.).
+        px, py, pw, ph, _ = shapes[label]
+        if px > 0 and py > 0 and px + pw < W and py + ph < H and any(
+                re.search(r"[A-Za-z][.?]\s*$", t) and abs(ey - y) < 0.8 * max(h, eh)
+                for ey, eh, t in near):
+            translated.add(i)
+    return translated
+
+
 def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
              want_speech=False, want_source_balloon=False, want_repeated_labels=False, want_caption=False):
     """Full-res mask of the source edition's own translated sound effects (MT_KEEP_SFX=1).
@@ -3125,7 +3170,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
     # floating dialogue on art ("EM / KANAGAWA, / HÁ VÁRIAS"): a common word stacked with a
     # sentence's lines, whose own seeds are multi-word or punctuated lines, not common words
     sent = grow([ln["prose"] or ln["stop"] for ln in lines])
-    flags, flats, big_, inbub, balloons = [], [], [], [], {}
+    flags, flats, big_, inbub, balloons, paper_labels = [], [], [], [], {}, []
     # closed white areas (bubbles): a paper region that does not reach the page edge
     pn, plab, pst, _ = cv2.connectedComponentsWithStats((th_gray > 200).astype(np.uint8), connectivity=4)
     trails = lambda ln: re.search(r"\.\.|…", ln["text"])
@@ -3147,6 +3192,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         flats.append(flat)
         ls, cnt = np.unique(plab[(ring > 0) & (th_gray > 200)], return_counts=True)
         ls, cnt = ls[ls > 0], cnt[ls > 0]
+        paper_labels.append(ls[cnt.argmax()] if len(ls) and paper_pixels > 0.5 * n else 0)
         if len(ls):
             label = ls[cnt.argmax()]
             x_, y_, w_, h_, a_ = pst[label]
@@ -3361,6 +3407,12 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
             and all(t.startswith(tokens[0]) for t in tokens) and any(t != tokens[0] for t in tokens) \
             and not ln["stop"] and "," not in ln["text"]
         dialogue.append((common or ((ordinary or prose) and not (rhythm or ln["repeats"]))) and not _only_name(ln["text"]))
+    translated = _translated_speech(lines, flags, paper_labels, en_lines, plab, pst)
+    for i in translated:
+        flags[i] = (False, flags[i][1])
+        dialogue[i] = True
+        if os.environ.get("MT_DBG"):
+            print("translated speech:", repr(lines[i]["text"]), flush=True)
     for label, candidates in balloons.items():
         # Give overlapping reads of a prose line the same decision. An oversized
         # duplicate outside the balloon can otherwise cut through the nearby English art.
