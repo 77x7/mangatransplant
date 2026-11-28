@@ -4326,27 +4326,26 @@ def unread_sfx_exterior(lab, candidates, source_ink, english_ink, gray, text, di
     return effect[parts]
 
 
-def soft_logo_parts(mask, th, en, Wf, en_words, text):
-    """Mask parts an English edition prints its own soft title logo over the source's own print.
+def soft_logo_boxes(th_gray, en, Wf, en_words, text):
+    """Where the English edition prints its own soft chapter-title logo over the source's print.
 
     The Portuguese edition draws its chapter title logo as art (魔男のイチ on Ichi 107 p0) and the
     English edition replaced it with its own, lettered soft grey where the English page's text is
-    solid black. The source logo stays as printed and the English logo is not pasted over it: a
-    part under such a logo, the source's own heavy print beneath it, is no lettering. Returns a
-    bool mask of those mask parts, or None when the page has no such logo."""
-    if not en_words or not mask.any():
-        return None
-    H, W = mask.shape
+    solid black. Returns [(box, print)] in source px: the English logo's line box and the source's
+    own heavy print round it, the printed logo with its romanization ("MADAN NO ICHI")."""
+    if not en_words:
+        return []
+    H, W = th_gray.shape
     inv = cv2.invertAffineTransform(Wf)
     raw = cv2.cvtColor(en, cv2.COLOR_BGR2GRAY)
-    tg = cv2.GaussianBlur(cv2.cvtColor(th, cv2.COLOR_BGR2GRAY), (0, 0), 1.5)
+    tg = cv2.GaussianBlur(th_gray, (0, 0), 1.5)
     eg = cv2.GaussianBlur(cv2.warpAffine(raw, Wf, (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                                          borderValue=255), (0, 0), 1.5)
     # (the source's own print that the English page erased)
     sonly = (tg < 100) & (eg > tg + 60)
     # (a logo is drawn at twice the page's dialogue lettering)
     lh = float(np.median([w["h"] for w in en_words])) or 1.0
-    boxes = []
+    out = []
     for w in en_words:
         if w["h"] < 2.0 * lh:
             continue
@@ -4369,8 +4368,20 @@ def soft_logo_parts(mask, th, en, Wf, en_words, text):
         # text's translation, which still goes in)
         if np.count_nonzero(text & sel) > 0.15 * np.count_nonzero(sel):
             continue
-        boxes.append(sel)
-    if not boxes:
+        # (the printed logo round the English one: its romanization line sits just above the box)
+        near = cv2.dilate(sel.astype(np.uint8), np.ones((31, 31), np.uint8)) > 0
+        printed = cv2.dilate((sonly & near).astype(np.uint8), np.ones((51, 51), np.uint8)) > 0
+        out.append((sel, printed))
+    return out
+
+
+def soft_logo_parts(mask, th, en, Wf, en_words, text):
+    """Mask parts the English edition's soft title logo sits on: they stay as the source printed
+    them, the Portuguese logo whole and the English grey logo not pasted over it (Ichi 107 p0).
+    Returns a bool mask of those parts, or None when the page has no such logo."""
+    boxes = [box for box, _ in soft_logo_boxes(cv2.cvtColor(th, cv2.COLOR_BGR2GRAY), en, Wf,
+                                               en_words, text)]
+    if not boxes or not mask.any():
         return None
     n, lab, st, _ = cv2.connectedComponentsWithStats((mask > 127).astype(np.uint8))
     hit = np.zeros(n, np.int64)
@@ -6056,11 +6067,17 @@ def main(argv=None):
                 # the leftover pass below must not erase the effects kept on purpose
                 page_words = [words[i] for i, *_ in prep[k]] if words else None
                 affines = [Wf for _, _, Wf, *_ in prep[k]]
-                keep, _, _, source_balloon = sfx_keep(
+                keep, text_src, core, source_balloon = sfx_keep(
                     cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), src_found[th_pages[k]],
                     [w for ws in page_words for w in ws] if page_words else None,
                     en_src_pos(page_words, affines), en_src_lines(page_words, affines), want_source_balloon=True)
                 sfx_pages[k] = keep | source_balloon
+                # (the source's title logo kept as printed is no leftover line: a soft English
+                # logo over it, Ichi 107 p0, and the logo's own romanization stays)
+                for i, en, Wf, *_ in prep[k]:
+                    for _, printed in soft_logo_boxes(cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), en, Wf,
+                                                      words[i] if words else None, text_src):
+                        sfx_pages[k] = sfx_pages[k] | printed
             dn = donors.for_page(cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), k) if donors else None
             res, en_all, en_valid, full, lstats, sregions = transplant_page(
                 th_l, items, dbg, local=not a.no_local_align,
