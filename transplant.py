@@ -3564,8 +3564,13 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         # (the words in any order: the name line reads "NAGUMO YOICHI" here, "YOICHI NAGUMO" there)
         if any(sorted(t) == sorted(wds(et)) and len(wds(et)) >= 2 and eh < 0.7 * tall
                and np.hypot(cx - c[0], cy - c[1]) < 3 * max(hl, eh) for cx, cy, eh, et in en_lines or []):
-            # the plate's own paper, lettering included, from the source print
-            source_balloon |= (plab == lbl).astype(np.uint8)
+            # the plate's paper and its lettering, from the source print (the paper region's
+            # outer contour is filled: the glyphs are holes in it)
+            x_, y_, w_, h_, _ = pst[lbl]
+            face = (plab[y_:y_ + h_, x_:x_ + w_] == lbl).astype(np.uint8)
+            contours, _ = cv2.findContours(face, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(face, contours, -1, 1, cv2.FILLED)
+            source_balloon[y_:y_ + h_, x_:x_ + w_] |= face
     dups()
     # The same small label can sit on both dark art and lighter paper (the two "DON"s
     # on OP 1199 p3). Match its size and spelling outside any bubble or sentence.
