@@ -859,7 +859,7 @@ def colour_block_paste(th, en_c, block, mask, valid):
     if ring.sum() < 300:
         return out
     bias = np.median(th[ring].astype(np.float32) - en_c[ring].astype(np.float32), axis=0)
-    take = block & field(en_c)
+    take = block & grow(field(en_c), 4)
     out[take] = np.clip(en_c[take].astype(np.float32) + bias, 0, 255).astype(np.uint8)
     return out
 
