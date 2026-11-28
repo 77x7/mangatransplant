@@ -3348,6 +3348,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
     # sentence's lines, whose own seeds are multi-word or punctuated lines, not common words
     sent = grow([ln["prose"] or ln["stop"] for ln in lines])
     flags, flats, big_, inbub, balloons, paper_labels = [], [], [], [], {}, []
+    plate_area, plate_label = [], []  # the paper region round each line: a sign plate or a balloon's paper
     # closed white areas (bubbles): a paper region that does not reach the page edge
     pn, plab, pst, _ = cv2.connectedComponentsWithStats((th_gray > 200).astype(np.uint8), connectivity=4)
     trails = lambda ln: re.search(r"\.\.|…", ln["text"])
@@ -3370,6 +3371,8 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         ls, cnt = np.unique(plab[(ring > 0) & (th_gray > 200)], return_counts=True)
         ls, cnt = ls[ls > 0], cnt[ls > 0]
         paper_labels.append(ls[cnt.argmax()] if len(ls) and paper_pixels > 0.5 * n else 0)
+        plate_area.append(int(pst[ls[cnt.argmax()]][4]) if len(ls) else 0)
+        plate_label.append(int(ls[cnt.argmax()]) if len(ls) else 0)
         if len(ls):
             label = ls[cnt.argmax()]
             x_, y_, w_, h_, a_ = pst[label]
@@ -3543,6 +3546,31 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
                 flags[i] = (True, max(2, flags[i][1] // 4))
                 matched.append(i)
                 break
+    # A small sign printed on the art (a staff badge, a shop plate) carries the same words in
+    # both editions ("NAGUMO YOICHI" / "YOICHI NAGUMO"): the source's own print stays whole, a
+    # name needs no translation and the English page's tiny print upscales to a smear. Only a
+    # plate tight round its lettering qualifies: a balloon holds far more paper than its words.
+    for i, ln in enumerate(lines):
+        hl = min(ln["w"], ln["h"])
+        t = wds(ln["text"])
+        lbl = plate_label[i]
+        if flags[i][0] or not lbl or hl >= 0.5 * tall or len(t) < 2 or sum(map(len, t)) < 4 \
+                or ln["prose"] or re.search(r"[.,?;:]\s*$", ln["text"]):
+            continue
+        # (a plate: the paper region round the line is a few times the line's own box)
+        if plate_area[i] > 6 * ln["w"] * ln["h"]:
+            continue
+        c = ln["rect"][0]
+        # (the words in any order: the name line reads "NAGUMO YOICHI" here, "YOICHI NAGUMO" there)
+        if any(sorted(t) == sorted(wds(et)) and len(wds(et)) >= 2 and eh < 0.7 * tall
+               and np.hypot(cx - c[0], cy - c[1]) < 3 * max(hl, eh) for cx, cy, eh, et in en_lines or []):
+            # the plate's paper and its lettering, from the source print (the paper region's
+            # outer contour is filled: the glyphs are holes in it)
+            x_, y_, w_, h_, _ = pst[lbl]
+            face = (plab[y_:y_ + h_, x_:x_ + w_] == lbl).astype(np.uint8)
+            contours, _ = cv2.findContours(face, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(face, contours, -1, 1, cv2.FILLED)
+            source_balloon[y_:y_ + h_, x_:x_ + w_] |= face
     dups()
     # The same small label can sit on both dark art and lighter paper (the two "DON"s
     # on OP 1199 p3). Match its size and spelling outside any bubble or sentence.
