@@ -3153,12 +3153,21 @@ def _translated_speech(lines, flags, paper_labels, english, labels, shapes):
         if not near or any(norm_text(t) == norm_text(ln["text"]) for _, _, t in near):
             continue
         # Brush dialogue can be far taller than the English print (ESPERA! over WAIT! / CALM / DOWN...).
-        # Count distinct rows: duplicate Lens reads on one baseline provide no evidence of a sentence.
-        rows = []
+        # Require consecutive English rows at their own line spacing (a logo and chapter subtitle
+        # can sit on the same white region).
+        row_y, row_height = float("-inf"), 0
+        distinct = set()
         for ey, eh, t in sorted(near):
-            if not rows or ey - rows[-1][0] > 0.65 * eh:
-                rows.append((ey, norm_text(t)))
-        if len({t for _, t in rows}) >= 3:
+            gap = ey - row_y
+            if gap <= 0.65 * eh:
+                continue
+            if gap > 1.8 * max(eh, row_height):
+                distinct.clear()
+            row_y, row_height = ey, eh
+            distinct.add(norm_text(t))
+            if len(distinct) >= 3:
+                break
+        if len(distinct) >= 3:
             translated.add(i)
             continue
         # A single punctuated English response inside a closed balloon also settles it (POIS / YES.).
