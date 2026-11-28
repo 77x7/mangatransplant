@@ -853,6 +853,9 @@ LA_FEATHER = float(os.environ.get("LA_FEATHER", 6))  # full-res px over which th
 CO_CHROMA = int(os.environ.get("CO_CHROMA", 40))     # channel spread that is coloured print, not a grey scan
 CO_SHARE = float(os.environ.get("CO_SHARE", 0.05))   # share of a text block that has to be coloured
 CO_RING = int(os.environ.get("CO_RING", 24))         # full-res px round a coloured block: where its tint is measured
+CO_SAME = int(os.environ.get("CO_SAME", 40))         # per-channel gap from that tint still counting as its print
+CO_INK = int(os.environ.get("CO_INK", 150))          # grey below which the source's own mark is a glyph, not print
+CO_GLYPH = int(os.environ.get("CO_GLYPH", 8000))     # largest source mark (px) still a glyph: a rule runs on
 
 
 def english_only_ink(tg, eg):
@@ -926,13 +929,17 @@ def colour_letter_block(th, en_c, mask, valid):
     return keep[lab] & block
 
 
-def colour_block_paste(th, en_c, block, mask, valid):
+def colour_block_paste(th, en_c, block, mask, valid, lettering=None):
     """The coloured block's English pixels, its flat fields taking the source print's own ink.
 
     The two presses print the same flat colour a few levels apart (the yellow credits band: 14 in
     red), so the English pixels alone leave a paler patch where the source's lettering was. The
     offset is measured per channel on a ring of flat coloured print round the block; the block's
-    letters keep the English ink so they keep their hue.
+    letters keep the English ink so they keep their hue. Where the source itself already shows
+    that flat colour its own pixels are the print (the English page's paper is a few levels out,
+    and its panel border's bright rim is not lettering): only the source's lettering takes the
+    corrected English field (Sakamoto's yellow credits bands). `lettering`: the English page's
+    own lettering, which is pasted whatever the source print shows under it.
     """
     out = en_c.copy()
     if not block.any():
@@ -946,8 +953,21 @@ def colour_block_paste(th, en_c, block, mask, valid):
     if ring.sum() < 300:
         return out
     bias = np.median(th[ring].astype(np.float32) - en_c[ring].astype(np.float32), axis=0)
-    take = block & grow(field(en_c), 4)
+    tint = np.rint(np.median(th[ring].astype(np.float32), axis=0)).astype(np.uint8)[None, None]
+    same = np.abs(th.astype(np.int16) - tint.astype(np.int16)).max(2) <= CO_SAME
+    # (not the source's own lettering or its fringing: a ruled border runs on, a glyph does not)
+    g = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY)
+    n, glab, gst, _ = cv2.connectedComponentsWithStats((g < CO_INK).astype(np.uint8))
+    glyph = (gst[:, cv2.CC_STAT_AREA] <= CO_GLYPH) & (gst[:, cv2.CC_STAT_WIDTH] <= 150) & \
+            (gst[:, cv2.CC_STAT_HEIGHT] <= 150)
+    glyph[0] = False
+    same &= cv2.dilate(glyph[glab].astype(np.uint8), np.ones((9, 9), np.uint8)) == 0
+    if lettering is not None:
+        same &= ~lettering
+    take = block & grow(field(en_c), 4) & ~same
     out[take] = np.clip(en_c[take].astype(np.float32) + bias, 0, 255).astype(np.uint8)
+    keep = block & same
+    out[keep] = th[keep]
     return out
 
 
@@ -3295,11 +3315,21 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
                 break
     # another Lens read of a paragraph's line at the same spot is that line, whatever size this
     # read gave its box ("KAMABAKKA" read taller than "KAMABAKKA...)" under "REINO DE", OP 1197)
+    # (nor a read of part of it, boxed inside the full line: "Stadella" of "Tradução: Isabela
+    # Stadella", "Locali" of "Localizado por: Comikey Media Inc."; on flat print a lone read is
+    # otherwise taken for an effect and kept as printed, cutting a hole in the line's erase)
     lt_ = lambda t: re.sub(r"[^A-Z]", "", t.upper())
     on = lambda r, c: cv2.pointPolygonTest(cv2.boxPoints(r).astype(np.float32), c, False) >= 0
+    def part_of(ln, o):
+        a, b = lt_(ln["tok"]), lt_(o["tok"])
+        if len(a) < 3 or a not in b:
+            return False
+        box = cv2.boxPoints(ln["rect"]).astype(np.float32)
+        area, _ = cv2.intersectConvexConvex(box, cv2.boxPoints(o["rect"]).astype(np.float32))
+        return area >= 0.8 * cv2.contourArea(box)
     for i, ln in enumerate(lines):
         if not para[i] and not ln["multi"] and len(lt_(ln["tok"])) >= 3 and any(
-                para[j] and j != i and lt_(o["tok"]) == lt_(ln["tok"])
+                para[j] and j != i and (lt_(o["tok"]) == lt_(ln["tok"]) or part_of(ln, o))
                 and (on(o["rect"], ln["rect"][0]) or on(ln["rect"], o["rect"][0])) for j, o in enumerate(lines)):
             para[i] = True
     # floating dialogue on art ("EM / KANAGAWA, / HÁ VÁRIAS"): a common word stacked with a
@@ -5273,7 +5303,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             if colour_block.any():
                 # A block printed in colour is pasted whole in colour: the grey letter composite
                 # and the hole rebuild only approximate its tint (the Dandadan logo).
-                out[colour_block] = colour_block_paste(th, en_c, colour_block, mask, v)[colour_block]
+                lettering = en_line_mask(words[j], Wf, (H, Wd)) if words and words[j] else None
+                out[colour_block] = colour_block_paste(th, en_c, colour_block, mask, v, lettering)[colour_block]
             if sfx_k is not None:
                 restore_clipped_balloon_paper(out, source, th_gray, g_, original_mask, mask, sfx_t,
                                              en_ln, v > 0, protected)
