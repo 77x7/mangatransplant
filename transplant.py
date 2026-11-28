@@ -5415,6 +5415,9 @@ END_PLATE = re.compile(r"to be continued|next chapter|continued|final chapter|th
 # the source edition's own end line ("À suivre !"), which the English plate used to cover;
 # "fim" (Portuguese "the end") whole-word only: end_plate still requires a dark plate behind it
 SRC_END = re.compile(r"suivre|continuar|continua|fortsetzung|ติดตาม|bersambung|продолжение|còn tiếp|\bfim\b", re.I)
+# Any edition's end word where it prints its own end plate ("FIN", "FIM", "À suivre.", the English
+# forms): never pasted from a donor (owner: end plates vanish completely).
+PLATE_END = re.compile(r"\bfin\b|" + SRC_END.pattern + "|" + END_PLATE.pattern, re.I)
 
 
 
@@ -5463,9 +5466,11 @@ def _donor_text(crops):
         found = EnglishWords(paths, scale=2, script=re.compile(r"[^\W\d_]")).result()
     if not found:
         return None
-    # a line of four letters or more: an end line or a credit, not a misread of the art
+    # a line of four letters or more: an end line or a credit, not a misread of the art; a short
+    # end word ("FIN", "FIM") is kept too, since no plate may take another edition's end word
     return [[(w["x"], w["y"], w["w"], w["h"], w.get("r", 0)) for w in found.get(pth, [])
-             if len(re.sub(r"[\W\d_]", "", w["text"])) >= 4] for pth in paths]
+             if len(re.sub(r"[\W\d_]", "", w["text"])) >= 4 or PLATE_END.search(w["text"])]
+            for pth in paths]
 
 
 def _fill_plate(res, tg, box, ok, ring, wsl, feather=4):
@@ -5536,6 +5541,17 @@ def _fill_plate(res, tg, box, ok, ring, wsl, feather=4):
     rerr = [terr(t, v) for t, v in zip(toned, vs)]
     clean = [l_ < 0.25 for l_ in let]
     order = sorted(range(len(ok)), key=lambda j: (not clean[j], rerr[j]))
+    # The best donor's own lettering goes in only while some donor is unlettered: when every
+    # donor prints something on the plate, none of it is pasted and the hole is rebuilt from the
+    # print round it (Sakamoto 284 p21: the soft Spanish edition drops out of the full run and the
+    # French "FIN" would otherwise sit on white paper). Only the ink those lines print is kept
+    # out then: a Lens line box also spans the blank paper between words, and a hole that wide
+    # lets the print above the plate be mirrored into it (that page's panel edge came down as a
+    # dash)
+    bare = not any(clean)
+    if bare:
+        own = [o & (cv2.dilate((t < 160).astype(np.uint8), np.ones((13, 13), np.uint8)) > 0)
+               for o, t in zip(own, toned)]
     # filled over the plate and a feather band round it
     ex = cv2.dilate(pl.astype(np.uint8), np.ones((2 * feather + 1, 2 * feather + 1), np.uint8)) > 0
     val = np.zeros(tw.shape, np.float32)
@@ -5543,7 +5559,7 @@ def _fill_plate(res, tg, box, ok, ring, wsl, feather=4):
     # the best donor first; where it does not reach (the page edge), the next ones, never on
     # their own lettering
     for j in order:
-        put = todo & vs[j] & (~own[j] if j != order[0] else True)
+        put = todo & vs[j] & (~own[j] if (j != order[0] or bare) else True)
         val[put] = toned[j][put]
         todo &= ~put
     # the valid areas are eroded 9x9, which leaves a strip along the page edge that every donor
@@ -5552,7 +5568,7 @@ def _fill_plate(res, tg, box, ok, ring, wsl, feather=4):
         if not todo.any():
             break
         full = cv2.erode(cv2.dilate(vs[j].astype(np.uint8), np.ones((9, 9), np.uint8)), np.ones((3, 3), np.uint8)) > 0
-        put = todo & full & (~own[j] if j != order[0] else True)
+        put = todo & full & (~own[j] if (j != order[0] or bare) else True)
         val[put] = toned[j][put]
         todo &= ~put
     if todo.any():  # the last px no scan reaches: the art beside it mirrored (a copy of the
@@ -5567,6 +5583,11 @@ def _fill_plate(res, tg, box, ok, ring, wsl, feather=4):
         ny, nx = zy[k], zx[k]
         my, mx = np.clip(2 * ny - ty, 0, tw.shape[0] - 1), np.clip(2 * nx - tx, 0, tw.shape[1] - 1)
         good = ~todo[my, mx] & ex[my, mx]
+        if bare:
+            # a hole left under every donor's lettering: continue the print only where the
+            # mirrored side matches the nearest side, else take the nearest alone (the panel
+            # edge above Sakamoto 284 p21's plate would be mirrored down into the hole as a dash)
+            good &= np.abs(val[my, mx] - val[ny, nx]) < 48
         val[ty, tx] = np.where(good, val[my, mx], val[ny, nx])
     # one tone curve for the whole window cannot match a halftone whose dots print smaller or
     # bigger in places (OP 1199: the Thai screen under the plate came out 23 levels lighter than
@@ -5651,7 +5672,10 @@ def fill_src_end(res, src_g, segs, donors):
             ok.append((d, v))
         if not ok:
             continue
-        _fill_plate(res, tg, (x0, y0, x1, y1), ok, ring, np.s_[wy0:wy1, wx0:wx1])
+        let, rerr, order = _fill_plate(res, tg, (x0, y0, x1, y1), ok, ring, np.s_[wy0:wy1, wx0:wx1])
+        if os.environ.get("MT_ENDDBG"):
+            print(f"end plate {x0},{y0} {x1}x{y1}: lettering {[round(v, 3) for v in let]} "
+                  f"ring err {[round(v, 2) for v in rerr]} order {order}", flush=True)
         done.append((x0, y0, x1, y1))
     return done
 
