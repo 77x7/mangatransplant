@@ -649,6 +649,93 @@ def warp_lettering(en, en_sr, Wf, S, size):
                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=(255, 255, 255))
 
 
+EDGE_LINE_PAD = 4    # full-res px an English line keeps from the page border it would cross
+EDGE_BLOCK_NEAR = 1.6  # line heights: a gap this small stacks two English lines in one block
+
+
+def edge_blocks(words, Wf, size):
+    """English text blocks the source page's border cuts, how far to slide each, and its area.
+
+    The English scan is generally the wider of the two: the warp lines its art up with the source's,
+    so its own page edge then falls outside the source page and lettering near that edge lands past
+    the output's border, losing its first letters (Spy x Family 144 p10: "CHANGE", "CONTEXT",
+    "RELATIONSHIPS." cut at the bottom left). A block is slid in whole so its lines keep the
+    block's own layout, by the smallest amount that keeps every line EDGE_LINE_PAD px inside.
+    Lines stack into a block only where they are one above the other: a caption's box slants across
+    the column beside it (Sakamoto 284 p3) and must not drag that column's lines along.
+    Returns [(dx, dy, [quad, ...], [other quad, ...], [index, ...]), ...]: the slide, its lines'
+    quads, the quads of the page's other lines, and its lines' indices in `words`, full-res px.
+    """
+    H, W = size[1], size[0]
+    if not words:
+        return []
+    F = cv2.invertAffineTransform(Wf)
+    sc = float(np.sqrt(abs(np.linalg.det(F[:, :2]))))  # EN px -> full-res px
+    boxed = []
+    for w in words:
+        c = (w["x"] + w["w"] / 2, w["y"] + w["h"] / 2)
+        pts = cv2.boxPoints((c, (w["w"], w["h"]), float(np.degrees(w.get("r", 0)))))
+        p = F @ np.c_[pts, np.ones(4)].T
+        boxed.append((float(p[0].min()), float(p[1].min()), float(p[0].max()), float(p[1].max()),
+                      w["h"] * sc, p.T))
+    n = len(boxed)
+    parent = list(range(n))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(n):
+        x0, y0, x1, y1, h = boxed[i][:5]
+        for j in range(i):
+            o0, p0, o1, p1, g = boxed[j][:5]
+            overlap = min(x1, o1) - max(x0, o0)
+            gap = max(y0, p0) - min(y1, p1)
+            if overlap > 0.3 * max(1.0, min(x1 - x0, o1 - o0)) and \
+                    max(h, g) < 1.5 * min(h, g) and \
+                    -0.25 * min(h, g) < gap < EDGE_BLOCK_NEAR * max(h, g):
+                parent[root(i)] = root(j)
+    groups = {}
+    for i in range(n):
+        groups.setdefault(root(i), []).append(i)
+
+    def near(q, r):
+        a = cv2.contourArea(q.astype(np.float32))
+        b = cv2.contourArea(r.astype(np.float32))
+        inter = cv2.intersectConvexConvex(q.astype(np.float32), r.astype(np.float32))[0]
+        return inter > 0.5 * max(1.0, a + b - inter)
+
+    # a line Lens read twice, or a garbled second read on the same line, slides with it: two copies
+    # of one line that land apart would print doubled
+    blocks = [list(v) for v in groups.values()]
+    merged = []
+    while blocks:
+        b = blocks.pop()
+        grew = True
+        while grew:
+            grew = False
+            for k in range(len(blocks) - 1, -1, -1):
+                if any(near(boxed[i][5], boxed[j][5]) for i in b for j in blocks[k]):
+                    b += blocks.pop(k)
+                    grew = True
+        merged.append(b)
+    out = []
+    for idx in merged:
+        dx = max(max(0.0, EDGE_LINE_PAD - boxed[i][0]) - max(0.0, boxed[i][2] - (W - 1 - EDGE_LINE_PAD))
+                 for i in idx)
+        dy = max(max(0.0, EDGE_LINE_PAD - boxed[i][1]) - max(0.0, boxed[i][3] - (H - 1 - EDGE_LINE_PAD))
+                 for i in idx)
+        if max(abs(dx), abs(dy)) < 1.0:
+            continue  # inside the pad already: nothing is cut
+        # another line's letters (a balloon over the caption's band, Sakamoto 284 p3) are no part
+        # of this block's slide
+        out.append((dx, dy, [boxed[i][5] for i in idx],
+                    [boxed[i][5] for i in range(n) if i not in set(idx)], idx))
+    return out
+
+
 HALFTONE_REGULAR = 30.0  # spectrum peak/median above this: a regular dot grid, not random stipple
 
 
@@ -4973,6 +5060,37 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             en_all[v > 0] = en_lc[v > 0]
             sel = (v > 0) & choice
             en_all[sel] = en_c[sel]
+        # A block the page border cuts (the English page is the wider scan) is slid in whole: its
+        # lettering is re-warped at the slide, so the letters land whole and the hole's rebuild
+        # fills the strip they leave behind (Spy x Family 144 p10's monologue).
+        for nx, ny, quads, others, idx in edge_blocks(words[j] if words else None, Wf, (Wd, H)):
+            Wfs = Wf.copy()
+            Wfs[:, 2] -= nx * Wfs[:, 0] + ny * Wfs[:, 1]
+            slid = warp_lettering(en, en_sr, Wfs, S, (Wd, H))
+            if shifts:
+                slid = shift_remap(slid, *shifts, value=(255, 255, 255))
+            slid = clean_lettering(slid, sharpen=en_l is None)
+            reg = np.zeros(th.shape[:2], np.uint8)
+            for q in quads:
+                cv2.fillPoly(reg, [np.round(q).astype(np.int32)], 1)
+            # Lens leaves trailing punctuation and a stroke's ends outside its box; other lines close
+            # by (a balloon set over the caption's band) keep theirs out of this block's slide
+            reg = cv2.dilate(reg, np.ones((21, 21), np.uint8))
+            for q in others:
+                cv2.fillPoly(reg, [np.round(q).astype(np.int32)], 0)
+            reg = reg > 0
+            ys, xs = np.nonzero(reg)
+            if not len(xs):
+                continue
+            sl = np.s_[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+            reg = reg[sl]
+            # the block as the English edition prints it, slid: its letters, their glow and its art
+            # move together, so nothing of the old line is left to paste or to rebuild round
+            en_c[sl][reg] = slid[sl][reg]
+            for i in idx:  # the lines' own boxes move with them (reading order, punctuation restore)
+                words[j][i]["x"] -= nx * S
+                words[j][i]["y"] -= ny * S
+            en_all[v > 0] = en_c[v > 0]
         en_valid |= v
         if curve:
             lut = tone_curve(th, en_c, v, mask)
