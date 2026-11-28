@@ -3579,8 +3579,17 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
             continue
         hl = min(ln["w"], ln["h"])
         c = ln["rect"][0]
-        if any(np.hypot(cx - c[0], cy - c[1]) < 4 * max(hl, eh) for cx, cy, eh, _ in en_pos or []):
-            flags[i] = (True, flags[i][1])
+        near = [np.hypot(cx - c[0], cy - c[1]) for cx, cy, eh, _ in en_pos or []
+                if np.hypot(cx - c[0], cy - c[1]) < 4 * max(hl, eh)]
+        if not near:
+            continue
+        # (the English word must be this label's own: a word of a sentence that happens to lie
+        # nearer, or the source's own lettering translated in place, is no label of the effect)
+        other = [np.hypot(o["rect"][0][0] - c[0], o["rect"][0][1] - c[1]) for j, o in enumerate(lines)
+                 if j != i and len(re.sub(r"[^A-Za-z]", "", o["text"])) >= 2 and o["text"] != ln["text"]]
+        if min(near) >= min(other or [1e9]) or min(near) < 0.5 * hl:
+            continue
+        flags[i] = (True, flags[i][1])
     # a cry cut off by a dash on the art, out of any bubble or sentence and spelt as a cry ("VAH-" and
     # "GYAAH-" of a crowd, OP 1199 p1, whose English labels Lens did not read): an effect, though
     # the dash reads as punctuation
