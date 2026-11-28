@@ -3492,6 +3492,14 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
                     ys.append(bc)
         if x0 < bx0 or x1 > bx1:
             ln["rect"] = ((float(x0 + x1) / 2, float(min(ys) + max(ys)) / 2), (float(x1 - x0), float(hl + max(ys) - min(ys))), 0.0)
+    # The source can stack two reads of one effect while Lens joins the English labels (FUNC / SNIFF SNIFF).
+    for i, ln in enumerate(lines):
+        if not en_repeats or not flags[i][0] or inbub[i] or ln["stop"] or not laugh(ln, False):
+            continue
+        cx, cy = ln["rect"][0]
+        size = min(ln["w"], ln["h"])
+        repeated_labels.update(sound for x, y, height, sound in en_repeats
+                               if 0.65 * height < size < 1.5 * height and np.hypot(cx - x, cy - y) < 1.3 * height)
     for ln, p, (sfx, g) in zip(lines, para, flags):
         # dialogue only claims its own box (a small margin): an effect drawn right beside a
         # paragraph keeps its full margin
