@@ -3898,7 +3898,7 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
         {p_ for w in _en_lone(en_words) for p_ in re.split(r"[^A-Z]+", w["text"].upper()) if len(p_) >= 3}
     # a line of nothing but the page's label words ("DOOM CLAK-CLAK", misread "DOONM") or
     # letters off the art is labels, not dialogue
-    lab_p = lambda p_: any(p_ == q or _same_word(p_, q) for q in parts)
+    lab_p = lambda p_: any(p_ == q or _same_word(p_, q) or _piece(p_, q) for q in parts)
     # A paired repeated label can have other rows of the same sound beside the effect.
     repeated = [w for w in en_words if _repeated_sfx(w["text"]) in repeated_labels]
     nearby_repeats = set()
