@@ -3208,11 +3208,21 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
                 break
     # another Lens read of a paragraph's line at the same spot is that line, whatever size this
     # read gave its box ("KAMABAKKA" read taller than "KAMABAKKA...)" under "REINO DE", OP 1197)
+    # (nor a read of part of it, boxed inside the full line: "Stadella" of "Tradução: Isabela
+    # Stadella", "Locali" of "Localizado por: Comikey Media Inc."; on flat print a lone read is
+    # otherwise taken for an effect and kept as printed, cutting a hole in the line's erase)
     lt_ = lambda t: re.sub(r"[^A-Z]", "", t.upper())
     on = lambda r, c: cv2.pointPolygonTest(cv2.boxPoints(r).astype(np.float32), c, False) >= 0
+    def part_of(ln, o):
+        a, b = lt_(ln["tok"]), lt_(o["tok"])
+        if len(a) < 3 or a not in b:
+            return False
+        box = cv2.boxPoints(ln["rect"]).astype(np.float32)
+        area, _ = cv2.intersectConvexConvex(box, cv2.boxPoints(o["rect"]).astype(np.float32))
+        return area >= 0.8 * cv2.contourArea(box)
     for i, ln in enumerate(lines):
         if not para[i] and not ln["multi"] and len(lt_(ln["tok"])) >= 3 and any(
-                para[j] and j != i and lt_(o["tok"]) == lt_(ln["tok"])
+                para[j] and j != i and (lt_(o["tok"]) == lt_(ln["tok"]) or part_of(ln, o))
                 and (on(o["rect"], ln["rect"][0]) or on(ln["rect"], o["rect"][0])) for j, o in enumerate(lines)):
             para[i] = True
     # floating dialogue on art ("EM / KANAGAWA, / HÁ VÁRIAS"): a common word stacked with a
