@@ -3153,12 +3153,21 @@ def _translated_speech(lines, flags, paper_labels, english, labels, shapes):
         if not near or any(norm_text(t) == norm_text(ln["text"]) for _, _, t in near):
             continue
         # Brush dialogue can be far taller than the English print (ESPERA! over WAIT! / CALM / DOWN...).
-        # Count distinct rows: duplicate Lens reads on one baseline provide no evidence of a sentence.
-        rows = []
+        # Require consecutive English rows at their own line spacing (a logo and chapter subtitle
+        # can sit on the same white region).
+        row_y, row_height = float("-inf"), 0
+        distinct = set()
         for ey, eh, t in sorted(near):
-            if not rows or ey - rows[-1][0] > 0.65 * eh:
-                rows.append((ey, norm_text(t)))
-        if len({t for _, t in rows}) >= 3:
+            gap = ey - row_y
+            if gap <= 0.65 * eh:
+                continue
+            if gap > 1.8 * max(eh, row_height):
+                distinct.clear()
+            row_y, row_height = ey, eh
+            distinct.add(norm_text(t))
+            if len(distinct) >= 3:
+                break
+        if len(distinct) >= 3:
             translated.add(i)
             continue
         # A single punctuated English response inside a closed balloon also settles it (POIS / YES.).
@@ -3318,6 +3327,8 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
     # (nor a read of part of it, boxed inside the full line: "Stadella" of "Tradução: Isabela
     # Stadella", "Locali" of "Localizado por: Comikey Media Inc."; on flat print a lone read is
     # otherwise taken for an effect and kept as printed, cutting a hole in the line's erase)
+    # Limit partial reads to prose lines. A quoted display word can also seed a paragraph
+    # ("JAM" read out of 'JAMBE"!!!' in a two-line attack name).
     lt_ = lambda t: re.sub(r"[^A-Z]", "", t.upper())
     on = lambda r, c: cv2.pointPolygonTest(cv2.boxPoints(r).astype(np.float32), c, False) >= 0
     def part_of(ln, o):
@@ -3329,7 +3340,8 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         return area >= 0.8 * cv2.contourArea(box)
     for i, ln in enumerate(lines):
         if not para[i] and not ln["multi"] and len(lt_(ln["tok"])) >= 3 and any(
-                para[j] and j != i and (lt_(o["tok"]) == lt_(ln["tok"]) or part_of(ln, o))
+                para[j] and j != i
+                and (lt_(o["tok"]) == lt_(ln["tok"]) or (o["prose"] and part_of(ln, o)))
                 and (on(o["rect"], ln["rect"][0]) or on(ln["rect"], o["rect"][0])) for j, o in enumerate(lines)):
             para[i] = True
     # floating dialogue on art ("EM / KANAGAWA, / HÁ VÁRIAS"): a common word stacked with a
@@ -5103,12 +5115,15 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             reg = np.zeros(th.shape[:2], np.uint8)
             for q in quads:
                 cv2.fillPoly(reg, [np.round(q).astype(np.int32)], 1)
-            # Lens leaves trailing punctuation and a stroke's ends outside its box; other lines close
-            # by (a balloon set over the caption's band) keep theirs out of this block's slide
+            # Lens leaves trailing punctuation and a stroke's ends outside its box.
             reg = cv2.dilate(reg, np.ones((21, 21), np.uint8))
+            # Protect other lines where they are and where the shifted sample would copy them
+            # (HOLDING and HANA in a balloon over the ticker). Allow a pixel for interpolation.
+            other_lines = np.zeros_like(reg)
             for q in others:
-                cv2.fillPoly(reg, [np.round(q).astype(np.int32)], 0)
-            reg = reg > 0
+                cv2.fillPoly(other_lines, [np.round(q).astype(np.int32)], 1)
+                cv2.fillPoly(other_lines, [np.round(q + (nx, ny)).astype(np.int32)], 1)
+            reg = (reg > 0) & (cv2.dilate(other_lines, np.ones((3, 3), np.uint8)) == 0)
             ys, xs = np.nonzero(reg)
             if not len(xs):
                 continue
