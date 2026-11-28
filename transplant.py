@@ -3111,18 +3111,6 @@ def _rows_apart(a, b):
     return 0.5 * _line_h(a) < across < 2.6 * _line_h(a) and 0.5 * (la + lb) - along > 0.3 * min(la, lb)
 
 
-def _stacked(a, b):
-    """b set as the row above or below a: the page's line spacing for a line set across it, and
-    the line's own axis for one running down it (a word turned a quarter is boxed tall, which the
-    page's spacing would measure as a column of text, "HURGLRRP!")."""
-    if a is b:
-        return False
-    if a["h"] > 1.2 * a["w"]:
-        return _rows_apart(a, b)
-    return (0.5 * a["h"] < abs((b["y"] + b["h"] / 2) - (a["y"] + a["h"] / 2)) < 2.6 * a["h"]
-            and min(b["x"] + b["w"], a["x"] + a["w"]) - max(b["x"], a["x"]) > 0.3 * min(a["w"], b["w"]))
-
-
 def _row_counts(ws):
     """Each word's rows: how many letters of its own set of lettering sit above or below it, joined
     through the ones between (a paragraph of three or more rows is dialogue, a label one or two).
@@ -3154,7 +3142,7 @@ def _row_counts(ws):
             if _kana_misread(wa["text"]) or _kana_misread(wb["text"]) or noise(wa["text"]) \
                     or noise(wb["text"]) or _piece(wa["text"], wb["text"]):
                 continue
-            if _stacked(wa, wb) or _stacked(wb, wa):
+            if _rows_apart(wa, wb) or _rows_apart(wb, wa):
                 par[root(a)] = root(b)
     size = {}
     for i in live:
@@ -3166,11 +3154,14 @@ def _en_lone(en_words):
     """The English page's lone label words: one uncommon word, no sentence punctuation."""
     out = []
     ws = en_words or []
-    rows = _row_counts(ws)
-    for j, w in enumerate(ws):
+    for w in ws:
         tok = _label_tok(w["text"])
-        # a word set as one line of a paragraph is dialogue ("NEFELTARI / ...?!"), a label one or two
-        if tok and " " not in tok and len(tok) >= 3 and tok.upper() not in _COMMON and rows[j] <= 2 \
+        # a word stacked in a column of lines is dialogue ("NEFELTARI / ...?!")
+        stacked = any(o is not w and not _kana_misread(o["text"])
+                      and 0.5 * w["h"] < abs((o["y"] + o["h"] / 2) - (w["y"] + w["h"] / 2)) < 2.6 * w["h"]
+                      and min(o["x"] + o["w"], w["x"] + w["w"]) - max(o["x"], w["x"]) > 0.3 * min(o["w"], w["w"])
+                      for o in ws)
+        if tok and " " not in tok and len(tok) >= 3 and tok.upper() not in _COMMON and not stacked \
                 and not re.search(r"[.,?;:-]\s*$", w["text"]):
             out.append(w)
     return out
@@ -3187,6 +3178,26 @@ def en_src_pos(words, Wfs):
         for w in _en_lone(ws):
             cx, cy = inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
             out.append((float(cx), float(cy), w["h"] * sc, w["text"]))
+    return out
+
+
+def en_src_labels(words, Wfs):
+    """The English page's own small labels in source px: one uncommon word set alone or in a pair
+    of rows ("RIIIIP" / "THROB"), never a line of a paragraph ("Gotta / make the / exterior")."""
+    out = []
+    for ws, Wf in zip(words or [], Wfs):
+        if not ws:
+            continue
+        inv = cv2.invertAffineTransform(Wf)
+        sc = float(np.sqrt(abs(np.linalg.det(inv[:, :2]))))
+        rows = _row_counts(ws)
+        for j, w in enumerate(ws):
+            tok = _label_tok(w["text"])
+            if rows[j] > 2 or not tok or " " in tok or len(tok) < 3 or tok.upper() in _COMMON \
+                    or re.search(r"[.,?;:-]\s*$", w["text"]):
+                continue
+            cx, cy = inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
+            out.append((float(cx), float(cy), _line_h(w) * sc, w["text"]))
     return out
 
 
@@ -3258,7 +3269,7 @@ def _translated_speech(lines, flags, paper_labels, english, labels, shapes):
     return translated
 
 
-def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
+def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, en_labels=None,
              want_speech=False, want_source_balloon=False, want_repeated_labels=False, want_caption=False):
     """Full-res mask of the source edition's own translated sound effects (MT_KEEP_SFX=1).
 
@@ -3571,7 +3582,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
             continue
         hl = min(ln["w"], ln["h"])
         c = ln["rect"][0]
-        near = [np.hypot(cx - c[0], cy - c[1]) for cx, cy, eh, _ in en_pos or []
+        near = [np.hypot(cx - c[0], cy - c[1]) for cx, cy, eh, _ in (en_labels if en_labels is not None else en_pos) or []
                 if np.hypot(cx - c[0], cy - c[1]) < 4 * max(hl, eh)]
         if not near:
             continue
@@ -3863,8 +3874,9 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
     en_para = np.zeros((H, W), np.uint8)
     lbox = lambda w: cv2.boxPoints((tuple(inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])),
                                     (w["w"] * sc, w["h"] * sc), float(np.degrees(w.get("r", 0))))).astype(np.int32)
-    stk = lambda w, o: (o is not w and not _piece(w["text"], o["text"]) and _stacked(w, o)
-                        and 0.7 * _line_h(w) < _line_h(o) < 1.4 * _line_h(w))
+    stk = lambda w, o: (o is not w and 0.5 * w["h"] < abs((o["y"] + o["h"] / 2) - (w["y"] + w["h"] / 2)) < 2.6 * min(w["h"], o["h"])
+                        and 0.7 * w["h"] < o["h"] < 1.4 * w["h"]
+                        and min(o["x"] + o["w"], w["x"] + w["w"]) - max(o["x"], w["x"]) > 0.3 * min(o["w"], w["w"]))
     pl = [w for w in en_words if re.sub(r"[^A-Za-z]", "", w["text"]) and any(stk(w, o) for o in en_words)]
     # paragraphs: lines chained by stacking (union-find)
     par = list(range(len(pl)))
@@ -3902,8 +3914,30 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
 
     rows_of = {id(w): n for w, n in zip(en_words, _row_counts(en_words))}
 
+    # A label of the source's own, kept for the same effect: an English row beside it is a label
+    # too, though it is set in two rows and is no lone word on the page ("BRUK BRUK" kept under
+    # the kana, "RIIIIP" / "THROB" beside it).
+    def src_label_at(w):
+        tok = _label_tok(w["text"])
+        if not tok or " " in tok or len(tok) < 3 or tok.upper() in _COMMON \
+                or re.search(r"[.,?;:!]\s*$", w["text"]) or rows_of.get(id(w), 99) > 2:
+            return None
+        cx, cy = inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
+        hh = min(w["w"], w["h"]) * sc
+        for b in src_words or []:
+            toks = re.sub(r"[^A-Za-zÀ-ÿ]", " ", b["text"]).split()
+            bx, by = b["x"] + b["w"] / 2, b["y"] + b["h"] / 2
+            bh = min(b["w"], b["h"])
+            # (a label of its own size, one or two words without a sentence's punctuation)
+            if not 0 < len(toks) <= 2 or re.search(r"[,?;:!]", b["text"]):
+                continue
+            if 0 <= int(by) < H and 0 <= int(bx) < W and keep[int(by), int(bx)] and bh < 2.2 * hh \
+                    and np.hypot(bx - cx, by - cy) < 4 * max(hh, bh):
+                return b
+        return None
+
     def label_ish(w):
-        if id(w) in nearby_repeats:
+        if id(w) in nearby_repeats or src_label_at(w) is not None:
             return True
         # (a word set as one line of a paragraph is dialogue, whatever the page's labels are)
         if rows_of.get(id(w), 99) > 2:
@@ -3969,14 +4003,17 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
         # a label stands alone; a word stacked in a column of lines is dialogue ("REGEN-ERATIVE")
         # (a lone letter under it is a misread of the art, "C" under "FWOOO" on OP 1199 p2)
         stacked = any(o is not w and not _kana_misread(o["text"]) and not noise(o["text"])
-                      and not _piece(w["text"], o["text"]) and _stacked(w, o) for o in en_words)
+                      and 0.5 * w["h"] < abs((o["y"] + o["h"] / 2) - (w["y"] + w["h"] / 2)) < 2.6 * w["h"]
+                      and min(o["x"] + o["w"], w["x"] + w["w"]) - max(o["x"], w["x"]) > 0.3 * min(o["w"], w["w"])
+                      for o in en_words)
         if len(tok) < 2 or (stacked and not label_ish(w)):
             dia.append(w)
             # a paragraph's line Lens boxed too tall, run on into a label beside it ("REGEN-" read
             # with "BLUB"), stacked on a kept paragraph's line: it is still the paragraph's
             mid = lambda o: tuple(np.clip((inv @ np.array([o["x"] + o["w"] / 2, o["y"] + o["h"] / 2, 1.0])).astype(int),
                                           0, [W - 1, H - 1]))
-            nb = [o for o in en_words if o is not w and _stacked(w, o)]
+            nb = [o for o in en_words if o is not w and 0.5 * w["h"] < abs((o["y"] + o["h"] / 2) - (w["y"] + w["h"] / 2)) < 2.6 * w["h"]
+                  and min(o["x"] + o["w"], w["x"] + w["w"]) - max(o["x"], w["x"]) > 0.3 * min(o["w"], w["w"])]
             above = [o for o in nb if o["y"] < w["y"] and en_para[mid(o)[1], mid(o)[0]]]
             below = [o for o in nb if o["y"] > w["y"] and en_para[mid(o)[1], mid(o)[0]]]
             if len(tok) >= 2 and (above or below):
@@ -4059,6 +4096,11 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
     # source drew none: "RMB / RMB" by ゴゴ, which the Portuguese edition left out)
     take = {i for i in take if not all(id(w) in weak for w in cands[i][2])
             or d[i].min() < max(40.0, min(4 * cands[i][2][0]["h"] * sc, 100.0))}
+    # An English label beside a label of the source's own, kept for the same effect: it goes too,
+    # wherever the two editions put their words round the kana.
+    for i in range(len(cands)):
+        if i not in take and any(src_label_at(w) is not None for w in cands[i][2]):
+            take.add(i)
     # An English effect on solid ink where the source drew none goes in as its English label
     # alone: the Japanese effect lettered beside it is the English page's art, white-edged on the
     # black, which the lettering mask cuts in half ("RMB" stays on Kagurabachi's black hair, its
@@ -5090,7 +5132,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             th_gray, src_words,
             [w for ws in words for w in (ws or [])] if words else None,
             en_src_pos(words, affines), en_src_lines(words, affines),
-            want_speech=True, want_source_balloon=True, want_repeated_labels=True, want_caption=True)
+            en_labels=en_src_labels(words, affines), want_speech=True, want_source_balloon=True, want_repeated_labels=True, want_caption=True)
         source_art = np.zeros_like(source_balloon)
     for j, (en, en_sr, Wf, Ws, S, a) in enumerate(en_items):
         source = out
@@ -6097,7 +6139,8 @@ def main(argv=None):
                 keep, _, _, source_balloon = sfx_keep(
                     cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), src_found[th_pages[k]],
                     [w for ws in page_words for w in ws] if page_words else None,
-                    en_src_pos(page_words, affines), en_src_lines(page_words, affines), want_source_balloon=True)
+                    en_src_pos(page_words, affines), en_src_lines(page_words, affines),
+                    en_labels=en_src_labels(page_words, affines), want_source_balloon=True)
                 sfx_pages[k] = keep | source_balloon
             dn = donors.for_page(cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), k) if donors else None
             res, en_all, en_valid, full, lstats, sregions = transplant_page(
