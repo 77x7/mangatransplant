@@ -763,6 +763,8 @@ LA_SIGMA = float(os.environ.get("LA_SIGMA", 3.0))    # full-res px: blur before 
 LA_DIFF = float(os.environ.get("LA_DIFF", 35))       # blurred grey difference that marks lettering (either edition's)
 LA_GROW = int(os.environ.get("LA_GROW", 6))          # full-res px added round each differing pixel
 LA_FEATHER = float(os.environ.get("LA_FEATHER", 6))  # full-res px over which the patch fades into the source
+CO_CHROMA = int(os.environ.get("CO_CHROMA", 40))     # channel spread that is coloured print, not a grey scan
+CO_SHARE = float(os.environ.get("CO_SHARE", 0.05))   # share of a text block that has to be coloured
 
 
 def english_only_ink(tg, eg):
@@ -814,6 +816,26 @@ def local_alpha(th, en_c, mask, valid):
     a[valid[sl] == 0] = 0
     out[sl] = a
     return out
+
+
+def colour_letter_block(th, en_c, mask, valid):
+    """Text blocks whose lettering sits on or is itself coloured print.
+
+    The composite and the hole rebuild work in grey, so a colour logo or a colour ticker comes out
+    as a grey ghost of the English letters with the source's scan lines through it (the Dandadan
+    logo, Sakamoto's red "ÚLTIMAS NOTÍCIAS"). A grey scan's channels stay within a few levels of
+    each other (100274_140 p3: a spread of 1 at most), so a spread well above that is coloured
+    print: there the English edition's block is pasted whole in colour instead.
+    """
+    spread = lambda im: im.astype(np.int16).max(2) - im.astype(np.int16).min(2)
+    colour = np.maximum(spread(th), spread(en_c)) > CO_CHROMA
+    colour = cv2.boxFilter(colour.astype(np.float32), -1, (5, 5)) > 0.2
+    block = (mask > 127) & (valid > 0)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(block.astype(np.uint8))
+    share = np.bincount(lab[block & colour], minlength=n) / np.maximum(st[:, cv2.CC_STAT_AREA], 1)
+    keep = share >= CO_SHARE
+    keep[0] = False
+    return keep[lab] & block
 
 
 SY_PATCH = int(os.environ.get("SY_PATCH", 16))     # full-res px: square copied from the source print per step
@@ -4810,6 +4832,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         else:
             alpha = local_alpha(th, en_c, mask, v)
             if compose == "synth":
+                colour_block = colour_letter_block(th, en_c, mask, v)
                 up = lambda m_: (cv2.resize(m_, (Wd, H), interpolation=cv2.INTER_LINEAR) > 127) & \
                     (~kept if sfx_k is not None else True) if m_ is not None else None
                 filled, hole, letter, opaque, marks = synth_holes(out, en_c, alpha, up(wm), up(swm), donors)
@@ -4896,6 +4919,10 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             restore_punctuation(out, source, punctuation_guide, mask,
                                 original_mask if sfx_k is not None else mask, v > 0, protected,
                                 punctuation_rects, S)
+            if colour_block.any():
+                # A block printed in colour is pasted whole in colour: the grey letter composite
+                # and the hole rebuild only approximate its tint (the Dandadan logo).
+                out[colour_block] = en_c[colour_block]
         if excluded:
             out[omitted] = source[omitted]
             mask[omitted] = 0
