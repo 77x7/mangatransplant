@@ -3080,62 +3080,12 @@ def _kana_misread(text):
     return bool(t) and len(t) <= 3 and bool(re.search(r"[a-z]", t))
 
 
-def _line_h(w):
-    """A Lens word's letter height: a line set down the page is as tall as it is long (its width
-    is the letters' height)."""
-    return min(w["w"], w["h"])
-
-
 def _piece(a, b):
     """One Lens read of a word, the other its part or its longer read ("GTONK" / "GTON",
     "URGLRRP!" / "HURGLRRP!"): the same word boxed twice, not a line above or below it."""
     la = re.sub(r"[^A-Z]", "", a.upper())
     lb = re.sub(r"[^A-Z]", "", b.upper())
     return la != lb and min(len(la), len(lb)) >= 2 and (la in lb or lb in la)
-
-
-def _rows_apart(a, b):
-    """b is set as the row above or below a: apart across a's own line by about a line, and
-    overlapping along it. A line running down the page (or a word turned a quarter) is boxed
-    tall, so the spacing follows the line's own axis, not the page's ("HURGLRRP!" column)."""
-    if a is b:
-        return False
-    ay, ax = a["y"] + a["h"] / 2, a["x"] + a["w"] / 2
-    by, bx = b["y"] + b["h"] / 2, b["x"] + b["w"] / 2
-    if a["w"] >= a["h"]:
-        across, la, lb = abs(by - ay), a["w"], b["w"]
-        along = abs(bx - ax)
-    else:
-        across, la, lb = abs(bx - ax), a["h"], b["h"]
-        along = abs(by - ay)
-    return 0.5 * _line_h(a) < across < 2.6 * _line_h(a) and 0.5 * (la + lb) - along > 0.3 * min(la, lb)
-
-
-def _row_counts(ws):
-    """Each word's rows: how many distinct letters of its own set of lettering sit above or below
-    it, joined through the ones between (a paragraph of three or more rows is dialogue, a label one
-    or two). One word read twice is one row, a letter or two off the art is none."""
-    noise = lambda t: len(re.sub(r"[^A-Za-z]", "", t)) <= 2
-    letters = [re.sub(r"[^A-Z]", "", w["text"].upper()) for w in ws]
-    par = list(range(len(ws)))
-
-    def root(i):
-        while par[i] != i:
-            par[i] = par[par[i]]
-            i = par[i]
-        return i
-    for a in range(len(ws)):
-        for b in range(a + 1, len(ws)):
-            wa, wb = ws[a], ws[b]
-            if _kana_misread(wa["text"]) or _kana_misread(wb["text"]) or noise(wa["text"]) \
-                    or noise(wb["text"]) or _piece(wa["text"], wb["text"]):
-                continue
-            if _rows_apart(wa, wb) or _rows_apart(wb, wa):
-                par[root(a)] = root(b)
-    rows = []
-    for i in range(len(ws)):
-        rows.append(len({letters[j] or "#%d" % j for j in range(len(ws)) if root(j) == root(i)}))
-    return rows
 
 
 def _en_lone(en_words):
@@ -3166,26 +3116,6 @@ def en_src_pos(words, Wfs):
         for w in _en_lone(ws):
             cx, cy = inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
             out.append((float(cx), float(cy), w["h"] * sc, w["text"]))
-    return out
-
-
-def en_src_labels(words, Wfs):
-    """The English page's own small labels in source px: one uncommon word set alone or in a pair
-    of rows ("RIIIIP" / "THROB"), never a line of a paragraph ("Gotta / make the / exterior")."""
-    out = []
-    for ws, Wf in zip(words or [], Wfs):
-        if not ws:
-            continue
-        inv = cv2.invertAffineTransform(Wf)
-        sc = float(np.sqrt(abs(np.linalg.det(inv[:, :2]))))
-        rows = _row_counts(ws)
-        for j, w in enumerate(ws):
-            tok = _label_tok(w["text"])
-            if rows[j] > 2 or not tok or " " in tok or len(tok) < 3 or tok.upper() in _COMMON \
-                    or re.search(r"[.,?;:-]\s*$", w["text"]):
-                continue
-            cx, cy = inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
-            out.append((float(cx), float(cy), _line_h(w) * sc, w["text"]))
     return out
 
 
@@ -3257,7 +3187,7 @@ def _translated_speech(lines, flags, paper_labels, english, labels, shapes):
     return translated
 
 
-def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, en_labels=None,
+def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
              want_speech=False, want_source_balloon=False, want_repeated_labels=False, want_caption=False):
     """Full-res mask of the source edition's own translated sound effects (MT_KEEP_SFX=1).
 
@@ -3426,6 +3356,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, e
     # sentence's lines, whose own seeds are multi-word or punctuated lines, not common words
     sent = grow([ln["prose"] or ln["stop"] for ln in lines])
     flags, flats, big_, inbub, balloons, paper_labels = [], [], [], [], {}, []
+    plate_area, plate_label = [], []  # the paper region round each line: a sign plate or a balloon's paper
     # closed white areas (bubbles): a paper region that does not reach the page edge
     pn, plab, pst, _ = cv2.connectedComponentsWithStats((th_gray > 200).astype(np.uint8), connectivity=4)
     trails = lambda ln: re.search(r"\.\.|…", ln["text"])
@@ -3448,6 +3379,8 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, e
         ls, cnt = np.unique(plab[(ring > 0) & (th_gray > 200)], return_counts=True)
         ls, cnt = ls[ls > 0], cnt[ls > 0]
         paper_labels.append(ls[cnt.argmax()] if len(ls) and paper_pixels > 0.5 * n else 0)
+        plate_area.append(int(pst[ls[cnt.argmax()]][4]) if len(ls) else 0)
+        plate_label.append(int(ls[cnt.argmax()]) if len(ls) else 0)
         if len(ls):
             label = ls[cnt.argmax()]
             x_, y_, w_, h_, a_ = pst[label]
@@ -3561,26 +3494,15 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, e
                 flags[i] = (True, flags[i][1])
                 break
     # both editions label the same Japanese effect: a lone source word right where the English
-    # page has a lone label word ("DON" / "DOOM", "DONGAHGA" / "CLAK-CLAK", "BRUK BRUK" under the
-    # kana the English calls "RIIIIP" / "THROB") is the source's label. The editions place their
-    # labels apart, and a label can sit on paper the print reads as a bubble (a white hat brim).
+    # page has a lone label word ("DON" / "DOOM", "DONGAHGA" / "CLAK-CLAK") is the source's label
     for i, (ln, p) in enumerate(zip(lines, para)):
-        if flags[i][0] or p or ln["prose"] or ln["stop"] or len(ln["tok"]) < 2 \
-                or ln["tok"].upper() in _COMMON or sent[i] or (inbub[i] and flats[i] >= 0.5):
+        if flags[i][0] or p or ln["prose"] or ln["stop"] or inbub[i] or len(ln["tok"]) < 2 \
+                or ln["tok"].upper() in _COMMON:
             continue
         hl = min(ln["w"], ln["h"])
         c = ln["rect"][0]
-        near = [np.hypot(cx - c[0], cy - c[1]) for cx, cy, eh, _ in (en_labels if en_labels is not None else en_pos) or []
-                if np.hypot(cx - c[0], cy - c[1]) < 4 * max(hl, eh)]
-        if not near:
-            continue
-        # (the English word must be this label's own: a word of a sentence that happens to lie
-        # nearer, or the source's own lettering translated in place, is no label of the effect)
-        other = [np.hypot(o["rect"][0][0] - c[0], o["rect"][0][1] - c[1]) for j, o in enumerate(lines)
-                 if j != i and len(re.sub(r"[^A-Za-z]", "", o["text"])) >= 2 and o["text"] != ln["text"]]
-        if min(near) >= min(other or [1e9]) or min(near) < 0.5 * hl:
-            continue
-        flags[i] = (True, flags[i][1])
+        if any(np.hypot(cx - c[0], cy - c[1]) < 2.5 * max(hl, eh) for cx, cy, eh, _ in en_pos or []):
+            flags[i] = (True, flags[i][1])
     # a cry cut off by a dash on the art, out of any bubble or sentence and spelt as a cry ("VAH-" and
     # "GYAAH-" of a crowd, OP 1199 p1, whose English labels Lens did not read): an effect, though
     # the dash reads as punctuation
@@ -3632,6 +3554,31 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, e
                 flags[i] = (True, max(2, flags[i][1] // 4))
                 matched.append(i)
                 break
+    # A small sign printed on the art (a staff badge, a shop plate) carries the same words in
+    # both editions ("NAGUMO YOICHI" / "YOICHI NAGUMO"): the source's own print stays whole, a
+    # name needs no translation and the English page's tiny print upscales to a smear. Only a
+    # plate tight round its lettering qualifies: a balloon holds far more paper than its words.
+    for i, ln in enumerate(lines):
+        hl = min(ln["w"], ln["h"])
+        t = wds(ln["text"])
+        lbl = plate_label[i]
+        if flags[i][0] or not lbl or hl >= 0.5 * tall or len(t) < 2 or sum(map(len, t)) < 4 \
+                or ln["prose"] or re.search(r"[.,?;:]\s*$", ln["text"]):
+            continue
+        # (a plate: the paper region round the line is a few times the line's own box)
+        if plate_area[i] > 6 * ln["w"] * ln["h"]:
+            continue
+        c = ln["rect"][0]
+        # (the words in any order: the name line reads "NAGUMO YOICHI" here, "YOICHI NAGUMO" there)
+        if any(sorted(t) == sorted(wds(et)) and len(wds(et)) >= 2 and eh < 0.7 * tall
+               and np.hypot(cx - c[0], cy - c[1]) < 3 * max(hl, eh) for cx, cy, eh, et in en_lines or []):
+            # the plate's paper and its lettering, from the source print (the paper region's
+            # outer contour is filled: the glyphs are holes in it)
+            x_, y_, w_, h_, _ = pst[lbl]
+            face = (plab[y_:y_ + h_, x_:x_ + w_] == lbl).astype(np.uint8)
+            contours, _ = cv2.findContours(face, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(face, contours, -1, 1, cv2.FILLED)
+            source_balloon[y_:y_ + h_, x_:x_ + w_] |= face
     dups()
     # The same small label can sit on both dark art and lighter paper (the two "DON"s
     # on OP 1199 p3). Match its size and spelling outside any bubble or sentence.
@@ -3650,8 +3597,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, e
     # over a kept one, same size and angle, is its second line, wherever it sits
     for _ in range(2):
         for i, (ln, p) in enumerate(zip(lines, para)):
-            if flags[i][0] or p or len(ln["tok"]) < 2 or ln["tok"].upper() in _COMMON \
-                    or (ln["stop"] and not re.search(r"\.\.\.|…", ln["text"])):
+            if flags[i][0] or p or ln["stop"] or len(ln["tok"]) < 2 or ln["tok"].upper() in _COMMON:
                 continue
             hl = min(ln["w"], ln["h"])
             for o, (sf, g) in zip(lines, flags):
@@ -3900,36 +3846,9 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
             if 0 <= x < W and 0 <= y < H and distance_to_keep[y, x] < max(40.0, min(4 * w["h"] * sc, 100.0)):
                 nearby_repeats.add(id(w))
 
-    rows_of = {id(w): n for w, n in zip(en_words, _row_counts(en_words))}
-
-    # A label of the source's own, kept for the same effect: an English row beside it is a label
-    # too, though it is set in two rows and is no lone word on the page ("BRUK BRUK" kept under
-    # the kana, "RIIIIP" / "THROB" beside it).
-    def src_label_at(w):
-        tok = _label_tok(w["text"])
-        if not tok or " " in tok or len(tok) < 3 or tok.upper() in _COMMON \
-                or re.search(r"[.,?;:!]\s*$", w["text"]) or rows_of.get(id(w), 99) > 2:
-            return None
-        cx, cy = inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
-        hh = min(w["w"], w["h"]) * sc
-        for b in src_words or []:
-            toks = re.sub(r"[^A-Za-zÀ-ÿ]", " ", b["text"]).split()
-            bx, by = b["x"] + b["w"] / 2, b["y"] + b["h"] / 2
-            bh = min(b["w"], b["h"])
-            # (a label of its own size, one or two words without a sentence's punctuation)
-            if not 0 < len(toks) <= 2 or re.search(r"[,?;:!]", b["text"]):
-                continue
-            if 0 <= int(by) < H and 0 <= int(bx) < W and keep[int(by), int(bx)] and bh < 2.2 * hh \
-                    and np.hypot(bx - cx, by - cy) < 4 * max(hh, bh):
-                return b
-        return None
-
     def label_ish(w):
-        if id(w) in nearby_repeats or src_label_at(w) is not None:
+        if id(w) in nearby_repeats:
             return True
-        # (a word set as one line of a paragraph is dialogue, whatever the page's labels are)
-        if rows_of.get(id(w), 99) > 2:
-            return False
         t = w["text"]
         tokens = re.findall(r"[A-Z]+", t.upper())
         return any(len(p) >= 3 for p in tokens) and all(len(p) <= 2 or lab_p(p) for p in tokens) \
@@ -4077,11 +3996,6 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
     # source drew none: "RMB / RMB" by ゴゴ, which the Portuguese edition left out)
     take = {i for i in take if not all(id(w) in weak for w in cands[i][2])
             or d[i].min() < max(40.0, min(4 * cands[i][2][0]["h"] * sc, 100.0))}
-    # An English label beside a label of the source's own, kept for the same effect: it goes too,
-    # wherever the two editions put their words round the kana.
-    for i in range(len(cands)):
-        if i not in take and any(src_label_at(w) is not None for w in cands[i][2]):
-            take.add(i)
     # An English effect on solid ink where the source drew none goes in as its English label
     # alone: the Japanese effect lettered beside it is the English page's art, white-edged on the
     # black, which the lettering mask cuts in half ("RMB" stays on Kagurabachi's black hair, its
@@ -4451,6 +4365,74 @@ def unread_sfx_exterior(lab, candidates, source_ink, english_ink, gray, text, di
     return effect[parts]
 
 
+def soft_logo_boxes(th_gray, en, Wf, en_words, text):
+    """Where the English edition prints its own soft chapter-title logo over the source's print.
+
+    The Portuguese edition draws its chapter title logo as art (魔男のイチ on Ichi 107 p0) and the
+    English edition replaced it with its own, lettered soft grey where the English page's text is
+    solid black. Returns [(box, print)] in source px: the English logo's line box and the source's
+    own heavy print round it, the printed logo with its romanization ("MADAN NO ICHI")."""
+    if not en_words:
+        return []
+    H, W = th_gray.shape
+    inv = cv2.invertAffineTransform(Wf)
+    raw = cv2.cvtColor(en, cv2.COLOR_BGR2GRAY)
+    tg = cv2.GaussianBlur(th_gray, (0, 0), 1.5)
+    eg = cv2.GaussianBlur(cv2.warpAffine(raw, Wf, (W, H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                         borderValue=255), (0, 0), 1.5)
+    # (the source's own print that the English page erased)
+    sonly = (tg < 100) & (eg > tg + 60)
+    # (a logo is drawn at twice the page's dialogue lettering)
+    lh = float(np.median([w["h"] for w in en_words])) or 1.0
+    out = []
+    for w in en_words:
+        if w["h"] < 2.0 * lh:
+            continue
+        g = raw[int(w["y"]):int(w["y"] + w["h"]), int(w["x"]):int(w["x"] + w["w"])]
+        ink = g[g < 200]
+        # (a logo's ink is soft grey, never the solid black of lettering)
+        if ink.size < 400 or np.count_nonzero(ink < 60) > 0.2 * ink.size:
+            continue
+        q = cv2.transform(np.float32([[[w["x"], w["y"]], [w["x"] + w["w"], w["y"]],
+                                       [w["x"] + w["w"], w["y"] + w["h"]],
+                                       [w["x"], w["y"] + w["h"]]]]), inv)[0].astype(np.int32)
+        bm = np.zeros((H, W), np.uint8)
+        cv2.fillPoly(bm, [q], 1)
+        sel = bm > 0
+        # (the source's own heavy print under it, a tenth of the logo's own area)
+        s = int(np.count_nonzero(sonly & sel))
+        if s < 300 or s < 0.1 * np.count_nonzero(sel):
+            continue
+        # (and no source lettering read there: a soft title over the source's own text is that
+        # text's translation, which still goes in)
+        if np.count_nonzero(text & sel) > 0.15 * np.count_nonzero(sel):
+            continue
+        # (the printed logo round the English one: its romanization line sits just above the box)
+        near = cv2.dilate(sel.astype(np.uint8), np.ones((31, 31), np.uint8)) > 0
+        printed = cv2.dilate((sonly & near).astype(np.uint8), np.ones((51, 51), np.uint8)) > 0
+        out.append((sel, printed))
+    return out
+
+
+def soft_logo_parts(mask, th, en, Wf, en_words, text):
+    """Mask parts the English edition's soft title logo sits on: they stay as the source printed
+    them, the Portuguese logo whole and the English grey logo not pasted over it (Ichi 107 p0).
+    Returns a bool mask of those parts, or None when the page has no such logo."""
+    boxes = [box for box, _ in soft_logo_boxes(cv2.cvtColor(th, cv2.COLOR_BGR2GRAY), en, Wf,
+                                               en_words, text)]
+    if not boxes or not mask.any():
+        return None
+    n, lab, st, _ = cv2.connectedComponentsWithStats((mask > 127).astype(np.uint8))
+    hit = np.zeros(n, np.int64)
+    for sel in boxes:
+        hit += np.bincount(lab[sel], minlength=n)
+    area = st[:, cv2.CC_STAT_AREA]
+    # (a part the logo sits on: a tenth of the part under the logo's box)
+    keep = hit > 0.1 * np.maximum(area, 1)
+    keep[0] = False
+    return (keep[lab] & (mask > 127)) if keep.any() else None
+
+
 def unread_sfx(mask, th, en, Wf, en_words, text, source_balloon):
     """The source's own sound effect that Lens did not read (a diagonal "CRRRR" over the English
     page's Japanese ギギ, OP 1197 p3): a lettering-mask component with no English line and no
@@ -4536,9 +4518,14 @@ def unread_sfx(mask, th, en, Wf, en_words, text, source_balloon):
         line_height = np.median([min(w["w"], w["h"]) for w in en_words]) * sc
         exterior = unread_sfx_exterior(lab, candidates, source_ink, english_ink, g0, text, dialogue,
                                        source_balloon, line_height)
-    if not mine.any():
+    # (nor a part under the English page's own soft title logo: the Portuguese edition's title
+    # logo stays as printed, and the English grey logo is not pasted over it, Ichi 107 p0)
+    logo = soft_logo_parts(mask, th, en, Wf, en_words, text)
+    if not mine.any() and logo is None:
         return mask, exterior
     out = mask.copy()
+    if logo is not None:
+        out[logo] = 0
     drop = mine[lab]
     out[drop] = 0
     # the rest of the mask over the effect's own strokes (a part near a line, "AAAA"'s feet)
@@ -4572,6 +4559,8 @@ def unread_sfx(mask, th, en, Wf, en_words, text, source_balloon):
             out[(lb > 0) & (text == 0)] = 0
     if os.environ.get("MT_DBG"):
         print("unread sfx:", int(mine.sum()), "part(s) kept as printed", flush=True)
+        if logo is not None:
+            print("soft title logo:", int(np.count_nonzero(logo)), "px kept as printed", flush=True)
     return out, exterior
 
 
@@ -4667,13 +4656,36 @@ def sfx_english_line_mask(en_words, Wf, keep):
     return mask > 0
 
 
+def wide_en_lines(en_words, Wf, width):
+    """English reads wide enough to be a title or a credit line, never a sound-effect label."""
+    sc = float(np.sqrt(abs(np.linalg.det(Wf[:, :2]))))
+    return [w for w in en_words or [] if w["w"] >= max(0.4 * width * sc, 10 * w["h"])
+            and len(_label_tok(w["text"]).split()) >= 3]
+
+
+def display_line_letters(clipped, en_words, Wf, shape):
+    """Letters of a wide translated line (a credit, a title) that a kept effect cut: the line's
+    own band goes back whole across the effect, its letters on top of it where they cross."""
+    H, W = shape
+    over = np.zeros((H, W), bool)
+    for center, (bw, bh), angle in word_boxes_small(wide_en_lines(en_words, Wf, W), Wf):
+        pad = 0.25 * min(bw, bh)
+        box = cv2.boxPoints((center, (bw + 2 * pad, bh + 2 * pad), angle)).astype(np.int32)
+        x, y, w, h = cv2.boundingRect(box)
+        x0, y0, x1, y1 = max(x, 0), max(y, 0), min(x + w, W), min(y + h, H)
+        if x0 >= x1 or y0 >= y1 or not clipped[y0:y1, x0:x1].any():
+            continue
+        line = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        cv2.fillPoly(line, [box], 1, offset=(-x0, -y0))
+        over[y0:y1, x0:x1] |= line > 0
+    return over
+
+
 def display_line_paper(gray, clipped, core, text, en_words, Wf):
     """Paper under a wide translated line clipped by the margin of nearby kept lettering."""
     H, W = gray.shape
     restored = np.zeros_like(clipped)
-    sc = float(np.sqrt(abs(np.linalg.det(Wf[:, :2]))))
-    lines = [w for w in en_words or [] if w["w"] >= max(0.4 * W * sc, 10 * w["h"])
-             and len(_label_tok(w["text"]).split()) >= 3]
+    lines = wide_en_lines(en_words, Wf, W)
     for center, (bw, bh), angle in word_boxes_small(lines, Wf):
         pad = 0.25 * min(bw, bh)
         box = cv2.boxPoints((center, (bw + 2 * pad, bh + 2 * pad), angle)).astype(np.int32)
@@ -5113,7 +5125,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             th_gray, src_words,
             [w for ws in words for w in (ws or [])] if words else None,
             en_src_pos(words, affines), en_src_lines(words, affines),
-            en_labels=en_src_labels(words, affines), want_speech=True, want_source_balloon=True, want_repeated_labels=True, want_caption=True)
+            want_speech=True, want_source_balloon=True, want_repeated_labels=True, want_caption=True)
         source_art = np.zeros_like(source_balloon)
     for j, (en, en_sr, Wf, Ws, S, a) in enumerate(en_items):
         source = out
@@ -5406,6 +5418,13 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 display &= (v > 0) & ~(e_j | gone | source_art | source_balloon)
                 alpha[display, 0] = np.maximum(alpha[display, 0], original_mask[display] / 255)
                 full[display] = np.maximum(full[display], original_mask[display])
+                # A credit line or a title runs on across a kept effect's margin: the whole line
+                # is pasted, its letters on top of the effect where they cross (Ichi 107 p0's
+                # "Story by Osamu Nishi  Art by Shiro Usazaki" cut at the kept ZUAH).
+                letters = display_line_letters(clipped, en_words, Wf, (H, Wd))
+                letters &= (v > 0) & ~(e_j | gone | source_art | source_balloon)
+                alpha[letters, 0] = np.maximum(alpha[letters, 0], original_mask[letters] / 255)
+                full[letters] = np.maximum(full[letters], original_mask[letters])
         out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
         if compose == "synth" and SY_RESTYLE and donors and src_rects and words and words[j]:
             eligible = np.where(~(kept | speech), mask, 0) if sfx_k is not None else mask
@@ -6117,12 +6136,17 @@ def main(argv=None):
                 # the leftover pass below must not erase the effects kept on purpose
                 page_words = [words[i] for i, *_ in prep[k]] if words else None
                 affines = [Wf for _, _, Wf, *_ in prep[k]]
-                keep, _, _, source_balloon = sfx_keep(
+                keep, text_src, core, source_balloon = sfx_keep(
                     cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), src_found[th_pages[k]],
                     [w for ws in page_words for w in ws] if page_words else None,
-                    en_src_pos(page_words, affines), en_src_lines(page_words, affines),
-                    en_labels=en_src_labels(page_words, affines), want_source_balloon=True)
+                    en_src_pos(page_words, affines), en_src_lines(page_words, affines), want_source_balloon=True)
                 sfx_pages[k] = keep | source_balloon
+                # (the source's title logo kept as printed is no leftover line: a soft English
+                # logo over it, Ichi 107 p0, and the logo's own romanization stays)
+                for i, en, Wf, *_ in prep[k]:
+                    for _, printed in soft_logo_boxes(cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), en, Wf,
+                                                      words[i] if words else None, text_src):
+                        sfx_pages[k] = sfx_pages[k] | printed
             dn = donors.for_page(cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), k) if donors else None
             res, en_all, en_valid, full, lstats, sregions = transplant_page(
                 th_l, items, dbg, local=not a.no_local_align,
