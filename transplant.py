@@ -3318,6 +3318,8 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
     # (nor a read of part of it, boxed inside the full line: "Stadella" of "Tradução: Isabela
     # Stadella", "Locali" of "Localizado por: Comikey Media Inc."; on flat print a lone read is
     # otherwise taken for an effect and kept as printed, cutting a hole in the line's erase)
+    # Limit partial reads to prose lines. A quoted display word can also seed a paragraph
+    # ("JAM" read out of 'JAMBE"!!!' in a two-line attack name).
     lt_ = lambda t: re.sub(r"[^A-Z]", "", t.upper())
     on = lambda r, c: cv2.pointPolygonTest(cv2.boxPoints(r).astype(np.float32), c, False) >= 0
     def part_of(ln, o):
@@ -3329,7 +3331,8 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
         return area >= 0.8 * cv2.contourArea(box)
     for i, ln in enumerate(lines):
         if not para[i] and not ln["multi"] and len(lt_(ln["tok"])) >= 3 and any(
-                para[j] and j != i and (lt_(o["tok"]) == lt_(ln["tok"]) or part_of(ln, o))
+                para[j] and j != i
+                and (lt_(o["tok"]) == lt_(ln["tok"]) or (o["prose"] and part_of(ln, o)))
                 and (on(o["rect"], ln["rect"][0]) or on(ln["rect"], o["rect"][0])) for j, o in enumerate(lines)):
             para[i] = True
     # floating dialogue on art ("EM / KANAGAWA, / HÁ VÁRIAS"): a common word stacked with a
