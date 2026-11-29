@@ -5731,6 +5731,17 @@ LENS = Path(__file__).with_name("lens_scan.mjs")
 # no page twice (and gets the same lines: Lens itself varies a little between calls).
 # MT_LENS_CACHE= (empty) turns it off.
 PAGE_WORKERS = max(1, int(os.environ.get("MT_PAGE_WORKERS", 3)))  # pages composited at once (RAM: ~1-2 GB each)
+REFINE_WORKERS = max(1, int(os.environ.get("MT_REFINE_WORKERS", 4)))  # pages ECC-aligned at once (little RAM)
+
+
+def _pack_img(img):
+    """A finished page's arrays kept for the leftover pass, PNG-compressed (lossless): a long
+    chapter otherwise holds ~40 MB a page until the end."""
+    return cv2.imencode(".png", img, [cv2.IMWRITE_PNG_COMPRESSION, 1])[1]
+
+
+def _unpack_img(buf):
+    return cv2.imdecode(buf, cv2.IMREAD_UNCHANGED)
 LENS_CACHE = os.environ.get("MT_LENS_CACHE", str(Path.home() / ".cache" / "mangatransplant" / "lens"))
 
 
@@ -6164,7 +6175,7 @@ def verify_pages(files, min_box=TINY_BOX, latin=None, results=None):
             if latin is None and tiny_detection(b, min_box):
                 ignored += 1
                 continue
-            if img is not None and shared_art(img, *results[files[f]], b):
+            if img is not None and shared_art(img, *map(_unpack_img, results[files[f]]), b):
                 ignored += 1
                 continue
             remaining.append({"page": files[f], "text": b["text"], "x": int(b["x"]),
@@ -6267,7 +6278,8 @@ def main(argv=None):
     prep = {}  # th page index -> [(en index, en, Wf, Ws, S, a)]
     # ECC runs in OpenCV without the GIL: the pages are refined side by side
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=PAGE_WORKERS) as ex:
+    # (ECC holds little memory, so it gets more threads than the compositing below)
+    with ThreadPoolExecutor(max_workers=max(PAGE_WORKERS, REFINE_WORKERS)) as ex:
         refined = ex.map(lambda kv: [(i, en, *refine(th_feats[kv[0]].img, en, M)) for i, en, M in kv[1]],
                          list(by_th.items()))
         prep = dict(zip(by_th, refined))
@@ -6408,10 +6420,15 @@ def main(argv=None):
                 print(f"local align: page {k:03d}, max shift {shift:.1f} px, {ku}/{tt} tiles used")
             if sregions:
                 print(f"sr regions: page {k:03d}, {sregions[0]} of {sregions[1]} use the model")
-            results[k] = (en_all, en_valid)
-            del items
+            results[k] = (_pack_img(en_all), _pack_img(en_valid))
+            del items, en_all, en_valid
+            # the page's inputs are done with: only the English page indices are read later
+            prep[k] = [(i, None, None, None, None, None) for i, *_ in prep[k]]
+            if k in sfx_pages:  # read later only at box centres
+                sfx_pages[k] = (np.packbits(sfx_pages[k], axis=1), sfx_pages[k].shape)
         else:
             res = th_l
+        th_feats[k].img = None  # (`th` above keeps it for the black-clip count)
         if B > 0:
             g = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY)
             outside = full == 0 if full is not None else np.ones(g.shape, bool)
@@ -6451,12 +6468,15 @@ def main(argv=None):
         if latin is not None:
             for f in residue:
                 img = cv2.imread(f)
-                residue[f] = [b for b in residue[f] if not shared_art(img, *results[files[f]], b)]
+                res_k = tuple(map(_unpack_img, results[files[f]]))
+                residue[f] = [b for b in residue[f] if not shared_art(img, *res_k, b)]
         for f, boxes in residue.items():
             sk = sfx_pages.get(files[f])
             if sk is not None:
-                boxes = [b for b in boxes if not sk[min(int(b["y"] + b["h"] / 2), sk.shape[0] - 1),
-                                                    min(int(b["x"] + b["w"] / 2), sk.shape[1] - 1)]]
+                bits, (sh, sw) = sk
+                at = lambda y, x: (bits[y, x >> 3] >> (7 - (x & 7))) & 1
+                boxes = [b for b in boxes if not at(min(int(b["y"] + b["h"] / 2), sh - 1),
+                                                    min(int(b["x"] + b["w"] / 2), sw - 1))]
             ef = end_fill.get(files[f], [])
             boxes = [b for b in boxes if not any(x0 <= b["x"] + b["w"] / 2 < x1 and y0 <= b["y"] + b["h"] / 2 < y1
                                                  for x0, y0, x1, y1 in ef)]
@@ -6465,7 +6485,7 @@ def main(argv=None):
                 print(f"page {k:03d}: patching {len(boxes)} leftover source line(s): "
                       + ", ".join(b["text"][:20] for b in boxes))
                 img = cv2.imread(f)
-                patch_residue(img, *results[k], boxes)
+                patch_residue(img, *map(_unpack_img, results[k]), boxes)
                 cv2.imwrite(f, img)
         if a.verify:
             remaining, ignored = verify_pages(files, latin=latin, results=results)
