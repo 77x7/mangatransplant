@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import warnings
@@ -223,6 +224,44 @@ def pair_pages(en_feats, th_feats, min_inliers=40):
     return pairs
 
 
+# Alignment cache: page matching (SIFT, RANSAC) and ECC refinement give the same answer for the same pixels,
+# so a re-render of a chapter (a fix check, a second batch pass) reuses them; about half of a render's time.
+# MT_ALIGN_CACHE= (empty) turns it off.
+ALIGN_CACHE = os.environ.get("MT_ALIGN_CACHE", str(Path.home() / ".cache" / "mangatransplant" / "align"))
+
+
+def _align_key(tag, *parts):
+    if not ALIGN_CACHE:
+        return None
+    h = hashlib.sha1(tag.encode())
+    for x in parts:
+        h.update(x.tobytes() if isinstance(x, np.ndarray) else str(x).encode())
+        h.update(str(getattr(x, "shape", "")).encode())
+    return h.hexdigest()
+
+
+def _align_get(key):
+    if key is None:
+        return None
+    try:
+        return json.loads((Path(ALIGN_CACHE) / key[:2] / f"{key}.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _align_put(key, value):
+    if key is None:
+        return
+    d = Path(ALIGN_CACHE) / key[:2]
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / f"{key}.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_text(json.dumps(value))
+        tmp.replace(d / f"{key}.json")
+    except OSError:
+        pass
+
+
 def refine(th, en, M):
     """ECC-refine the EN->TH transform at EN resolution.
 
@@ -232,12 +271,18 @@ def refine(th, en, M):
     a = cv2.resize(cv2.cvtColor(th, cv2.COLOR_BGR2GRAY), None, fx=S, fy=S, interpolation=cv2.INTER_AREA)
     b = cv2.cvtColor(en, cv2.COLOR_BGR2GRAY)
     W = cv2.invertAffineTransform(np.float32(M) * np.float32(S)).astype(np.float32)
-    try:
-        _, W = cv2.findTransformECC(cv2.GaussianBlur(a, (5, 5), 0).astype(np.float32),
-                                    cv2.GaussianBlur(b, (5, 5), 0).astype(np.float32), W, cv2.MOTION_AFFINE,
-                                    (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 200, 1e-7), None, 5)
-    except cv2.error:
-        pass  # keep feature-based estimate
+    key = _align_key("refine1", th, en, np.float32(M))
+    hit = _align_get(key)
+    if hit is not None:
+        W = np.float32(hit["W"])
+    else:
+        try:
+            _, W = cv2.findTransformECC(cv2.GaussianBlur(a, (5, 5), 0).astype(np.float32),
+                                        cv2.GaussianBlur(b, (5, 5), 0).astype(np.float32), W, cv2.MOTION_AFFINE,
+                                        (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 200, 1e-7), None, 5)
+        except cv2.error:
+            pass  # keep feature-based estimate
+        _align_put(key, {"W": W.tolist()})
     Wf = W.copy()
     Wf[:, :2] *= S
     return Wf, W, S, a
@@ -1525,9 +1570,16 @@ class Donors:
 
     def for_page(self, src_g, k):
         H, W = src_g.shape
-        ks, ds = self.sift.detectAndCompute(cv2.resize(src_g, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA), None)
-        if ds is None:
-            return []
+        lock, sift_src = threading.Lock(), []
+
+        def src_feat():  # the source page's features, computed once and only on a cache miss
+            with lock:
+                if not sift_src:
+                    sift_src.append(self.sift.detectAndCompute(
+                        cv2.resize(src_g, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA), None))
+            return sift_src[0]
+
+        src_key = hashlib.sha1(src_g.tobytes()).hexdigest()
 
         def one(e):
             pages, sh = self.eds[e], self.sharp[e]
@@ -1536,47 +1588,72 @@ class Donors:
                 # a softer print than the source is only a voter (see donor_usable); with three
                 # sharp editions those vote among themselves, so it is not aligned at all
                 return None
-            bf = cv2.BFMatcher()
-            best = None
-            for i in sorted(range(len(pages)), key=lambda i: abs(i - k))[:6]:
-                kd, dd = self._feat(pages[i])
-                if dd is None:
-                    continue
-                m = [a for a, b in bf.knnMatch(dd, ds, k=2) if a.distance < 0.75 * b.distance]
-                if len(m) < 30:
-                    continue
-                p = np.float32([kd[a.queryIdx].pt for a in m]) * 2
-                q = np.float32([ks[a.trainIdx].pt for a in m]) * 2
-                Hm, inl = cv2.findHomography(p, q, cv2.RANSAC, 3.0)
-                if Hm is not None and (best is None or inl.sum() > best[2]):
-                    best = (pages[i], Hm, int(inl.sum()))
-                if best is not None and best[2] > 400:
-                    break
-            if best is None or best[2] < 60:
-                return None
+            # a known-soft edition only votes (3 px blur): ECC at half resolution is enough for it
+            f = 0.5 if len(sh) >= 2 and max(sh) < DN_SHARP - 0.03 else 1.0
+            near = sorted(range(len(pages)), key=lambda i: abs(i - k))[:6]
+            key = _align_key("donor1", src_key, f, *[f"{pages[i]}:{os.path.getsize(pages[i])}" for i in near])
+            hit = _align_get(key)
+            if hit is not None:
+                if hit.get("none"):
+                    return None
+                best = (Path(hit["page"]), np.float64(hit["H"]))
+                warp = np.float32(hit["warp"]) if hit["warp"] is not None else None
+            else:
+                ks, ds = src_feat()
+                if ds is None:
+                    return None
+                bf = cv2.BFMatcher()
+                best = None
+                for i in near:
+                    kd, dd = self._feat(pages[i])
+                    if dd is None:
+                        continue
+                    m = [a for a, b in bf.knnMatch(dd, ds, k=2) if a.distance < 0.75 * b.distance]
+                    if len(m) < 30:
+                        continue
+                    p = np.float32([kd[a.queryIdx].pt for a in m]) * 2
+                    q = np.float32([ks[a.trainIdx].pt for a in m]) * 2
+                    Hm, inl = cv2.findHomography(p, q, cv2.RANSAC, 3.0)
+                    if Hm is not None and (best is None or inl.sum() > best[2]):
+                        best = (pages[i], Hm, int(inl.sum()))
+                    if best is not None and best[2] > 400:
+                        break
+                if best is None or best[2] < 60:
+                    _align_put(key, {"none": True})
+                    return None
+                warp = "todo"
             don = cv2.imread(str(best[0]), cv2.IMREAD_GRAYSCALE)
             w = cv2.warpPerspective(don, best[1], (W, H), flags=cv2.INTER_CUBIC, borderValue=0)
             valid = cv2.warpPerspective(np.ones_like(don), best[1], (W, H), flags=cv2.INTER_NEAREST) > 0
-            # a known-soft edition only votes (3 px blur): ECC at half resolution is enough for it
-            f = 0.5 if len(sh) >= 2 and max(sh) < DN_SHARP - 0.03 else 1.0
-            try:
-                warp = np.eye(3, dtype=np.float32)
-                rs = (lambda a: cv2.resize(a, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)) if f < 1 else (lambda a: a)
-                _, warp = cv2.findTransformECC(rs(cv2.GaussianBlur(src_g, (0, 0), 2)).astype(np.float32),
-                                               rs(cv2.GaussianBlur(w, (0, 0), 2)).astype(np.float32), warp,
-                                               cv2.MOTION_HOMOGRAPHY,
-                                               (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-5),
-                                               rs(valid.astype(np.uint8)), 5)
-                if f < 1:
-                    S_ = np.diag([f, f, 1]).astype(np.float32)
-                    warp = np.linalg.inv(S_) @ warp @ S_
+            if isinstance(warp, str):
+                try:
+                    warp = np.eye(3, dtype=np.float32)
+                    rs = (lambda a: cv2.resize(a, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)) if f < 1 else (lambda a: a)
+                    _, warp = cv2.findTransformECC(rs(cv2.GaussianBlur(src_g, (0, 0), 2)).astype(np.float32),
+                                                   rs(cv2.GaussianBlur(w, (0, 0), 2)).astype(np.float32), warp,
+                                                   cv2.MOTION_HOMOGRAPHY,
+                                                   (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-5),
+                                                   rs(valid.astype(np.uint8)), 5)
+                    if f < 1:
+                        S_ = np.diag([f, f, 1]).astype(np.float32)
+                        warp = np.linalg.inv(S_) @ warp @ S_
+                except cv2.error:
+                    warp = None
+                _align_put(key, {"page": str(best[0]), "H": np.asarray(best[1]).tolist(),
+                                 "warp": None if warp is None else np.asarray(warp).tolist()})
+            if warp is not None:
                 w = cv2.warpPerspective(w, warp, (W, H), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP, borderValue=0)
                 valid = cv2.warpPerspective(valid.astype(np.uint8), warp, (W, H),
                                             flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
-            except cv2.error:
-                pass
             valid = cv2.erode(valid.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
-            q = donor_quality(donor_tone(w, src_g.astype(np.float32), valid), src_g.astype(np.float32), valid)[0]
+            # (the sharpness measure is as deterministic as the alignment: cached with it)
+            q = hit.get("q") if hit is not None else None
+            if q is None:
+                q = donor_quality(donor_tone(w, src_g.astype(np.float32), valid), src_g.astype(np.float32), valid)[0]
+                cur = _align_get(key)
+                if cur is not None and not cur.get("none"):
+                    cur["q"] = float(q)
+                    _align_put(key, cur)
             if q > 0:
                 sh.append(q)
             return w, valid
@@ -3397,7 +3474,17 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
     tall = 1.6 * float(np.median(hs)) if hs else 0.018 * H
     # a word repeated down its own column is a laugh or cry ("WA / HA / HA / HA" on OP 1198 p4),
     # never a paragraph's line, even beside one
+    # (a pure function of the page's lines, asked ~n^3 times by grow() below: memoized)
+    letters = {id(o): re.sub(r"[^A-Z]", "", o["tok"].upper()) for o in lines}
+    laugh_memo = {}
+
     def laugh(ln, top=True):
+        k = (id(ln), top)
+        if k not in laugh_memo:
+            laugh_memo[k] = _laugh(ln, top)
+        return laugh_memo[k]
+
+    def _laugh(ln, top):
         hl = min(ln["w"], ln["h"])
         cx, cy = ln["x"] + ln["w"] / 2, ln["y"] + ln["h"] / 2
         # (and the word it starts with, "WA" over the "HA"s)
@@ -3407,7 +3494,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
                 for o in lines):
             return True
         return not ln["multi"] and any(
-            o is not ln and re.sub(r"[^A-Z]", "", o["tok"].upper()) == re.sub(r"[^A-Z]", "", ln["tok"].upper())
+            o is not ln and letters[id(o)] == letters[id(ln)]
             and 0.5 * hl < abs(o["y"] + o["h"] / 2 - cy) < 5 * hl and abs(o["x"] + o["w"] / 2 - cx) < 3 * hl
             for o in lines)
     # paragraphs: a one-word line next to a multi-word or common-word line belongs to it
