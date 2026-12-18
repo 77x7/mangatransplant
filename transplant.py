@@ -4287,6 +4287,7 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
     for i, w in enumerate(pl):
         groups.setdefault(root(i), []).append(w)
     en_sfx_labels.groups = list(groups.values())  # (diagnostics)
+    source_owner = set()
     # a label repeats for a repeated effect (ドン ドン / "DOOM"): a stacked word spelt like a lone
     # label on the page is a label too, stacked only on a misread of the art ("DOOM A" / "AN")
     lone_w = {_label_tok(w["text"]).upper() for w in _en_lone(en_words)}
@@ -4315,6 +4316,36 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
             and not re.search(r"[.,?;:]\s*$", t)
     noise = lambda t: len(re.sub(r"[^A-Za-z]", "", t)) <= 2
 
+    # A source effect can contain a short English label while the rest of the English
+    # OCR group is ordinary speech (the Portuguese ``ZUN SHAKA!`` beside English
+    # ``SHAKA, HEY / YOYO!``).  Give that attached OCR group to the source owner.
+    # Use the source keep margin rather than only ``core`` because the two editions can
+    # put the repeated source rows a few pixels apart.
+    def source_subword(w):
+        tok = re.sub(r"[^A-Z]", "", w["text"].upper())
+        if len(tok) < 3 or " " in w["text"] or not src_words:
+            return False
+        poly = lbox(w)
+        for b in src_words:
+            src = re.sub(r"[^A-Z]", "", b["text"].upper())
+            parts = re.findall(r"[A-Z]+", b["text"].upper())
+            if tok == src or tok not in src or len(parts) < 2 or any(p in _COMMON or p == "HEY" for p in parts):
+                continue
+            source_poly = cv2.boxPoints(((b["x"] + b["w"] / 2,
+                                          b["y"] + b["h"] / 2),
+                                         (b["w"], b["h"]),
+                                         float(np.degrees(b.get("r", 0))))).astype(np.float32)
+            if cv2.intersectConvexConvex(poly.astype(np.float32), source_poly)[0] <= 0:
+                continue
+            x0, y0 = np.maximum(poly.min(axis=0), 0)
+            x1, y1 = np.minimum(poly.max(axis=0) + 1, (W, H))
+            local = np.zeros((int(y1 - y0), int(x1 - x0)), np.uint8)
+            cv2.fillPoly(local, [poly - (x0, y0)], 1)
+            sl = np.s_[int(y0):int(y1), int(x0):int(x1)]
+            if (keep[sl] & (local > 0)).any() or (core is not None and (core[sl] & (local > 0)).any()):
+                return True
+        return False
+
     def in_paired(w):
         cx, cy = inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
         return any(x0 - 0.5 * w["h"] * sc <= cx <= x1 + 0.5 * w["h"] * sc
@@ -4322,16 +4353,24 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
                    for x0, y0, x1, y1 in paired)
 
     for ws_ in groups.values():
+        source_words = [w for w in ws_ if source_subword(w)]
+        if source_words:
+            source_owner.update(id(w) for w in ws_)
         # (a stack of labels, "DOOM" / "DOOM" by a column of ドン, or a label over a misread of
         # the art, is no paragraph)
-        if all(label_ish(w) or noise(w["text"]) for w in ws_) and any(label_ish(w) for w in ws_):
+        if all(label_ish(w) or noise(w["text"]) for w in ws_ if id(w) not in source_owner) and \
+                any(label_ish(w) for w in ws_ if id(w) not in source_owner):
             continue
         # (nor is a label the source letters a label of its own, two rows by the same kana)
-        if all(in_paired(w) for w in ws_):
+        if all(in_paired(w) for w in ws_ if id(w) not in source_owner):
             continue
         m_ = np.zeros((H, W), np.uint8)
         for w in ws_:
+            if id(w) in source_owner:
+                continue
             cv2.fillPoly(m_, [lbox(w)], 1)
+        if not m_.any():
+            continue
         # a paragraph is protected whole or not at all: one that covers a kept effect's own letters
         # is the English for a bubble the source keeps ("UKYA KYA KYA!!" / "OOK! ACK ACK"), so it goes
         if core is not None and (core & (m_ > 0)).any():
@@ -4376,7 +4415,8 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
                         for b in (src_words or []))
             if held or piece:
                 stop = None
-        if not forced and (not tok or (" " in tok and not label_ish(w)) or tok.upper() in _COMMON or stop):
+        if id(w) not in source_owner and not forced and \
+                (not tok or (" " in tok and not label_ish(w)) or tok.upper() in _COMMON or stop):
             if tok:  # English dialogue: whatever touches it is pasted as usual
                 dia.append(w)
                 cv2.fillPoly(en_text, [cv2.boxPoints(((cx, cy), (w["w"] * sc, w["h"] * sc),
@@ -4388,7 +4428,8 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
                       and 0.5 * w["h"] < abs((o["y"] + o["h"] / 2) - (w["y"] + w["h"] / 2)) < 2.6 * w["h"]
                       and min(o["x"] + o["w"], w["x"] + w["w"]) - max(o["x"], w["x"]) > 0.3 * min(o["w"], w["w"])
                       for o in en_words)
-        if not forced and (len(tok) < 2 or (stacked and not label_ish(w))):
+        if id(w) not in source_owner and not forced and \
+                (len(tok) < 2 or (stacked and not label_ish(w) and not source_subword(w))):
             dia.append(w)
             # a paragraph's line Lens boxed too tall, run on into a label beside it ("REGEN-" read
             # with "BLUB"), stacked on a kept paragraph's line: it is still the paragraph's
@@ -4417,7 +4458,8 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
     # (a read of the same word, "ONK" of "GTONK", is that label read again, not a dialogue line)
     cands = [c for c in cands
              if not any(inbox(o, c[2][0]["x"] + c[2][0]["w"] / 2, c[2][0]["y"] + c[2][0]["h"] / 2)
-                        and not any(_piece(o["text"], w["text"]) for w in c[2]) for o in dia)]
+                        and not any(_piece(o["text"], w["text"]) for w in c[2])
+                        and not any(id(w) in source_owner for w in c[2]) for o in dia)]
     erase = np.zeros((H, W), np.uint8)
     erased_words = set()
     if not cands:
@@ -4540,7 +4582,8 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
                     m = max(4, int(0.6 * min(b["w"], b["h"])))
                     cv2.fillPoly(out, [cv2.boxPoints(((b["x"] + b["w"] / 2, b["y"] + b["h"] / 2), (b["w"] + 2 * m, b["h"] + 2 * m),
                                                       float(np.degrees(b.get("r", 0))))).astype(np.int32)], 1)
-        elif on and not relocated and min(max(b["h"], w["h"] * sc) / min(b["h"], w["h"] * sc) for b in on for w in ws) < 1.5:
+        elif on and not relocated and not any(id(w) in source_owner for w in ws) \
+                and min(max(b["h"], w["h"] * sc) / min(b["h"], w["h"] * sc) for b in on for w in ws) < 1.5:
             # source dialogue of the same size under it ("ESSA NÃO!!" / "DAMN!"): the English
             # line is that bubble's translation, not a label
             for w in ws:
@@ -4554,7 +4597,8 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
                        for b in kept_src for w in ws)
         for w in ws:
             paired_w = in_paired(w)
-            g = (0.4 if same_src or relocated or paired_w else 1.0) * w["h"] * sc
+            owner = any(id(w_) in source_owner for w_ in ws)
+            g = (1.5 if owner else 0.4 if same_src or relocated or paired_w else 1.0) * w["h"] * sc
             box = [cv2.boxPoints(((cx, cy), (w["w"] * sc + 2 * g, w["h"] * sc + 2 * g),
                                   float(np.degrees(w.get("r", 0))))).astype(np.int32)]
             # a label lettered over the source's own dialogue (a credit line): the source text
@@ -5660,6 +5704,10 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             en_ln = sfx_english_line_mask([w for w in en_words or [] if id(w) not in erased_words], Wf, k_j)
             dropped = (original_mask > 127) & (mask <= 127) & en_ln
             jp |= e_j
+            # A donor label over source lettering has no eligible English pixels left to
+            # paste. Clear its mask as well as its guide, otherwise the donor's white edge
+            # can bleed back over the restored source line.
+            mask[e_j] = 0
             mask, unread_exterior = unread_sfx(mask, th, en, Wf, en_words, sfx_t, source_balloon)
             source_art |= unread_exterior
             mask = unlettered_effect(mask, th, en, Wf, en_words, sfx_t)
@@ -5943,6 +5991,11 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             # behind. Paste the aligned English guide across the classified
             # source text so the paragraph is replaced as one unit.
             out[sfx_t > 0] = en_c[sfx_t > 0]
+            # A kept source label can overlap a donor label that was removed from the
+            # English guide. Restore the source pixels in that narrow overlap so the
+            # ownership decision does not leave a pale inpainted patch.
+            if e_j is not None and e_j.any():
+                out[e_j] = source[e_j]
         if compose == "synth" and SY_RESTYLE and donors and src_rects and words and words[j]:
             eligible = np.where(~(kept | speech), mask, 0) if sfx_k is not None else mask
             rebuild_display_lines(out, source, en_c, eligible, src_rects,
