@@ -4063,6 +4063,15 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, k
     for i in translated:
         flags[i] = (False, flags[i][1])
         dialogue[i] = True
+        # OCR boxes are tight around brush lettering. Give translated source
+        # lines their full erase margin so outer strokes cannot survive the
+        # English replacement.
+        ln = lines[i]
+        m = max(2, flags[i][1])
+        cv2.fillPoly(text, [cv2.boxPoints((ln["rect"][0],
+                                           (ln["rect"][1][0] + 2 * m,
+                                            ln["rect"][1][1] + 2 * m),
+                                           ln["rect"][2])).astype(np.int32)], 1)
         if os.environ.get("MT_DBG"):
             print("translated speech:", repr(lines[i]["text"]), flush=True)
     for label, candidates in balloons.items():
