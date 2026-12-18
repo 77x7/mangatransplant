@@ -5959,7 +5959,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             mask = fixed
         if compose == "synth":
             restore_straight_rules(out, source, g_, mask)
-            protected = (sfx_c | source_art | source_balloon | e_j | gone) if sfx_k is not None else None
+            protected = (sfx_c | sfx_t | source_art | source_balloon | e_j | gone) if sfx_k is not None else None
             punctuation_rects = word_boxes_small([w for w in words[j] or [] if LATIN.search(w["text"])],
                                                   Ws, field) if words else []
             # Use the guide from before effect erasure (the caption ending in a separate "!!").
