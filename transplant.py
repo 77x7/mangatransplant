@@ -3586,7 +3586,9 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, k
     caption = np.zeros_like(core) if want_caption else None
 
     def result():
-        masks = ((keep > 0) & (text == 0), text > 0, (core > 0) & (text == 0))
+        # A duplicate OCR read can classify a second read of a kept source effect as
+        # dialogue. The effect's own core remains authoritative in that overlap.
+        masks = ((keep > 0) & ((text == 0) | (core > 0)), text > 0, (core > 0) & ((text == 0) | (core > 0)))
         if want_speech:
             masks += (speech > 0,)
         if want_source_balloon:
@@ -4495,6 +4497,20 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
 
     kept_src = [b for b in (src_words or []) if source_component(b)]
     lettered_components = {source_component(b) for b in kept_src}
+    def source_owner_neighbor(i):
+        """A vowel-free OCR fragment can be a kana misread beside source-owned lettering."""
+        token = re.sub(r"[^A-Z]", "", cands[i][2][0]["text"].upper())
+        if len(token) < 3 or re.search(r"[AEIOU]", token):
+            return None
+        cx, cy, ws = cands[i]
+        reach = max(1.5 * ws[0]["h"] * sc, 12.0)
+        matches = []
+        for b in kept_src:
+            x0, y0 = b["x"] - reach, b["y"] - reach
+            x1, y1 = b["x"] + b["w"] + reach, b["y"] + b["h"] + reach
+            if x0 <= cx <= x1 and y0 <= cy <= y1:
+                matches.append(b)
+        return max(matches, key=lambda b: b["w"] * b["h"], default=None)
     for i in range(len(cands)):
         if i not in take and any(_same_word(b["text"], cands[i][2][0]["text"]) for b in kept_src):
             take.add(i)
@@ -4565,6 +4581,19 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
 
     for i in sorted(take):
         cx, cy, ws = cands[i]
+        source_owner_line = source_owner_neighbor(i)
+        if source_owner_line is not None:
+            # Keep the complete source line. Its OCR box can be much taller than the
+            # short donor fragment that Lens read beside it.
+            b = source_owner_line
+            m = max(4, int(0.15 * min(b["w"], b["h"])))
+            cv2.fillPoly(erase, [cv2.boxPoints(((b["x"] + b["w"] / 2, b["y"] + b["h"] / 2),
+                                               (b["w"] + 2 * m, b["h"] + 2 * m),
+                                               float(np.degrees(b.get("r", 0))))).astype(np.int32)], 1)
+            erased_words.update(id(w) for w in ws)
+            if os.environ.get("MT_DBG"):
+                print("source-owned fragment:", repr(ws[0]["text"]), "over", repr(b["text"]), flush=True)
+            continue
         on = [b for b in (src_words or []) if text[int(cy), int(cx)] and cv2.pointPolygonTest(
             cv2.boxPoints(((b["x"] + b["w"] / 2, b["y"] + b["h"] / 2), (b["w"] + 8, b["h"] + 8),
                            float(np.degrees(b.get("r", 0))))).astype(np.float32), (float(cx), float(cy)), False) >= 0]
