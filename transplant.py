@@ -3281,9 +3281,11 @@ def kana_clusters(th_gray, en_src, src_words, en_boxes):
                 continue
             if not (0.15 <= w / h <= 6.0 and 0.12 <= a / (w * h) <= 0.85):
                 continue
-            comp = (lab == i).astype(np.uint8)
+            # Only this stroke and its four-pixel ring can contribute.
+            sl = np.s_[max(0, y-4):y+h+4, max(0, x-4):x+w+4]
+            comp = (lab[sl] == i).astype(np.uint8)
             ring = (cv2.dilate(comp, np.ones((9, 9), np.uint8)) > 0) & (comp == 0)
-            if ring.sum() and blur[ring].mean() < 130:
+            if ring.sum() and blur[sl][ring].mean() < 130:
                 continue
             glyph.append((float(x), float(y), float(w), float(h), int(a)))
     par = list(range(len(glyph)))
@@ -3359,6 +3361,137 @@ def en_src_lines(words, Wfs):
     return out
 
 
+def _redrawn_effects(gray, english, lines, para, surround, boxes, kana_boxes):
+    """Source signs over English kana and small labels on opposite sides of a drawn effect."""
+    if english is None:
+        return
+    labels = [(x, y, w, h, t) for x, y, w, h, t in boxes or ()
+              if re.fullmatch(r"[A-Z]{3,9}", t) and t not in _COMMON]
+    for i, ln in enumerate(lines):
+        if para[i] or ln["stop"] or ln["prose"] or not ln["tok"].isupper():
+            continue
+        (x, y), (w, h), angle = ln["rect"]
+        if w < h or h < 8:
+            continue
+        # Lens sometimes reads the Japanese sign itself (BANCO TATSUKI).
+        # Only use it as evidence when it occupies the source lettering's row.
+        japanese = any(abs(ex-x) < w/2 and abs(ey-y) < h/2 and ew > .35*w and .5*h < eh < 2*h
+                       for ex, ey, ew, eh, _ in kana_boxes)
+        if any(abs(ex-x) < w/2 and abs(ey-y) < h/2 and len(_label_tok(t)) >= 2
+               for ex, ey, _, _, t in boxes or ()):
+            continue
+        if japanese:
+            yield i, None
+        if not _pt_label(ln["text"]):
+            continue
+        for ex, ey, ew, eh, t in labels:
+            d = np.hypot(ex-x, ey-y)
+            if not (.45*h < d < 5*h and .35*h < eh < h and .45*w < ew < 1.8*w):
+                continue
+            # Labels inside a paragraph are speech, even when OCR reads one word per line.
+            if any(abs(ox-ex) < ew/2 and .5*eh < abs(oy-ey) < 2*eh and ot != t
+                   and len(_label_tok(ot)) > 1 for ox, oy, _, _, ot in boxes):
+                continue
+            sl = np.s_[max(0, int(y-h/2)):int(y+h/2), max(0, int(x-w/2)):int(x+w/2)]
+            ink = english[sl]
+            if not ink.size:
+                continue
+            # Outlined print on solid black (ZUP) or a tilted replacement for
+            # unread kana just above the smaller English label (ESPETA).
+            dark = d < 2*h and (ink < 40).mean() > .95 and (gray[sl] > 180).mean() > .1
+            tilted = 8 < abs(angle) < 40 and eh < .7*h
+            strokes = tilted and abs(x-ex) < .5*w and .8*h < ey-y < 1.6*h and (ink < 145).mean() > .04
+            # A large shared impact stroke between two distant labels (FDUM / THUD).
+            impact = False
+            if tilted and not surround[i] and 3*h < d and (ink > 200).mean() > .75:
+                x0, y0 = max(0, int(min(x, ex)-h)), max(0, int(min(y, ey)-h))
+                area = np.s_[y0:int(max(y, ey)+h), x0:int(max(x, ex)+h)]
+                shared = ((gray[area] < 80) & (english[area] < 100)).astype(np.uint8)
+                shared = cv2.morphologyEx(shared, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+                for bx, by, bw, bh, size in cv2.connectedComponentsWithStats(shared)[2][1:]:
+                    if size > h*h and bh > 2*h and all(
+                            np.hypot(max(0, bx+x0-u, u-bx-x0-bw), max(0, by+y0-v, v-by-y0-bh)) < 2*h
+                            for u, v in ((x, y), (ex, ey))):
+                        impact = True
+                        break
+            if (japanese and d < 3*h) or dark or strokes or impact:
+                yield i, (ex-ew/2, ey-eh/2, ex+ew/2, ey+eh/2)
+
+
+def _shared_chant(lines, boxes):
+    """A repeated refrain can wrap differently (ZUN SHAKA! twice, then HEY, YO YO!)."""
+    chant = set()
+    for i, ln in enumerate(lines):
+        parts = ln["tok"].upper().split()
+        if len(parts) != 2 or any(p in _COMMON for p in parts) or not ln["text"].endswith("!"):
+            continue
+        (x, y), (w, h), _ = ln["rect"]
+        if not any(o["tok"] == ln["tok"] and .6 * h < o["y"] - ln["y"] < 1.5 * h
+                   and abs(o["x"] - ln["x"]) < h for o in lines):
+            continue
+        rows = [(ey, re.sub("[^A-Z]", "", t.upper())) for ex, ey, ew, eh, t in boxes or ()
+                if abs(ex - x) < w / 2 and -.5 * h < ey - y < 2.6 * h]
+        # Require two distinct rows, not two OCR reads from overlapping tiles.
+        ys = [ey for ey, t in rows if t.startswith(parts[1])]
+        if not ys or max(ys) - min(ys) < .5 * h:
+            continue
+        for j, o in enumerate(lines):
+            ox, oy = o["rect"][0]
+            if abs(ox - x) > w / 2 or not -.4 * h < oy - y < 2.6 * h:
+                continue
+            tail = re.sub("[^A-Z]", "", o["tok"].upper())
+            if o["tok"] == ln["tok"] or (len(tail) >= 5 and any(
+                    (a + b).endswith(tail) for ay, a in rows for by, b in rows if by > ay + .4 * h)):
+                chant.add(j)
+    return chant
+
+
+def _overlapping_speech(lines, flags, boxes, para, matched, surround):
+    """English prose can cross a source display line even where there is no balloon."""
+    spoken = []
+    for x, y, w, h, text in boxes or ():
+        tokens = re.findall(r"[A-Z]+(?:['’][A-Z]+)*", text.upper())
+        if not tokens or _kana_misread(text) or _repeated_sfx(text):
+            continue
+        # A lone sound (THUD!, COUGH, SIGH...) is still a label. Short replies
+        # can be a complete balloon even with only an exclamation mark.
+        reply = tokens[0] in {"HEY", "WAIT", "YES", "STOP", "WHAT", "WHY", "RIGHT", "OKAY"}
+        if len(tokens) == 1 and not reply and not re.search(r"[?,]|(?<!\.)\.\s*$", text):
+            continue
+        spoken.append((x, y, w, h, tokens, reply))
+
+    translated = set()
+    for i, (ln, (keep, _)) in enumerate(zip(lines, flags)):
+        if not keep or _only_name(ln["text"]) or ln["chant"] or ln["repeats"]:
+            continue
+        (x, y), (w, h), angle = ln["rect"]
+        if abs(angle) > 30:
+            continue
+        for ex, ey, ew, eh, tokens, reply in spoken:
+            dx, dy = abs(ex - x), abs(ey - y)
+            if dx > (w + ew + eh) / 2 or dy > 2.5 * max(h, eh):
+                continue
+            # A matched word in a longer English sentence (is Cathy, Like
+            # Stardust) belongs with its paragraph, even if the rows moved.
+            embedded = i in matched and para[i] and len(tokens) > 1 and ln["tok"].upper() in tokens
+            if i in matched and not embedded:
+                continue
+            if not (embedded or reply or para[i] or ln["prose"] or surround[i]):
+                continue
+            if not embedded and not reply and len(tokens) < 2 and not ln["prose"]:
+                continue
+            overlap = min(w, ew, (w + ew) / 2 - dx) * max(0, min(h, eh, (h + eh) / 2 - dy))
+            if (overlap >= .30 * min(w * h, ew * eh) or (dx <= (ew + eh) / 2 and dy <= eh)
+                    or (embedded and dx < ew / 2)
+                    or (surround[i] and len(tokens) > 1 and dx < eh and dy < 1.8 * h)):
+                translated.add(i)
+                break
+    # Both rows of a repeated aside must go together (Cof / Cof beside TODAY OFF).
+    return translated | {i for i, ln in enumerate(lines) if flags[i][0] and surround[i] and any(
+        ln["tok"] == lines[j]["tok"] and np.hypot(*np.subtract(ln["rect"][0], lines[j]["rect"][0]))
+        < 1.6 * ln["h"] for j in translated)}
+
+
 def _translated_speech(lines, flags, paper_labels, english, labels, shapes):
     """Source lines mistaken for effects on paper that the English edition letters as speech."""
     H, W = labels.shape
@@ -3413,7 +3546,7 @@ def _translated_speech(lines, flags, paper_labels, english, labels, shapes):
     return translated
 
 
-def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
+def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, kana_boxes=(),
              en_boxes=None, en_src=None, want_speech=False, want_source_balloon=False,
              want_repeated_labels=False, want_caption=False, want_paired=False):
     """Full-res mask of the source edition's own translated sound effects (MT_KEEP_SFX=1).
@@ -3915,6 +4048,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
             and not ln["stop"] and "," not in ln["text"]
         dialogue.append((common or ((ordinary or prose) and not (rhythm or ln["repeats"]))) and not _only_name(ln["text"]))
     translated = _translated_speech(lines, flags, paper_labels, en_lines, plab, pst)
+    translated |= _overlapping_speech(lines, flags, en_boxes, para, matched, surround)
     for i in translated:
         flags[i] = (False, flags[i][1])
         dialogue[i] = True
@@ -4019,6 +4153,14 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *,
                and np.hypot(*(np.subtract(ln["rect"][0], o["rect"][0]))) < 0.25 * ln["h"]
                for o in outside):
             flags[i] = (True, flags[i][1])
+    for i in _shared_chant(lines, en_boxes):
+        flags[i] = (True, flags[i][1])
+        big_[i] = False
+    for i, label in _redrawn_effects(th_gray, en_src, lines, para, surround, en_boxes, kana_boxes):
+        if i not in translated:
+            flags[i] = (True, flags[i][1])
+            if label is not None:
+                paired.append(label)
     # a spaced line Lens read only in part ("A HI" of "A  A  A  A  A  H!"): the kept box runs on
     # along its row over ink glyphs of the same height, one letter gap at a time
     glyphs = None
@@ -4753,6 +4895,28 @@ def soft_logo_parts(mask, th, en, Wf, en_words, text):
     return (keep[lab] & (mask > 127)) if keep.any() else None
 
 
+def _drawn_labels(words):
+    """Tilted labels Lens splits across the drawing or reads with a piece of the kana."""
+    tilted = [w for w in words if abs(np.sin(w.get("r", 0))) > .25]
+    for w in tilted:
+        tok = _label_tok(w["text"])
+        if not tok or " " in tok:
+            continue
+        # Two fragmentary reads of a steep label ending in dots (#GH... / aH...).
+        if len(tok) <= 2 and w["text"].endswith("...") and abs(np.sin(w["r"])) > .6:
+            if any(o is not w and o["text"].endswith("...") and len(_label_tok(o["text"])) <= 2
+                   and abs(o["r"] - w["r"]) < .3 and abs(o["x"] - w["x"]) < max(o["w"], w["w"])
+                   and abs(o["y"] - w["y"]) < 1.5 * max(o["h"], w["h"]) for o in tilted):
+                yield w
+        # A small annotation printed repeatedly along a row of drawn effects
+        # (OLD / GUYYY!!). Duplicate reads of one balloon do not count.
+        if tok.isupper() and len(tok) >= 3 and tok not in _COMMON:
+            peers = sorted(o["x"] for o in tilted if o["text"] == w["text"]
+                           and abs(w["y"] - o["y"]) < 2 * w["h"] and abs(w["r"] - o["r"]) < .15)
+            if any(min(x - peers[0], peers[-1] - x) > 3 * w["h"] for x in peers):
+                yield w
+
+
 def unread_sfx(mask, th, en, Wf, en_words, text, source_balloon):
     """The source's own sound effect that Lens did not read (a diagonal "CRRRR" over the English
     page's Japanese ギギ, OP 1197 p3): a lettering-mask component with no English line and no
@@ -4768,6 +4932,8 @@ def unread_sfx(mask, th, en, Wf, en_words, text, source_balloon):
     sc = float(np.sqrt(abs(np.linalg.det(inv[:, :2]))))
     lines = np.zeros((H, W), np.uint8)
     lone = _en_lone(en_words) if en_words else []
+    drawn = list(_drawn_labels(en_words or ()))
+    lone.extend(drawn)
     # A turned label can be read twice, with and without its trailing dots (KSHUNK...).
     # Use the unpunctuated read's classification for the overlapping, taller box too.
     lone += [w for w in en_words or [] if w["text"].endswith("...") and abs(np.sin(w.get("r", 0))) > 0.5
@@ -4817,7 +4983,7 @@ def unread_sfx(mask, th, en, Wf, en_words, text, source_balloon):
     # (nor a part an English line of words sits in or right by: a title block, the English credit
     # over the source's logo, is the English page's lettering there)
     # (told by the English line's box lying over the source's own non-dialogue ink, its logo)
-    eln = en_line_mask(en_words, Wf, (H, W)).astype(np.uint8)
+    eln = en_line_mask([w for w in en_words or () if w not in drawn], Wf, (H, W)).astype(np.uint8)
     if eln.any():
         ln_n, ln_lab, ln_st, _ = cv2.connectedComponentsWithStats(eln)
         over = np.bincount(ln_lab[(sonly > 0) & (text == 0)], minlength=ln_n) > 0.15 * ln_st[:, cv2.CC_STAT_AREA]
@@ -5417,7 +5583,7 @@ def restore_punctuation(out, source, english, mask, original, valid, protected, 
 
 def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None, words=None,
                     sr_everywhere=False, tone=True, curve=True, src_words=None, exclude=None, rebuild=True,
-                    donors=None):
+                    donors=None, sfx_masks=None):
     """Composite the English lettering onto an already level-fixed Thai page.
 
     en_items: (en, en_sr, Wf, Ws, S, a) per English page, refined by main; en_sr is None without --sr.
@@ -5443,8 +5609,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         th_gray = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY)
         sfx_en = np.min([cv2.warpAffine(cv2.cvtColor(en, cv2.COLOR_BGR2GRAY), Wf, (Wd, H),
                                         flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255)
-                         for en, _, Wf, *_ in en_items], axis=0) if en_items else None
-        sfx_k, sfx_t, sfx_c, speech, source_balloon, repeated_labels, sfx_caption, sfx_paired = sfx_keep(
+                         for en, _, Wf, *_ in en_items], axis=0) if en_items and sfx_masks is None else None
+        sfx_k, sfx_t, sfx_c, speech, source_balloon, repeated_labels, sfx_caption, sfx_paired = sfx_masks or sfx_keep(
             th_gray, src_words,
             [w for ws in words for w in (ws or [])] if words else None,
             en_src_pos(words, affines), en_src_lines(words, affines),
@@ -5843,6 +6009,7 @@ class EnglishWords:
         import tempfile
         self.scale = scale
         self.script = script
+        self.kana = {}
         self.found = None
         self.dir = tempfile.TemporaryDirectory(prefix="mt_words_")
         self.ups = {}
@@ -5900,9 +6067,14 @@ class EnglishWords:
             self.out.close()
             self.dir.cleanup()
         sc = self.scale
-        return {self.ups[up]: [{"text": t["text"], "x": t["x"] / sc, "y": t["y"] / sc, "w": t["w"] / sc,
-                                "h": t["h"] / sc, "r": t.get("r", 0)} for t in segs if self.script.search(t["text"])]
-                for up, segs in data.items()}
+        def select(script):
+            return {self.ups[up]: [{"text": t["text"], "x": t["x"] / sc, "y": t["y"] / sc, "w": t["w"] / sc,
+                                    "h": t["h"] / sc, "r": t.get("r", 0)} for t in segs if script.search(t["text"])]
+                    for up, segs in data.items()}
+        # Keep the original OCR evidence separate from the Latin lines eligible for paste.
+        if KEEP_SFX and sc > 1:
+            self.kana = select(re.compile(r"[ぁ-ゖァ-ヺ]{2,}"))
+        return select(self.script)
 
 
 END_PLATE = re.compile(r"to be continued|next chapter|continued|final chapter|the end", re.I)
@@ -6468,7 +6640,8 @@ def main(argv=None):
                     pickle.dump((th_l, items, [words[i] for i, *_ in prep[k]] if words else None,
                                  regular, th_pages[k].name, src_found.get(th_pages[k], []),
                                  [plates.get(i) for i, *_ in prep[k]]), fh)
-            if KEEP_SFX and src_found.get(th_pages[k]):
+            sfx_masks = None
+            if KEEP_SFX and src_found.get(th_pages[k]) and not a.no_words:
                 # the leftover pass below must not erase the effects kept on purpose
                 page_words = [words[i] for i, *_ in prep[k]] if words else None
                 affines = [Wf for _, _, Wf, *_ in prep[k]]
@@ -6476,12 +6649,19 @@ def main(argv=None):
                 en_sfx = np.min([cv2.warpAffine(cv2.cvtColor(en, cv2.COLOR_BGR2GRAY), Wf, (Wk, Hk),
                                                 flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255)
                                  for _, en, Wf, *_ in prep[k]], axis=0)
-                keep, text_src, core, source_balloon = sfx_keep(
+                kana = [lens_words.kana.get(en_pages[i], []) for i, *_ in prep[k]] if lens_words else []
+                sfx_masks = sfx_keep(
                     cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), src_found[th_pages[k]],
                     [w for ws in page_words for w in ws] if page_words else None,
                     en_src_pos(page_words, affines), en_src_lines(page_words, affines),
-                    en_boxes=en_src_boxes(page_words, affines), en_src=en_sfx, want_source_balloon=True)
-                sfx_pages[k] = keep | source_balloon
+                    en_boxes=en_src_boxes(page_words, affines), en_src=en_sfx, want_source_balloon=True,
+                    kana_boxes=en_src_boxes(kana, affines), want_speech=True, want_repeated_labels=True,
+                    want_caption=True, want_paired=True)
+                keep, text_src, _, _, source_balloon, *_rest = sfx_masks
+                # Source lines classified as translated speech are already handled by
+                # the lettering pass. Do not let the final Lens residue sweep repaint
+                # their original words after the composite.
+                sfx_pages[k] = keep | source_balloon | text_src
                 # (the source's title logo kept as printed is no leftover line: a soft English
                 # logo over it, Ichi 107 p0, and the logo's own romanization stays)
                 for i, en, Wf, *_ in prep[k]:
@@ -6496,7 +6676,7 @@ def main(argv=None):
                 sr_everywhere=regular, tone=regular and not a.no_tone, curve=not a.no_curve,
                 src_words=None if a.no_words else src_found.get(th_pages[k]),
                 exclude=[None if src_end else plates.get(i) for i, *_ in prep[k]], rebuild=not a.no_rebuild,
-                donors=dn)
+                donors=dn, sfx_masks=sfx_masks)
             if k == len(th_pages) - 1 and src_found.get(th_pages[k]):
                 end_fill[k] = fill_src_end(res, cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), src_found[th_pages[k]], dn)
                 if end_fill[k]:
