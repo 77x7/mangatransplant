@@ -5927,6 +5927,12 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 alpha[letters, 0] = np.maximum(alpha[letters, 0], original_mask[letters] / 255)
                 full[letters] = np.maximum(full[letters], original_mask[letters])
         out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
+        if sfx_t is not None:
+            # A source paragraph can be wider or taller than the English OCR
+            # boxes. The ordinary difference mask then leaves its outer strokes
+            # behind. Paste the aligned English guide across the classified
+            # source text so the paragraph is replaced as one unit.
+            out[sfx_t > 0] = en_c[sfx_t > 0]
         if compose == "synth" and SY_RESTYLE and donors and src_rects and words and words[j]:
             eligible = np.where(~(kept | speech), mask, 0) if sfx_k is not None else mask
             rebuild_display_lines(out, source, en_c, eligible, src_rects,
