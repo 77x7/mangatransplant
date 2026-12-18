@@ -6100,7 +6100,9 @@ class EnglishWords:
                     for up, segs in data.items()}
         # Keep the original OCR evidence separate from the Latin lines eligible for paste.
         if KEEP_SFX and sc > 1:
-            self.kana = select(re.compile(r"[ぁ-ゖァ-ヺ]{2,}"))
+            # Lens often inserts spaces between kana glyphs
+            # ("タ ツ キ バ ン ク").
+            self.kana = select(re.compile(r"(?:[ぁ-ゖァ-ヺ]\s*){2,}"))
         return select(self.script)
 
 
