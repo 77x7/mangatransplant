@@ -3487,9 +3487,20 @@ def _overlapping_speech(lines, flags, boxes, para, matched, surround):
                 translated.add(i)
                 break
     # Both rows of a repeated aside must go together (Cof / Cof beside TODAY OFF).
-    return translated | {i for i, ln in enumerate(lines) if flags[i][0] and surround[i] and any(
+    grown = set(translated)
+    # A Lens paragraph is often split into a kept display word and ordinary
+    # rows ("O NOME / DELA E / CATHY"). Once one row maps to English speech,
+    # erase the neighbouring rows as one source line group.
+    for i in list(translated):
+        x, y = lines[i]["rect"][0]
+        h = min(lines[i]["w"], lines[i]["h"])
+        for j, ln in enumerate(lines):
+            ox, oy = ln["rect"][0]
+            if para[j] and abs(ox - x) < 4 * max(h, min(ln["w"], ln["h"])) +                    and abs(oy - y) < 5 * max(h, min(ln["w"], ln["h"])):
+                grown.add(j)
+    return grown | {i for i, ln in enumerate(lines) if flags[i][0] and surround[i] and any(
         ln["tok"] == lines[j]["tok"] and np.hypot(*np.subtract(ln["rect"][0], lines[j]["rect"][0]))
-        < 1.6 * ln["h"] for j in translated)}
+        < 1.6 * ln["h"] for j in grown)}
 
 
 def _translated_speech(lines, flags, paper_labels, english, labels, shapes):
