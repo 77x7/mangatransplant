@@ -3496,7 +3496,7 @@ def _overlapping_speech(lines, flags, boxes, para, matched, surround):
         h = min(lines[i]["w"], lines[i]["h"])
         for j, ln in enumerate(lines):
             ox, oy = ln["rect"][0]
-            if para[j] and abs(ox - x) < 4 * max(h, min(ln["w"], ln["h"])) +                    and abs(oy - y) < 5 * max(h, min(ln["w"], ln["h"])):
+            if para[j] and abs(ox - x) < 4 * max(h, min(ln["w"], ln["h"])) and abs(oy - y) < 5 * max(h, min(ln["w"], ln["h"])):
                 grown.add(j)
     return grown | {i for i, ln in enumerate(lines) if flags[i][0] and surround[i] and any(
         ln["tok"] == lines[j]["tok"] and np.hypot(*np.subtract(ln["rect"][0], lines[j]["rect"][0]))
