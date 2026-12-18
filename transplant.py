@@ -3462,7 +3462,7 @@ def _overlapping_speech(lines, flags, boxes, para, matched, surround):
 
     translated = set()
     for i, (ln, (keep, _)) in enumerate(zip(lines, flags)):
-        if not keep or _only_name(ln["text"]) or ln["chant"] or ln["repeats"]:
+        if not keep and i not in matched or _only_name(ln["text"]) or ln["chant"] or ln["repeats"]:
             continue
         (x, y), (w, h), angle = ln["rect"]
         if abs(angle) > 30:
