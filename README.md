@@ -13,7 +13,12 @@ npm install                                   # once, for the Google Lens check
 python3 -P mangatransplant.py 100274 --last   # latest Kagurabachi chapter
 python3 -P mangatransplant.py 100274 -c 139   # one chapter (repeat -c for more)
 python3 -P mangatransplant.py 100274 -b 130 -e 139
+MT_PAGE_WORKERS=1 python3 -P mangatransplant.py 100274 -b 130 -e 139 --verify -o /path/to/staging
 ```
+
+CBZ files contain full-resolution PNGs by default. Explicit `--quality N` selects JPEG for hybrid pages. Copied English pages always stay lossless. PNG inputs are copied directly and JPEG inputs retain their decoded pixels at their original size.
+
+For a library run, use a separate output folder, one page worker on memory-constrained machines, and `--verify`. If OCR fails or detects remaining source lines, the command keeps the chapter's PNGs under `.pages/<title>/<chapter>/`, leaves any existing CBZ untouched, and continues to the next chapter. It exits with an error listing withheld chapters after the batch. OCR can miss visual defects, so keep the original library and spot-check new series before replacing anything.
 
 The argument is the **English** title ID (from `mangaplus.shueisha.co.jp/titles/<id>`). The source edition is found automatically. It is chosen per series, from measurements made on 2026-11-17 (`SOURCE` in `mangatransplant.py`):
 
@@ -35,8 +40,8 @@ The Thai edition of Ichi, Akane and One Piece erases the Japanese sound effects 
 ## How it works
 
 1. `mloader` downloads both editions as raw images.
-2. Each English page is matched to its Thai page with SIFT features (Thai double-page spreads take two English pages).
-3. If the English pages are already about as large as the Thai ones (some series ship 2100 px English), there is nothing to gain: the English pages are used unchanged. `--min-gain` sets the threshold (default 1.25x).
+2. English pages determine the reading order. SIFT matches must cover the artwork and place it within the source page. A grayscale spread can combine two consecutive English pages only when they match opposite halves at similar scales. An English spread split across two source files stays intact. Unmatched pages, blank spacers and titles without reliable alignment retain their English originals. Source-only pages are omitted.
+3. Color detected in either edition bypasses compositing, levels, upscaling and OCR. A color spread retains each English original separately. The detector looks for saturated print on at least 0.1% of the page or a broader wash of muted color. The English originals are also used if the chapter or individual page is below `--min-gain` (default 1.25×).
 4. The alignment is refined with ECC, then locally per 128 px tile, so panels the Thai edition shifted by a few pixels still line up.
 5. Thai blacks are raised (solid black is ~22, not 0). The chapter's black point is measured against the English pages and fixed with a linear levels curve. `--black N` overrides it, `--no-black-fix` turns it off.
 6. Both pages are compared at English resolution. Spots that differ strongly are lettering; art matches and is left alone. Google Lens also reads the English page (upscaled 2x) so every English word is taken whole, even small sound effects on screentone that barely differ from the Thai art (`--no-words` turns this off). A Thai line longer than its English one leaves its last glyphs just outside that mask, so small Thai-only ink blocks within 45 px of it are added too (glyph-sized: panel borders and art are skipped). `--no-stray` turns that off and reproduces the plain mask byte for byte.

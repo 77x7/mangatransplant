@@ -7,9 +7,11 @@ import argparse
 import difflib
 import functools
 import hashlib
+from itertools import groupby
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -200,28 +202,187 @@ def match(en, th):
     if M is None:
         return None, 0
     n = int(inl.sum())
+    # Matching a credit or a recurring logo alone cannot register a page.
+    if not n:
+        return None, 0
+    extent = np.ptp(src[inl.ravel() != 0], axis=0)
+    if np.any(extent < 0.18 * np.array(en.img.shape[1::-1])):
+        return None, 0
     scale = np.hypot(M[0, 0], M[1, 0])
     if not (0.3 < scale < 10):
         return None, 0
     return M, n
 
 
+def _spread_halves(feat):
+    """Return (x offset, feature) pairs for an unusually wide side-by-side source spread."""
+    h, w = feat.img.shape[:2]
+    if w / max(h, 1) < 0.95:
+        return ()
+    cut = w // 2
+    # Keep a narrow overlap so a gutter does not remove the first/last ink column.  The
+    # returned x offset restores a half's transform to the full Thai spread.
+    overlap = max(0, min(24, cut // 40))
+    halves = []
+    for x0, x1 in ((0, cut + overlap), (cut - overlap, w)):
+        if x1 - x0 < h * 0.35:
+            continue
+        halves.append((x0, Feat(feat.img[:, x0:x1])))
+    return tuple(halves)
+
+
+def _page_slot(en, th, M):
+    """Which part of the source does the registered English page cover?"""
+    h, w = en.img.shape[:2]
+    H, W = th.img.shape[:2]
+    scale = np.hypot(M[0, 0], M[1, 0])
+    x, y = M @ (w / 2, h / 2, 1)
+    # Reject wrong crops, rotations and transforms outside the source.
+    if (M[0, 0] <= 0 or abs(M[1, 0]) > 0.05 * scale or
+            not 0.78 < h * scale / H < 1.25 or abs(y / H - 0.5) > 0.12):
+        return None
+    if W >= 0.95 * H and w < 0.95 * h:
+        if 0.39 < w * scale / W < 0.63:
+            if abs(x / W - 0.25) < 0.10:
+                return "left"
+            if abs(x / W - 0.75) < 0.10:
+                return "right"
+    elif 0.78 < w * scale / W < 1.25 and abs(x / W - 0.5) < 0.12:
+        return "whole"
+    return None
+
+
+def _sparse_title(img):
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    return 0.001 < np.mean(gray < 238) < 0.025 and gray.std() > 3
+
+
+def _split_source_match(en, sources, min_inliers):
+    """Confirm both halves of a single English spread printed on two source pages."""
+    if en.img.shape[1] < 0.95 * en.img.shape[0]:
+        return None
+    halves = [half for _, half in _spread_halves(en)]
+    for order in (halves[::-1], halves):
+        counts = []
+        for half, source in zip(order, sources):
+            M, n = match(half, source)
+            if n < min_inliers or _page_slot(half, source, M) != "whole":
+                break
+            counts.append(n)
+        if len(counts) == 2:
+            return min(counts)
+    return None
+
+
 def pair_pages(en_feats, th_feats, min_inliers=40):
-    """Map each EN page to the TH page it appears in (pages keep order; TH may merge spreads)."""
+    """Return (English index, source index, transform, inliers) in reading order.
+
+    Only adjacent pages on opposite sides may share a source. An English
+    spread printed separately gets a pair of source indices. It and sparse
+    titles have no single usable transform and retain the English original.
+    """
     pairs = []
-    j = 0
+    halves = {}
+    start = 0
     for i, ef in enumerate(en_feats):
-        best = (None, 0, None)
-        for k in range(max(0, j - 1), min(len(th_feats), j + 4)):
-            M, n = match(ef, th_feats[k])
-            if n > best[1]:
-                best = (M, n, k)
-        if best[1] >= min_inliers:
-            pairs.append((i, best[2], best[0], best[1]))
-            j = best[2]
-        else:
-            pairs.append((i, None, None, best[1]))
+        best = (None, 0, None, None)
+        # Try the expected page first, allowing for source-only inserts.
+        h, w = ef.img.shape[:2]
+        for k in range(start, min(len(th_feats), start + 4)):
+            tf = th_feats[k]
+            H, W = tf.img.shape[:2]
+            if W >= 0.95 * H and w < 0.95 * h:
+                if k not in halves:
+                    halves[k] = _spread_halves(tf)
+                regions = halves[k]
+            else:
+                regions = ((0, tf),)
+            for xoff, region in regions:
+                M, n = match(ef, region)
+                if M is None or n <= best[1]:
+                    continue
+                M = M.copy()
+                M[0, 2] += xoff
+                slot = _page_slot(ef, tf, M)
+                if slot is not None and (len(regions) == 1 or slot == ("right" if xoff else "left")):
+                    best = (M, n, k, slot)
+            if best[1] >= max(100, min_inliers):
+                break
+        M, n, k, slot = best
+        if k is None or n < (min_inliers if slot == "whole" else max(20, min_inliers - 20)):
+            if pairs and pairs[-1][1] == start:
+                start += 1  # A missed second half closes the previous spread.
+            pairs.append((i, None, None, n))
+            continue
+        start = k + int(slot == "whole" or (i > 0 and pairs[-1][1] == k))
+        pairs.append((i, k, M, n))
+
+    # A weak half needs a strong partner at the same scale on the other side.
+    # Never expose the untouched half of a partially matched source spread.
+    for k, group in groupby(pairs, key=lambda pair: pair[1]):
+        if k is None:
+            continue
+        entries = list(group)
+        slots = {_page_slot(en_feats[i], th_feats[k], M) for i, _, M, _ in entries}
+        if len(entries) == 1 and slots == {"whole"}:
+            continue
+        if len(entries) == 2 and slots == {"left", "right"}:
+            (_, _, first, n), (_, _, second, m) = entries
+            if abs(first[0, 0] / second[0, 0] - 1) < 0.06 and max(n, m) >= min_inliers:
+                continue
+        for i, _, _, n in entries:
+            pairs[i] = (i, None, None, n)
+
+    # Account for isolated gaps only when their neighbours bound the available
+    # source pages. Never manufacture a transform or a feature count.
+    for i, k, _, n in pairs:
+        if k is not None:
+            continue
+        prev = pairs[i - 1][1] if i else -1
+        following = pairs[i + 1][1] if i + 1 < len(pairs) else len(th_feats)
+        if prev is None or following is None:
+            continue
+        if following == prev + 3:
+            score = _split_source_match(en_feats[i], th_feats[prev + 1:following], min_inliers)
+            if score is not None:
+                pairs[i] = (i, (prev + 1, prev + 2), None, score)
+        elif following == prev + 2:
+            en, th = en_feats[i].img, th_feats[prev + 1].img
+            if (_sparse_title(en) and _sparse_title(th) and
+                    abs(en.shape[1] / en.shape[0] - th.shape[1] / th.shape[0]) < 0.08):
+                pairs[i] = (i, prev + 1, None, n)
     return pairs
+
+
+def output_plan(pairs, en_feats, th_feats, min_gain):
+    """Yield (English indices, source index or None, copy reason) for each output PNG."""
+    en_colour = {i for i, f in enumerate(en_feats) if is_coloured_page(f.img)}
+    src_colour = {i for i, f in enumerate(th_feats) if is_coloured_page(f.img)}
+    gains = [np.hypot(M[0, 0], M[1, 0]) for i, k, M, _ in pairs
+             if M is not None and i not in en_colour and k not in src_colour]
+    low_gain = bool(gains) and np.median(gains) < min_gain
+    for k, group in groupby(pairs, key=lambda pair: pair[1]):
+        entries = list(group)
+        indices = [i for i, *_ in entries]
+        reason = None
+        if k is None:
+            for i in indices:
+                yield [i], None, "colour" if i in en_colour else "unmatched"
+            continue
+        sources = k if isinstance(k, tuple) else (k,)
+        if src_colour.intersection(sources) or en_colour.intersection(indices):
+            reason = "colour"
+        elif len(sources) == 2:
+            reason = "English spread"
+        elif any(M is None for _, _, M, _ in entries):
+            reason = "sparse title"
+        elif low_gain or any(np.hypot(M[0, 0], M[1, 0]) < min_gain for _, _, M, _ in entries):
+            reason = "low gain"
+        if reason:
+            for i in indices:
+                yield [i], None, reason
+        else:
+            yield indices, k, None
 
 
 # Alignment cache: page matching (SIFT, RANSAC) and ECC refinement give the same answer for the same pixels,
@@ -908,6 +1069,26 @@ CO_RING = int(os.environ.get("CO_RING", 24))         # full-res px round a colou
 CO_SAME = int(os.environ.get("CO_SAME", 40))         # per-channel gap from that tint still counting as its print
 CO_INK = int(os.environ.get("CO_INK", 150))          # grey below which the source's own mark is a glyph, not print
 CO_GLYPH = int(os.environ.get("CO_GLYPH", 8000))     # largest source mark (px) still a glyph: a rule runs on
+CO_PAGE_SHARE = float(os.environ.get("CO_PAGE_SHARE", 0.001))  # coloured pixels for a full-page bypass
+
+
+def coloured_page_fraction(img):
+    """Fraction of a page carrying meaningful chroma, ignoring near-grey scan noise."""
+    if img.ndim != 3 or img.shape[2] < 3:
+        return 0.0
+    b, g, r = cv2.split(img[:, :, :3])
+    spread = cv2.max(cv2.max(b, g), r) - cv2.min(cv2.min(b, g), r)
+    return float(np.mean(spread > CO_CHROMA))
+
+
+def is_coloured_page(img):
+    """Return true for a deliberately coloured page, rather than a grayscale page's JPEG drift."""
+    if img.ndim != 3 or img.shape[2] < 3:
+        return False
+    # Include muted washes as well as small areas of saturated print.
+    sample = img[::4, ::4, :3]
+    return (coloured_page_fraction(img) >= CO_PAGE_SHARE or
+            np.mean(np.ptp(sample, axis=2) > 15) >= 0.03)
 
 
 def english_only_ink(tg, eg):
@@ -6572,10 +6753,13 @@ class EnglishWords:
                     return None
                 self.out.seek(0)
                 new = json.load(self.out)
-                data.update(new)
                 for up, segs in new.items():
                     # a page with a failed tile is partial: read again next time
-                    if up in self.keys and f"of {up} failed" not in err:
+                    if f"of {up} failed" in err:
+                        print(f"lens word pass failed on {self.ups[up]}", file=sys.stderr)
+                        continue
+                    data[up] = segs
+                    if up in self.keys:
                         try:
                             self.keys[up].parent.mkdir(parents=True, exist_ok=True)
                             tmp = self.keys[up].with_suffix(".tmp")
@@ -6617,7 +6801,7 @@ def end_plate(en, segs, rx=END_PLATE):
     source edition's own end plate ("CONTINUA...") on its page.
     """
     g = cv2.cvtColor(en, cv2.COLOR_BGR2GRAY)
-    n, lab = cv2.connectedComponents((g < 70).astype(np.uint8))
+    _, lab, stats, _ = cv2.connectedComponentsWithStats((g < 70).astype(np.uint8))
     out = []
     for sg in segs:
         if not rx.search(sg["text"]):
@@ -6628,6 +6812,13 @@ def end_plate(en, segs, rx=END_PLATE):
         x1, y1 = min(g.shape[1], x + w + 2 * th_), min(g.shape[0], y + h + th_)
         ids = np.unique(lab[y:y + h, x:x + w])
         ids = ids[ids > 0]
+        # A bevelled plate can extend beyond the OCR line by more than two
+        # line heights. Follow the whole dark component only if it is compact,
+        # so a touching panel border cannot exclude the surrounding artwork.
+        for left, top, width, height, area in stats[ids]:
+            if w <= width <= w + 10 * th_ and height <= 4 * th_ and area > 0.4 * width * height:
+                x0, x1 = min(x0, left), max(x1, left + width)
+                y0, y1 = min(y0, top), max(y1, top + height)
         reg = np.isin(lab[y0:y1, x0:x1], ids)
         bx0, by0, bx1, by1 = x, y, x + w, y + h
         if reg.any():
@@ -6947,7 +7138,7 @@ def verify_pages(files, min_box=TINY_BOX, latin=None, results=None):
     the Lens pass fails, so a failed OCR is never reported as "no Thai left".
     """
     residue = lens_residue(list(files), latin)
-    if not residue:
+    if not residue or residue.keys() != files.keys():
         return None, 0
     remaining, ignored = [], 0
     for f, boxes in residue.items():
@@ -6973,7 +7164,13 @@ def patch_residue(out, en_all, en_valid, boxes, pad=8):
         out[y0:y1, x0:x1][sel] = en_all[y0:y1, x0:x1][sel]
 
 
+def write_page(path, image):
+    if not cv2.imwrite(str(path), image):
+        raise OSError(f"cannot write {path}")
+
+
 def main(argv=None):
+    """Render the chapter. Return its output plan, or None if requested verification failed."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("en_dir")
     ap.add_argument("th_dir")
@@ -7028,25 +7225,45 @@ def main(argv=None):
     th_feats = [Feat(read(p)) for p in th_pages]
     pairs = pair_pages(en_feats, th_feats)
 
-    by_th = {}
     for i, k, M, n in pairs:
-        status = f"-> {th_pages[k].name} ({n} inliers)" if k is not None else f"UNMATCHED ({n})"
-        print(f"{en_pages[i].name} {status}")
-        if k is not None:
-            by_th.setdefault(k, []).append((i, en_feats[i].img, M))
+        if k is None:
+            print(f"{en_pages[i].name} UNMATCHED ({n})")
+        else:
+            for src in k if isinstance(k, tuple) else (k,):
+                print(f"{en_pages[i].name} -> {th_pages[src].name} ({n} inliers)")
 
-    # Thai pixels per English pixel. Near 1 means the English edition is already full resolution
-    # (often the same or a different print scan), so transplanting gains nothing and risks damage.
-    scales = [float(np.hypot(M[0, 0], M[1, 0])) for _, k, M, _ in pairs if k is not None]
-    scale = float(np.median(scales)) if scales else 0.0
-    if scales and scale < a.min_gain:
-        print(f"English already full resolution (scale {scale:.2f} < {a.min_gain}): "
-              f"using the English pages unchanged")
-        for i, p in enumerate(en_pages):
-            cv2.imwrite(str(out / f"{i:03d}.png"), en_feats[i].img)
-        print(f"wrote {len(en_pages)} pages to {out}")
-        return
-    print(f"resolution gain: {scale:.2f}x")
+    # English defines the reading order. A complete grayscale spread occupies one
+    # slot. Copies always get one slot per English original, even on a spread.
+    plan = list(output_plan(pairs, en_feats, th_feats, a.min_gain))
+    if out in (Path(a.en_dir).resolve(), Path(a.th_dir).resolve()):
+        sys.exit("output directory must be separate from the input chapters")
+    if any(int(p.stem) >= len(plan) for p in out.glob("*.png") if p.stem.isdecimal()):
+        sys.exit("stale numbered pages in output directory, use a fresh directory")
+    inputs = {}
+    source_index = {}
+    for k, (indices, src, reason) in enumerate(plan):
+        if src is None:
+            i, = indices
+            dest = out / f"{k:03d}.png"
+            if en_pages[i].suffix.lower() == ".png":
+                shutil.copyfile(en_pages[i], dest)
+            else:
+                write_page(dest, en_feats[i].img)
+            print(f"page {k:03d}: copied English {i:03d} ({reason})")
+            continue
+        source_index[k] = src
+        inputs[k] = [(i, en_feats[i].img, pairs[i][2]) for i in indices]
+    if not inputs:
+        print(f"wrote {len(plan)} pages to {out}")
+        return plan
+
+    # Only hybrid pages enter the expensive passes. Release the descriptors
+    # and skipped images before allocating alignment and lettering buffers.
+    source_images = {k: th_feats[src].img for k, src in source_index.items()}
+    source_pages = {k: th_pages[src] for k, src in source_index.items()}
+    del en_feats, th_feats
+    scales = [np.hypot(M[0, 0], M[1, 0]) for entries in inputs.values() for _, _, M in entries]
+    print(f"resolution gain: {np.median(scales):.2f}x")
 
     sr = SuperRes(a.sr) if a.sr else None
     donors = Donors(a.donor) if a.donor and not a.no_rebuild else None
@@ -7056,14 +7273,14 @@ def main(argv=None):
     results = {}
     sfx_pages = {}  # page -> sound effects kept from the source (MT_KEEP_SFX)
     end_fill = {}  # page -> source end-plate rects filled from a donor
-    prep = {}  # th page index -> [(en index, en, Wf, Ws, S, a)]
+    # prep maps output indices to [(en index, en, Wf, Ws, S, a)].
     # ECC runs in OpenCV without the GIL: the pages are refined side by side
     from concurrent.futures import ThreadPoolExecutor
     # (ECC holds little memory, so it gets more threads than the compositing below)
     with ThreadPoolExecutor(max_workers=max(PAGE_WORKERS, REFINE_WORKERS)) as ex:
-        refined = ex.map(lambda kv: [(i, en, *refine(th_feats[kv[0]].img, en, M)) for i, en, M in kv[1]],
-                         list(by_th.items()))
-        prep = dict(zip(by_th, refined))
+        refined = ex.map(lambda kv: [(i, en, *refine(source_images[kv[0]], en, M)) for i, en, M in kv[1]],
+                         list(inputs.items()))
+        prep = dict(zip(inputs, refined))
 
     used = sorted({i for k in prep for i, *_ in prep[k]})
     # Lens reads the English pages in the background while the GPU upscales them
@@ -7073,7 +7290,7 @@ def main(argv=None):
     latin_src = a.src_lang != "th"
     # Every source page is read too: its own lines join the lettering mask, so letters too faint
     # to differ much from the English page (small sound effects on screentone) still go
-    src_lines = (EnglishWords([th_pages[k] for k in sorted(prep)], scale=1, script=LATIN if latin_src else THAI)
+    src_lines = (EnglishWords([source_pages[k] for k in sorted(prep)], scale=1, script=LATIN if latin_src else THAI)
                  if not a.no_lens else None)
 
     samples = [black_samples(a, en, Ws) for k in sorted(prep) for _, en, Wf, Ws, S, a in prep[k]]
@@ -7083,7 +7300,7 @@ def main(argv=None):
         B, src, n = max(0, min(254, a.black)), "override", 0
     else:
         B, src, n = black_point(np.concatenate(samples) if samples else np.zeros(0, np.uint8),
-                                [cv2.cvtColor(f.img, cv2.COLOR_BGR2GRAY) for f in th_feats])
+                                [cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) for img in source_images.values()])
         B = max(0, min(60, B))
     print(f"black point: {B} (source: {src}, {n} samples)")
     lut = levels_lut(B)
@@ -7091,7 +7308,7 @@ def main(argv=None):
     # Editions can mix scans with different black levels in one chapter. A chapter-wide
     # LUT can crush the shadows on a color/title page whose own black point is lower.
     # Measure each mapped source page independently and keep the chapter value only for
-    # pages without an English match.
+    # pages without enough black reference pixels.
     page_black = {}
     if a.no_black_fix:
         page_black = {k: 0 for k in prep}
@@ -7103,7 +7320,7 @@ def main(argv=None):
             page_samples = [v for v in page_samples if v.size]
             if page_samples:
                 bk, _, _ = black_point(np.concatenate(page_samples),
-                                       [cv2.cvtColor(th_feats[k].img, cv2.COLOR_BGR2GRAY)])
+                                       [cv2.cvtColor(source_images[k], cv2.COLOR_BGR2GRAY)])
                 page_black[k] = max(0, min(60, bk))
             else:
                 page_black[k] = B
@@ -7118,7 +7335,7 @@ def main(argv=None):
     # dots, so there it only gets flat regions (bubbles), like the anime models.
     regular = False
     if sr and sr.screentone:
-        per = halftone_periodicity([cv2.cvtColor(f.img, cv2.COLOR_BGR2GRAY) for f in th_feats])
+        per = halftone_periodicity([cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) for img in source_images.values()])
         regular = per >= HALFTONE_REGULAR
         print(f"screentone: {'regular halftone' if regular else 'random stipple'} (periodicity {per:.0f}): "
               + ("model on all lettering, brightness matched" if regular else "model in bubbles only"))
@@ -7148,19 +7365,22 @@ def main(argv=None):
         sr_pool.shutdown(wait=False)
 
     words = None
+    words_complete = lens_words is None
     if lens_words is not None:
         found = lens_words.result()
         if found is not None:
+            words_complete = all(en_pages[i] in found for i in used)
             words = {i: found.get(en_pages[i], []) for i in used}
             print(f"lens words: {sum(len(v) for v in words.values())} English line(s) on {len(used)} page(s)")
     plates = {}
     last = len(en_pages) - 1
     if words and last in words:
-        plates[last] = end_plate(en_feats[last].img, words[last])
+        plates[last] = end_plate(inputs[len(plan) - 1][-1][1], words[last])
         words[last] = [w for w in words[last] if not END_PLATE.search(w["text"])]
         if plates[last]:
             print(f"end plate: {len(plates[last])} on English page {last:03d}, left out")
 
+    del inputs
     src_found = (src_lines.result() or {}) if src_lines is not None else {}
     if src_lines is not None:
         print(f"lens source lines: {sum(len(v) for v in src_found.values())} on {len(src_found)} page(s)")
@@ -7168,83 +7388,81 @@ def main(argv=None):
 
     def page_job(k):
         """One source page composited and written; returns its clip counts."""
-        th = th_feats[k].img
+        th = source_images[k]
         page_B = page_black.get(k, B)
         page_lut = levels_lut(page_B) if page_B != B else lut
         th_l = cv2.LUT(th, page_lut)
         dbg = out / f"debug_{k:03d}.jpg" if a.debug else None
-        full = None
-        if k in prep:
-            # the English plate is never pasted (owner, 2026-11-25); the source's own end line
-            # ("CONTINUA...", "À suivre !") is lettering like any other: another edition's print
-            # (Thai prints none) or a rebuild replaces it
-            src_end = False
-            items = []
-            for i, en, Wf, Ws, S, asc in prep[k]:
-                en_sr = sr_pages[i].result() if i in sr_pages else None
-                items.append((en, en_sr, Wf, Ws, S, cv2.LUT(asc, page_lut)))
-            if os.environ.get("MT_DUMP"):  # dev: save one page's compositing inputs
-                import pickle
-                with open(Path(os.environ["MT_DUMP"]) / f"page_{k:03d}.pkl", "wb") as fh:
-                    pickle.dump((th_l, items, [words[i] for i, *_ in prep[k]] if words else None,
-                                 regular, th_pages[k].name, src_found.get(th_pages[k], []),
-                                 [plates.get(i) for i, *_ in prep[k]]), fh)
-            sfx_masks = None
-            if KEEP_SFX and src_found.get(th_pages[k]) and not a.no_words:
-                # the leftover pass below must not erase the effects kept on purpose
-                page_words = [words[i] for i, *_ in prep[k]] if words else None
-                affines = [Wf for _, _, Wf, *_ in prep[k]]
-                Hk, Wk = th_l.shape[:2]
-                en_sfx = np.min([cv2.warpAffine(cv2.cvtColor(en, cv2.COLOR_BGR2GRAY), Wf, (Wk, Hk),
-                                                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255)
-                                 for _, en, Wf, *_ in prep[k]], axis=0)
-                kana = [lens_words.kana.get(en_pages[i], []) for i, *_ in prep[k]] if lens_words else []
-                sfx_masks = sfx_keep(
-                    cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), src_found[th_pages[k]],
-                    [w for ws in page_words for w in ws] if page_words else None,
-                    en_src_pos(page_words, affines), en_src_lines(page_words, affines),
-                    en_boxes=en_src_boxes(page_words, affines), en_src=en_sfx, want_source_balloon=True,
-                    kana_boxes=en_src_boxes(kana, affines), want_speech=True, want_repeated_labels=True,
-                    want_caption=True, want_paired=True)
-                keep, text_src, _, _, source_balloon, *_rest = sfx_masks
-                # Source lines classified as translated speech are already handled by
-                # the lettering pass. Do not let the final Lens residue sweep repaint
-                # their original words after the composite.
-                sfx_pages[k] = keep | source_balloon | text_src
-                # (the source's title logo kept as printed is no leftover line: a soft English
-                # logo over it, Ichi 107 p0, and the logo's own romanization stays)
-                for i, en, Wf, *_ in prep[k]:
-                    for _, printed in soft_logo_boxes(cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), en, Wf,
-                                                      words[i] if words else None, text_src):
-                        sfx_pages[k] = sfx_pages[k] | printed
-            dn = donors.for_page(cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), k) if donors else None
-            res, en_all, en_valid, full, lstats, sregions = transplant_page(
-                th_l, items, dbg, local=not a.no_local_align,
-                stray=not a.no_stray, page=k,
-                words=[words[i] for i, *_ in prep[k]] if words else None,
-                sr_everywhere=regular, tone=regular and not a.no_tone, curve=not a.no_curve,
-                src_words=None if a.no_words else src_found.get(th_pages[k]),
-                exclude=[None if src_end else plates.get(i) for i, *_ in prep[k]], rebuild=not a.no_rebuild,
-                donors=dn, sfx_masks=sfx_masks)
-            if k == len(th_pages) - 1 and src_found.get(th_pages[k]):
-                end_fill[k] = fill_src_end(res, cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), src_found[th_pages[k]], dn)
-                if end_fill[k]:
-                    print(f"source end plate: {len(end_fill[k])} on page {k:03d}, filled from another edition")
-            if lstats:
-                shift = max(s for s, _, _ in lstats)
-                ku, tt = sum(u for _, u, _ in lstats), sum(t for _, _, t in lstats)
-                print(f"local align: page {k:03d}, max shift {shift:.1f} px, {ku}/{tt} tiles used")
-            if sregions:
-                print(f"sr regions: page {k:03d}, {sregions[0]} of {sregions[1]} use the model")
+        # the English plate is never pasted (owner, 2026-11-25); the source's own end line
+        # ("CONTINUA...", "À suivre !") is lettering like any other: another edition's print
+        # (Thai prints none) or a rebuild replaces it
+        src_end = False
+        items = []
+        for i, en, Wf, Ws, S, asc in prep[k]:
+            en_sr = sr_pages.pop(i).result() if sr else None
+            items.append((en, en_sr, Wf, Ws, S, cv2.LUT(asc, page_lut)))
+        if os.environ.get("MT_DUMP"):  # dev: save one page's compositing inputs
+            import pickle
+            with open(Path(os.environ["MT_DUMP"]) / f"page_{k:03d}.pkl", "wb") as fh:
+                pickle.dump((th_l, items, [words[i] for i, *_ in prep[k]] if words else None,
+                             regular, source_pages[k].name, src_found.get(source_pages[k], []),
+                             [plates.get(i) for i, *_ in prep[k]]), fh)
+        sfx_masks = None
+        if KEEP_SFX and src_found.get(source_pages[k]) and not a.no_words:
+            # the leftover pass below must not erase the effects kept on purpose
+            page_words = [words[i] for i, *_ in prep[k]] if words else None
+            affines = [Wf for _, _, Wf, *_ in prep[k]]
+            Hk, Wk = th_l.shape[:2]
+            en_sfx = np.min([cv2.warpAffine(cv2.cvtColor(en, cv2.COLOR_BGR2GRAY), Wf, (Wk, Hk),
+                                            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255)
+                             for _, en, Wf, *_ in prep[k]], axis=0)
+            kana = [lens_words.kana.get(en_pages[i], []) for i, *_ in prep[k]] if lens_words else []
+            sfx_masks = sfx_keep(
+                cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), src_found[source_pages[k]],
+                [w for ws in page_words for w in ws] if page_words else None,
+                en_src_pos(page_words, affines), en_src_lines(page_words, affines),
+                en_boxes=en_src_boxes(page_words, affines), en_src=en_sfx, want_source_balloon=True,
+                kana_boxes=en_src_boxes(kana, affines), want_speech=True, want_repeated_labels=True,
+                want_caption=True, want_paired=True)
+            keep, text_src, _, _, source_balloon, *_rest = sfx_masks
+            # Source lines classified as translated speech are already handled by
+            # the lettering pass. Do not let the final Lens residue sweep repaint
+            # their original words after the composite.
+            sfx_pages[k] = keep | source_balloon | text_src
+            # (the source's title logo kept as printed is no leftover line: a soft English
+            # logo over it, Ichi 107 p0, and the logo's own romanization stays)
+            for i, en, Wf, *_ in prep[k]:
+                for _, printed in soft_logo_boxes(cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), en, Wf,
+                                                  words[i] if words else None, text_src):
+                    sfx_pages[k] = sfx_pages[k] | printed
+        dn = donors.for_page(cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), source_index[k]) if donors else None
+        res, en_all, en_valid, full, lstats, sregions = transplant_page(
+            th_l, items, dbg, local=not a.no_local_align,
+            stray=not a.no_stray, page=k,
+            words=[words[i] for i, *_ in prep[k]] if words else None,
+            sr_everywhere=regular, tone=regular and not a.no_tone, curve=not a.no_curve,
+            src_words=None if a.no_words else src_found.get(source_pages[k]),
+            exclude=[None if src_end else plates.get(i) for i, *_ in prep[k]], rebuild=not a.no_rebuild,
+            donors=dn, sfx_masks=sfx_masks)
+        if k == len(plan) - 1 and src_found.get(source_pages[k]):
+            end_fill[k] = fill_src_end(res, cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), src_found[source_pages[k]], dn)
+            if end_fill[k]:
+                print(f"source end plate: {len(end_fill[k])} on page {k:03d}, filled from another edition")
+        if lstats:
+            shift = max(s for s, _, _ in lstats)
+            ku, tt = sum(u for _, u, _ in lstats), sum(t for _, _, t in lstats)
+            print(f"local align: page {k:03d}, max shift {shift:.1f} px, {ku}/{tt} tiles used")
+        if sregions:
+            print(f"sr regions: page {k:03d}, {sregions[0]} of {sregions[1]} use the model")
+        if not a.no_lens:
             results[k] = (_pack_img(en_all), _pack_img(en_valid))
-            del items, en_all, en_valid
-            # the page's inputs are done with: only the English page indices are read later
-            prep[k] = [(i, None, None, None, None, None) for i, *_ in prep[k]]
-            if k in sfx_pages:  # read later only at box centres
-                sfx_pages[k] = (np.packbits(sfx_pages[k], axis=1), sfx_pages[k].shape)
-        else:
-            res = th_l
-        th_feats[k].img = None  # (`th` above keeps it for the black-clip count)
+        del items, en_all, en_valid
+        # the page's inputs are done with: only the English page indices are read later
+        prep[k] = [(i, None, None, None, None, None) for i, *_ in prep[k]]
+        if k in sfx_pages:  # read later only at box centres
+            sfx_pages[k] = (np.packbits(sfx_pages[k], axis=1), sfx_pages[k].shape)
+        write_page(out / f"{k:03d}.png", res)
+        del source_images[k]
         if page_B > 0:
             g = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY)
             outside = full == 0 if full is not None else np.ones(g.shape, bool)
@@ -7252,25 +7470,24 @@ def main(argv=None):
             # JPEG noise and line edges around the flat black fill, which clipping cannot harm.
             dark = ((cv2.GaussianBlur(g, (5, 5), 0) < page_B - 6) & outside).astype(np.uint8)
             dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-            cv2.imwrite(str(out / f"{k:03d}.png"), res)  # lossless; packing step can recompress
             return int(np.count_nonzero(dark)), int(np.count_nonzero(outside))
-        cv2.imwrite(str(out / f"{k:03d}.png"), res)
         return 0, 0
 
     # pages side by side (OpenCV, numpy and torch release the GIL); the first two alone, as
     # they measure each donor edition's sharpness that decides which later pages align
-    order = list(range(len(th_pages)))
+    order = list(prep)
     counts = [page_job(k) for k in order[:2]]
     with ThreadPoolExecutor(max_workers=PAGE_WORKERS) as ex:
         counts += list(ex.map(page_job, order[2:]))
     clip_num, clip_den = sum(c for c, _ in counts), sum(d for _, d in counts)
 
-    clip = 100.0 * clip_num / clip_den if (B > 0 and clip_den) else 0.0
+    clip = 100.0 * clip_num / clip_den if clip_den else 0.0
     print(f"black clip: {clip:.2f}% of non-lettering pixels are solid areas darker than the black point")
     if clip > 0.5:
         print(f"WARNING: black point {B} may crush shadow detail: {clip:.2f}% of non-lettering pixels "
               f"({clip_num} px) are solid areas darker than it")
 
+    verified = True
     if not a.no_lens and results:
         files = {str(out / f"{k:03d}.png"): k for k in results}
         latin = None
@@ -7279,7 +7496,7 @@ def main(argv=None):
             latin = {}
             for f, k in files.items():
                 en_blob = "|".join(norm_text(w["text"]) for i, *_ in prep[k] for w in (words or {}).get(i, []))
-                latin[f] = (found.get(th_pages[k], []), en_blob)
+                latin[f] = (found.get(source_pages[k], []), en_blob)
         residue = lens_residue(list(files), latin)
         if latin is not None:
             for f in residue:
@@ -7302,9 +7519,14 @@ def main(argv=None):
                       + ", ".join(b["text"][:20] for b in boxes))
                 img = cv2.imread(f)
                 patch_residue(img, *map(_unpack_img, results[k]), boxes)
-                cv2.imwrite(f, img)
+                write_page(f, img)
         if a.verify:
-            remaining, ignored = verify_pages(files, latin=latin, results=results)
+            if (not words_complete or len(src_found) != len(files) or
+                    (latin_src and not words) or residue.keys() != files.keys()):
+                remaining, ignored = None, 0
+            else:
+                remaining, ignored = verify_pages(files, latin=latin, results=results)
+            verified = remaining == []
             if remaining is None:
                 print("verify: Lens pass failed, results unknown")
             else:
@@ -7314,10 +7536,11 @@ def main(argv=None):
                     print(f'verify: page {r["page"]:03d}: "{r["text"]}" at '
                           f'{r["x"]},{r["y"]},{r["w"]},{r["h"]}')
                 print(f"verify: ignored {ignored} tiny detection(s)")
-    print(f"wrote {len(th_pages)} pages to {out}")
+    print(f"wrote {len(plan)} pages to {out}")
     if sr:
         print(f"sr: {sr.name} on {'cuda' if sr.cuda else 'cpu'}: {sr_stats['time']:.1f}s of upscaling "
               f"for {sum(len(v) for v in prep.values())} pages, peak {sr_stats['peak'] / 2**20:.0f} MiB VRAM")
+    return plan if verified else None
 
 
 if __name__ == "__main__":
