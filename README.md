@@ -74,3 +74,11 @@ Only the English letters are pasted, not the whole lettering block. Where the so
 - Where the English edition left text untranslated (signs, magazines), the result shows the English edition's version of that spot.
 - English pages with no Thai counterpart (front matter) are dropped; Thai-only pages (credits, ads) stay as they are.
 - Only chapters released in both languages can be transplanted.
+
+### Full-resolution visual verification
+
+The `--verify` option now runs an independent quality pass after compositing and before a CBZ is accepted. For each editable English line it compares final pixels with a frozen, pre-cleanup English warp. It measures connected glyph joins, missing ink and counters, stroke weight, edge sharpness, and the white outline around letters. It also compares the finished page with the aligned source outside lettering, checking protected regions, local artwork shifts, and screentone loss. English OCR reads are compared with a fresh OCR pass on the hybrid page. These checks are independent of the compositor's lettering mask and are recorded in `verification.json` beside the PNG pages.
+
+A failed line is repaired only inside its measured ink and outline region. The verifier tries a mild native-pixel correction and then the original aligned English pixels. It runs the checks again after each repair. If a page still fails, the complete English page replaces that hybrid page. Spread fallbacks are expanded in reading order before the archive is written. A failed OCR pass or a remaining source-language line withholds the CBZ and keeps the PNGs for review.
+
+Lines over textured art, retained effects, excluded end plates, and other regions where a reliable reference cannot be isolated are reported as skipped. OCR disagreements are warnings in the JSON report and do not trigger destructive changes by themselves. The verifier is conservative and does not prove that every artistic difference is correct. Keep the source library and review warnings when introducing a new series.

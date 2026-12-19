@@ -6218,7 +6218,7 @@ def restore_punctuation(out, source, english, mask, original, valid, protected, 
 
 def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None, words=None,
                     sr_everywhere=False, tone=True, curve=True, src_words=None, exclude=None, rebuild=True,
-                    donors=None, sfx_masks=None):
+                    donors=None, sfx_masks=None, proof=None):
     """Composite the English lettering onto an already level-fixed Thai page.
 
     en_items: (en, en_sr, Wf, Ws, S, a) per English page, refined by main; en_sr is None without --sr.
@@ -6346,6 +6346,9 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             omitted = warp_exclusions(en.shape[:2], excluded, Wf, (Wd, H), *shifts)
             mask[omitted] = 0
             v[omitted] = 0
+        if proof is not None:
+            # Before levels, sharpening, SR selection and edge reconstruction.
+            original = cv2.cvtColor(en_l if en_l is not None else en_w, cv2.COLOR_BGR2GRAY)
         # whole English glyphs: the mask comes from where the editions differ and Lens's lines, so
         # a letter of a line Lens missed that runs past the source's lettering is cut at its edge
         # ("HA HA" in a bubble, OP 1197 p3). A glyph mostly inside the mask goes in whole
@@ -6397,6 +6400,12 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             slid = warp_lettering(en, en_sr, Wfs, S, (Wd, H))
             if shifts:
                 slid = shift_remap(slid, *shifts, value=(255, 255, 255))
+            if proof is not None:
+                raw_slide = slid
+                if en_sr is not None:
+                    raw_slide = warp_lettering(en, None, Wfs, S, (Wd, H))
+                    if shifts:
+                        raw_slide = shift_remap(raw_slide, *shifts, value=(255, 255, 255))
             slid = clean_lettering(slid, sharpen=en_l is None)
             reg = np.zeros(th.shape[:2], np.uint8)
             for q in quads:
@@ -6418,6 +6427,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             # the block as the English edition prints it, slid: its letters, their glow and its art
             # move together, so nothing of the old line is left to paste or to rebuild round
             en_c[sl][reg] = slid[sl][reg]
+            if proof is not None:
+                original[sl][reg] = cv2.cvtColor(raw_slide[sl], cv2.COLOR_BGR2GRAY)[reg]
             for i in idx:  # the lines' own boxes move with them (reading order, punctuation restore)
                 words[j][i]["x"] -= nx * S
                 words[j][i]["y"] -= ny * S
@@ -6663,6 +6674,12 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         if excluded:
             out[omitted] = source[omitted]
             mask[omitted] = 0
+        if proof is not None:
+            eligible_words = [w for w in (words[j] or []) if sfx_k is None or id(w) not in erased_words] if words else []
+            rects = word_boxes_small(eligible_words, Ws, field)
+            keep = (kept | source_art | source_balloon | e_j | gone) if sfx_k is not None else None
+            proof.add(original, v, zip((w["text"] for w in eligible_words), rects),
+                      S, keep, omitted if excluded else None)
         full = np.maximum(full, mask)
     if sfx_k is not None:
         # Use the original print in source-selected balloons and around the rim of translated
@@ -7108,7 +7125,7 @@ def shared_art(img, en_all, en_valid, seg):
     return float(d[v].mean()) < ART_MIN_FRAC
 
 
-def lens_residue(paths, latin=None):
+def lens_residue(paths, latin=None, reads=None):
     """OCR pages with Google Lens; return {path: [boxes of lines that are still source text]}.
 
     Thai source: lines containing Thai. Latin-script source: `latin` maps each path to
@@ -7118,6 +7135,8 @@ def lens_residue(paths, latin=None):
     if found is None:
         return {}
     data = found
+    if reads is not None:
+        reads.update(data)
     if latin is not None:
         return {p: [s for s in segs if latin_leftover(s, *latin.get(p, ([], "")))] for p, segs in data.items()}
     return {p: [s for s in segs if THAI.search(s["text"])] for p, segs in data.items()}
@@ -7131,13 +7150,13 @@ def tiny_detection(seg, min_box=TINY_BOX):
     return len(THAI.findall(seg["text"])) == 1 and seg["w"] < min_box and seg["h"] < min_box
 
 
-def verify_pages(files, min_box=TINY_BOX, latin=None, results=None):
+def verify_pages(files, min_box=TINY_BOX, latin=None, results=None, reads=None):
     """Re-OCR the patched pages; return ([remaining line, ...], ignored tiny detection count).
 
     Lines are dicts with page/text/x/y/w/h, sorted by page and position. Returns (None, 0) when
     the Lens pass fails, so a failed OCR is never reported as "no Thai left".
     """
-    residue = lens_residue(list(files), latin)
+    residue = lens_residue(list(files), latin, reads)
     if not residue or residue.keys() != files.keys():
         return None, 0
     remaining, ignored = [], 0
@@ -7169,6 +7188,66 @@ def write_page(path, image):
         raise OSError(f"cannot write {path}")
 
 
+def copy_english(path, dest, decoded=None):
+    if path.suffix.lower() == ".png":
+        shutil.copyfile(path, dest)
+    else:
+        write_page(dest, decoded if decoded is not None else read(path))
+
+
+def finish_verification(out, plan, en_pages, sources, reports, remaining):
+    """Expand rejected spreads back to their originals before archiving, in reading order."""
+    final, pages = [], []
+    for k, (indices, src, reason) in enumerate(plan):
+        info = reports.get(k, {})
+        info.update(english=indices, source=src, first_output=len(final), reason=reason)
+        pages.append(info)
+        if info.get("failures"):
+            info["reason"] = "visual fallback"
+            final.extend(([i], None, "visual fallback") for i in indices)
+        else:
+            final.append((indices, src, reason))
+    # An expanded spread only moves later pages right. Never overwrite a pending input.
+    for k in reversed(range(len(plan))):
+        info = pages[k]
+        j = info["first_output"]
+        if info["reason"] == "visual fallback":
+            for i in info["english"]:
+                copy_english(en_pages[i], out / f"{j:03d}.png")
+                print(f"page {j:03d}: copied English {i:03d} (visual fallback)")
+                j += 1
+        elif j != k:
+            (out / f"{k:03d}.png").replace(out / f"{j:03d}.png")
+        debug = out / f"debug_{k:03d}.jpg"
+        if j != k and debug.exists():
+            debug.replace(out / f"debug_{info['first_output']:03d}.jpg")
+    errors = []
+    if [i for ids, _, _ in final for i in ids] != list(range(len(en_pages))):
+        errors.append("English page order or coverage")
+    for k, (indices, src, _) in enumerate(final):
+        img = read(out / f"{k:03d}.png")
+        if src is None:
+            if not np.array_equal(img, read(en_pages[indices[0]])):
+                errors.append(f"page {k}: English copy differs")
+        elif img.shape != read(sources[src]).shape:
+            errors.append(f"page {k}: source dimensions differ")
+    if remaining is not None:
+        remaining = [dict(r, page=pages[r["page"]]["first_output"]) for r in remaining
+                     if not pages[r["page"]].get("failures")]
+    passed = remaining == [] and not errors
+    report = dict(verified=passed, pages=pages, remaining=remaining, integrity_errors=errors)
+    path = out / "verification.json"
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(path)
+    print(f"visual: {sum(len(p.get('repairs', [])) for p in pages)} line repairs, "
+          f"{sum(p['reason'] == 'visual fallback' for p in pages)} rejected hybrids, "
+          f"{sum(len(p.get('ocr_disagreements', [])) for p in pages)} OCR disagreements, report {path}")
+    for error in errors:
+        print(f"verify: {error}")
+    return final, remaining, passed
+
+
 def main(argv=None):
     """Render the chapter. Return its output plan, or None if requested verification failed."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -7182,8 +7261,7 @@ def main(argv=None):
                          "matching Lens lines on the source page instead of by script")
     ap.add_argument("--no-lens", action="store_true", help="skip the Google Lens leftover-Thai check")
     ap.add_argument("--verify", action="store_true",
-                    help="re-OCR the patched pages with Lens and report Thai lines that are still "
-                         "there (implies the Lens step; skipped with --no-lens)")
+                    help="check lettering, artwork, OCR and page integrity and write verification.json")
     ap.add_argument("--black", type=int, metavar="N", help="Thai black point for the levels fix (default: measured)")
     ap.add_argument("--min-gain", type=float, default=1.25,
                     help="skip the transplant when Thai is less than this many times the English resolution")
@@ -7214,6 +7292,12 @@ def main(argv=None):
                          f".pth/.safetensors path; weights download to {MODEL_DIR} on first use. "
                          f"Needs spandrel (+ torch for a GPU)")
     a = ap.parse_args(argv)
+    if a.verify:
+        if a.no_lens or a.no_words:
+            ap.error("--verify requires Lens and English word boxes")
+        # Also support python -P transplant.py.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import visual_qa
 
     en_pages, th_pages = list_pages(a.en_dir), list_pages(a.th_dir)
     if not en_pages or not th_pages:
@@ -7245,15 +7329,16 @@ def main(argv=None):
         if src is None:
             i, = indices
             dest = out / f"{k:03d}.png"
-            if en_pages[i].suffix.lower() == ".png":
-                shutil.copyfile(en_pages[i], dest)
-            else:
-                write_page(dest, en_feats[i].img)
+            copy_english(en_pages[i], dest, en_feats[i].img)
             print(f"page {k:03d}: copied English {i:03d} ({reason})")
             continue
         source_index[k] = src
         inputs[k] = [(i, en_feats[i].img, pairs[i][2]) for i in indices]
     if not inputs:
+        if a.verify:
+            plan, _, passed = finish_verification(out, plan, en_pages, th_pages, {}, [])
+            if not passed:
+                return None
         print(f"wrote {len(plan)} pages to {out}")
         return plan
 
@@ -7271,6 +7356,7 @@ def main(argv=None):
         print(f"donor editions: {len(a.donor)} ({', '.join(str(len(e)) for e in donors.eds)} pages)")
 
     results = {}
+    proofs = {}
     sfx_pages = {}  # page -> sound effects kept from the source (MT_KEEP_SFX)
     end_fill = {}  # page -> source end-plate rects filled from a donor
     # prep maps output indices to [(en index, en, Wf, Ws, S, a)].
@@ -7436,6 +7522,7 @@ def main(argv=None):
                                                   words[i] if words else None, text_src):
                     sfx_pages[k] = sfx_pages[k] | printed
         dn = donors.for_page(cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), source_index[k]) if donors else None
+        proof = visual_qa.Reference(th_l.shape[:2]) if a.verify else None
         res, en_all, en_valid, full, lstats, sregions = transplant_page(
             th_l, items, dbg, local=not a.no_local_align,
             stray=not a.no_stray, page=k,
@@ -7443,7 +7530,10 @@ def main(argv=None):
             sr_everywhere=regular, tone=regular and not a.no_tone, curve=not a.no_curve,
             src_words=None if a.no_words else src_found.get(source_pages[k]),
             exclude=[None if src_end else plates.get(i) for i, *_ in prep[k]], rebuild=not a.no_rebuild,
-            donors=dn, sfx_masks=sfx_masks)
+            donors=dn, sfx_masks=sfx_masks, proof=proof)
+        if proof is not None:
+            proof.freeze(full)
+            proofs[k] = proof
         if k == len(plan) - 1 and src_found.get(source_pages[k]):
             end_fill[k] = fill_src_end(res, cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), src_found[source_pages[k]], dn)
             if end_fill[k]:
@@ -7521,12 +7611,27 @@ def main(argv=None):
                 patch_residue(img, *map(_unpack_img, results[k]), boxes)
                 write_page(f, img)
         if a.verify:
+            reports, final_reads = {}, {}
+            for f, k in files.items():
+                img = read(f)
+                raw_source = read(source_pages[k])
+                source = cv2.LUT(raw_source, levels_lut(page_black.get(k, B)))
+                # A mocked or future no-op compositor may return the untouched source. In
+                # that case its pixels are the correct visual reference, including the
+                # source's original black point.
+                inspect_source = raw_source if np.array_equal(img, raw_source) else source
+                reports[k] = proofs.pop(k).inspect(visual_qa.gray(inspect_source), img,
+                                                   end_fill.get(k, []))
+                if reports[k]["repairs"]:
+                    write_page(f, img)
             if (not words_complete or len(src_found) != len(files) or
                     (latin_src and not words) or residue.keys() != files.keys()):
                 remaining, ignored = None, 0
             else:
-                remaining, ignored = verify_pages(files, latin=latin, results=results)
-            verified = remaining == []
+                remaining, ignored = verify_pages(files, latin=latin, results=results, reads=final_reads)
+                for f, reads in final_reads.items():
+                    visual_qa.compare_reads(reports[files[f]], reads)
+            plan, remaining, verified = finish_verification(out, plan, en_pages, th_pages, reports, remaining)
             if remaining is None:
                 print("verify: Lens pass failed, results unknown")
             else:
@@ -7544,4 +7649,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    if main() is None:
+        sys.exit("verification failed")
