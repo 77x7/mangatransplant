@@ -2111,7 +2111,7 @@ def repair_caption_texture(out, source, english, active, protected, forbid, coar
     caption_edges = np.zeros_like(active)
     # The source-texture repair needs a narrow separation halo. The global
     # screen-text ring is intentionally wider for isolated sound effects.
-    caption_ring = min(SY_RING, 1)
+    caption_ring = SY_RING
     if len(donors) < 2 or not coarse.any():
         return repaired, caption_edges
 
@@ -2324,7 +2324,7 @@ def caption_donor_art(source, english, region, exposed, donors):
 def repair_separate_captions(out, source, english, alpha, words, src_words, protected, donors):
     """Restore print where the two editions place a floating caption in separate spots."""
     repaired = np.zeros_like(protected)
-    caption_ring = min(SY_RING, 1)
+    caption_ring = SY_RING
     if words is None or src_words is None:
         return repaired
 
@@ -4480,10 +4480,7 @@ def render_letter_edges(guide, raw, paste, rects, scale, en, Wf, shifts):
             continue
         sample = None
         if en is not None and os.environ.get("MT_SMALL_PRINT", "1") != "0":
-            original_gray = cv2.cvtColor(raw[sl], cv2.COLOR_BGR2GRAY)
-            textured = float(np.mean((original_gray > 35) & (original_gray < 220))) > 0.22
-            model_name = "mangajanai" if textured else "animevideov3"
-            sample = _sample_print(en, Wf, shifts, x, y, w, h, model_name)
+            sample = _sample_print(en, Wf, shifts, x, y, w, h, "animevideov3")
         if sample is None:
             smooth = original
         else:
