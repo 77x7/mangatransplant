@@ -14,6 +14,8 @@ python3 -P mangatransplant.py 100274 --last   # latest Kagurabachi chapter
 python3 -P mangatransplant.py 100274 -c 139   # one chapter (repeat -c for more)
 python3 -P mangatransplant.py 100274 -b 130 -e 139
 MT_PAGE_WORKERS=1 python3 -P mangatransplant.py 100274 -b 130 -e 139 --verify -o /path/to/staging
+# Replace MANGA Plus English lettering on an existing English TCB scan
+python3 -P transplant.py /path/to/mplus /path/to/tcb /path/to/out --replace-english --verify
 ```
 
 CBZ files contain full-resolution PNGs by default. Explicit `--quality N` selects JPEG for hybrid pages. Copied English pages always stay lossless. PNG inputs are copied directly and JPEG inputs retain their decoded pixels at their original size.
@@ -49,6 +51,9 @@ The Thai edition of Ichi, Akane and One Piece erases the Japanese sound effects 
 8. Safety net: Google Lens OCRs each finished page (`lens_scan.mjs`). Any line still containing Thai script gets the English pixels pasted over it. For a Latin-script source (French, Spanish) script can't tell it from English, so Lens reads the source pages too: a source line read again at the same spot on the finished page, and not also on the English page, counts as left over. Skip with `--no-lens`. `--verify` OCRs the patched pages once more and prints every Thai line that survived (`verify: page NNN: "<text>" at x,y,w,h`); one-glyph boxes under 20 px are counted as `ignored` because they are usually Lens reading an art shape.
 
 `transplant.py EN_DIR TH_DIR OUT_DIR --debug` runs steps 2-8 on folders you already have and writes mask overlays.
+`--replace-english` is for a high-resolution English source such as a TCB scan. It keeps the source artwork,
+uses the MANGA Plus English folder as the lettering donor, and verifies the replacement as an English-to-English
+operation. It does not apply to volume editions that already meet the quality threshold.
 
 ## Super-resolution models (`--sr`)
 
