@@ -5731,6 +5731,10 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             mask, jp = drop_sfx(mask, k_j, sfx_t | t_j, t_j, p_j, en_line_mask(en_words, Wf, (H, Wd)))
             # Build the English line mask from the reads still eligible for paste ("GONG" is erased).
             en_ln = sfx_english_line_mask([w for w in en_words or [] if id(w) not in erased_words], Wf, k_j)
+            # Classified source dialogue must be fully covered outside mapped English lines so its
+            # outer OCR strokes do not survive when the editions reflow a paragraph. The synth
+            # rebuild below fills that hole from the source print and aligned donors.
+            mask[sfx_t & ~en_ln] = 255
             dropped = (original_mask > 127) & (mask <= 127) & en_ln
             jp |= e_j
             # A donor label over source lettering has no eligible English pixels left to
@@ -6014,17 +6018,11 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 alpha[letters, 0] = np.maximum(alpha[letters, 0], original_mask[letters] / 255)
                 full[letters] = np.maximum(full[letters], original_mask[letters])
         out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
-        if sfx_t is not None:
-            # A source paragraph can be wider or taller than the English OCR
-            # boxes. The ordinary difference mask then leaves its outer strokes
-            # behind. Paste the aligned English guide across the classified
-            # source text so the paragraph is replaced as one unit.
-            out[sfx_t > 0] = en_c[sfx_t > 0]
-            # A kept source label can overlap a donor label that was removed from the
-            # English guide. Restore the source pixels in that narrow overlap so the
-            # ownership decision does not leave a pale inpainted patch.
-            if e_j is not None and e_j.any():
-                out[e_j] = source[e_j]
+        # A kept source label can overlap a donor label that was removed from the
+        # English guide. Restore the source pixels in that narrow overlap so the
+        # ownership decision does not leave a pale inpainted patch.
+        if sfx_k is not None and e_j is not None and e_j.any():
+            out[e_j] = source[e_j]
         if compose == "synth" and SY_RESTYLE and donors and src_rects and words and words[j]:
             eligible = np.where(~(kept | speech), mask, 0) if sfx_k is not None else mask
             rebuild_display_lines(out, source, en_c, eligible, src_rects,
