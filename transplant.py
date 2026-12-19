@@ -2109,11 +2109,12 @@ def repair_caption_texture(out, source, english, active, protected, forbid, coar
     """Continue stipple and hatching under captions, recording the ink for final rendering."""
     repaired = np.zeros_like(active)
     caption_edges = np.zeros_like(active)
+    caption_outline = np.zeros_like(active)
     # The source-texture repair needs a narrow separation halo. The global
     # screen-text ring is intentionally wider for isolated sound effects.
-    caption_ring = SY_RING
+    caption_ring = max(SY_RING, 8)
     if len(donors) < 2 or not coarse.any():
-        return repaired, caption_edges
+        return repaired, caption_edges, caption_outline
 
     def grow(mask, radius):
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
@@ -2219,8 +2220,9 @@ def repair_caption_texture(out, source, english, active, protected, forbid, coar
         # Keep a fallback in the fill for feathered areas. Where the mask is
         # solid, let the normal lettering pass sample the unsharpened strokes.
         caption_edges[sl] |= edge
+        caption_outline[sl] |= paint & (outline > 0) & ~glyph
         repaired[sl] |= used | paint
-    return repaired, caption_edges
+    return repaired, caption_edges, caption_outline
 
 
 def caption_underprint(out, source, guide, caption, lettering, donors):
@@ -2324,7 +2326,7 @@ def caption_donor_art(source, english, region, exposed, donors):
 def repair_separate_captions(out, source, english, alpha, words, src_words, protected, donors):
     """Restore print where the two editions place a floating caption in separate spots."""
     repaired = np.zeros_like(protected)
-    caption_ring = SY_RING
+    caption_ring = max(SY_RING, 8)
     if words is None or src_words is None:
         return repaired
 
@@ -3000,9 +3002,11 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
         out, hole, flat_letter = restyle_screen_text(out, tg, eg, en_c, hole, flat_letter, glow, screen, near,
                                                      eletter, forbid, sdark, speck[slab], src_words, words)
     caption_edges = None
+    caption_outline = None
     if SY_RESTYLE and donors and words is not None and coarse.any():
-        caption, caption_edges = repair_caption_texture(out, source, english, (alpha > 0.05) | hole,
-                                                        blank_used | donor, forbid, coarse, words, dots, donors)
+        caption, caption_edges, caption_outline = repair_caption_texture(
+            out, source, english, (alpha > 0.05) | hole, blank_used | donor,
+            forbid, coarse, words, dots, donors)
         hole |= caption
         flat_letter &= ~caption
         if os.environ.get("MT_LOCKDBG") and caption.any():
@@ -3019,6 +3023,9 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
         # lettering edge must remain the English scan's actual antialiasing.
         out[caption_edges] = en_c[caption_edges]
         opaque |= caption_edges
+    if caption_outline is not None:
+        out[caption_outline] = 255
+        opaque |= caption_outline
     if blank_used.any():
         # Apply accepted pixels at full weight without changing the surrounding paste feather.
         out[blank_used] = blank_screen[blank_used, None]
@@ -4412,7 +4419,7 @@ def _sample_print(en, Wf, shifts, x, y, w, h, name):
             return None
         hi = model.upscale(tile)
     # Map pixel centres through both scales. Leave the rest of the panel alone.
-    hi = cv2.GaussianBlur(hi, (0, 0), 0.85)
+    hi = cv2.GaussianBlur(hi, (0, 0), 0.35)
     return cv2.remap(hi, (u - x0 + 0.5) * model.scale - 0.5, (v - y0 + 0.5) * model.scale - 0.5,
                      cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
@@ -4441,6 +4448,7 @@ def render_letter_edges(guide, raw, paste, rects, scale, en, Wf, shifts):
     only after ownership is settled. Keep the paste mask and rebuilt paper intact.
     """
     lines = np.zeros(paste.shape, np.uint8)
+    owned = np.zeros(paste.shape, bool)
     for center, (w, h), angle in rects:
         height = min(w, h)
         if not (8 <= height <= 30 and max(w, h) >= 1.4 * height):
@@ -4497,6 +4505,8 @@ def render_letter_edges(guide, raw, paste, rects, scale, en, Wf, shifts):
                 smooth[fallback | changed] = original[fallback | changed]
         take = use & edge & (ink | (labels == 0))
         guide[sl][take] = clean_lettering(smooth, sharpen=False)[take, None]
+        owned[sl][take] = True
+    return owned
 
 
 def angled_lettering(en_words, Wf, src_words, shape):
@@ -6411,8 +6421,10 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             paste = (alpha[..., 0] > 0.95) & (v > 0) & (mask > 127)
             if sfx_k is not None:
                 paste &= ~(kept | source_art | angled | e_j | gone)
-            render_letter_edges(en_c, en_w, paste, word_boxes_small(reads, Ws, field), S,
-                                en if en_sr is None else None, Wf, shifts)
+            letter_opaque = render_letter_edges(en_c, en_w, paste,
+                                                word_boxes_small(reads, Ws, field), S,
+                                                en if en_sr is None else None, Wf, shifts)
+            alpha[letter_opaque] = 1
         out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
         # A kept source label can overlap a donor label that was removed from the
         # English guide. Restore the source pixels in that narrow overlap so the
