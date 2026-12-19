@@ -2109,6 +2109,9 @@ def repair_caption_texture(out, source, english, active, protected, forbid, coar
     """Continue stipple and hatching under captions, recording the ink for final rendering."""
     repaired = np.zeros_like(active)
     caption_edges = np.zeros_like(active)
+    # The source-texture repair needs a narrow separation halo. The global
+    # screen-text ring is intentionally wider for isolated sound effects.
+    caption_ring = min(SY_RING, 1)
     if len(donors) < 2 or not coarse.any():
         return repaired, caption_edges
 
@@ -2182,13 +2185,13 @@ def repair_caption_texture(out, source, english, active, protected, forbid, coar
                 agreement = np.abs(tone - other_tone) < np.where(tone < 170, 30, 17)
                 agreement = ~grow(~agreement, 2) | (aligned & (tone < 135) & (other_tone < 125))
                 backed |= other_valid & agreement
-            backed |= (distance > SY_RING + 7) & ~grow(np.abs(tone - eng_tone) >= 15, 3)
+            backed |= (distance > caption_ring + 7) & ~grow(np.abs(tone - eng_tone) >= 15, 3)
             backed |= ~grow(cv2.boxFilter(np.abs(cv2.GaussianBlur(art, (0, 0), 1) - src_fine),
                                           -1, (7, 7)) >= 10, 1)
             take = valid & backed & target & ~used
             rebuilt[take] = art[take]
             used |= take
-        outline = np.clip(SY_RING + 0.5 - distance, 0, 1)
+        outline = np.clip(caption_ring + 0.5 - distance, 0, 1)
         visible = target & (outline == 0)
         if not visible.any() or np.count_nonzero(used & visible) < 0.90 * visible.sum():
             continue
@@ -2321,6 +2324,7 @@ def caption_donor_art(source, english, region, exposed, donors):
 def repair_separate_captions(out, source, english, alpha, words, src_words, protected, donors):
     """Restore print where the two editions place a floating caption in separate spots."""
     repaired = np.zeros_like(protected)
+    caption_ring = min(SY_RING, 1)
     if words is None or src_words is None:
         return repaired
 
@@ -2377,7 +2381,7 @@ def repair_separate_captions(out, source, english, alpha, words, src_words, prot
             contours, _ = cv2.findContours(ink.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             silhouette = cv2.drawContours(ink.astype(np.uint8), contours, -1, 1, cv2.FILLED)
             distance = cv2.distanceTransform(1 - silhouette, cv2.DIST_L2, 5)
-            outline = np.clip(SY_RING + 0.5 - distance[region, None], 0, 1)
+            outline = np.clip(caption_ring + 0.5 - distance[region, None], 0, 1)
             restored = source[sl][region] * (1 - outline) + 255 * outline
             edge = (cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)[region]
             restored[edge] = np.minimum(255, eng[region][edge, None] * (255.0 / 225))
@@ -4476,7 +4480,10 @@ def render_letter_edges(guide, raw, paste, rects, scale, en, Wf, shifts):
             continue
         sample = None
         if en is not None and os.environ.get("MT_SMALL_PRINT", "1") != "0":
-            sample = _sample_print(en, Wf, shifts, x, y, w, h, "animevideov3")
+            original_gray = cv2.cvtColor(raw[sl], cv2.COLOR_BGR2GRAY)
+            textured = float(np.mean((original_gray > 35) & (original_gray < 220))) > 0.22
+            model_name = "mangajanai" if textured else "animevideov3"
+            sample = _sample_print(en, Wf, shifts, x, y, w, h, model_name)
         if sample is None:
             smooth = original
         else:
@@ -6418,7 +6425,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         if compose == "synth" and SY_RESTYLE and donors and src_rects and words and words[j]:
             eligible = np.where(~(kept | speech), mask, 0) if sfx_k is not None else mask
             rebuild_display_lines(out, source, en_c, eligible, src_rects,
-                                  word_boxes_small(words[j], Ws, field), S, donors, marks)
+                                  word_boxes_small(words[j], Ws, field), S, donors, marks | opaque)
         if sfx_art is not None:
             out[sfx_art] = source[sfx_art]
         if sfx_paper is not None:
