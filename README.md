@@ -47,6 +47,8 @@ The Thai edition of Ichi, Akane and One Piece erases the Japanese sound effects 
 
 ## Super-resolution models (`--sr`)
 
+For dark dialogue on light paper, the compositor samples letter edges separately from the contrast curve it learns from the artwork. This keeps antialiasing consistent across pages. When running `transplant.py` without a full-page model, it can use locally cached `animevideov3` weights for these strokes and `mangajanai` for tiny angled print. These crops never trigger a download. Without weights, the compositor uses the aligned English pixels. Set `MT_SMALL_PRINT=0` to disable both crop models. The downloader's `--no-sr` option disables them too.
+
 | `--sr` | model | ~s per English page | peak VRAM |
 | --- | --- | --- | --- |
 | `mangajanai` (default) | 4x_MangaJaNai_1200p_V1_ESRGAN | 3.0 | 1.4 GB |

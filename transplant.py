@@ -4333,10 +4333,10 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, k
 _text_model_lock = threading.Lock()
 
 
-@functools.lru_cache(maxsize=1)
-def _text_model():
-    """Reuse the local manga upscaler for small print. Never fetch weights implicitly."""
-    path = MODEL_DIR / MODELS["mangajanai"][0]
+@functools.lru_cache(maxsize=2)
+def _text_model(name="mangajanai"):
+    """Reuse local lettering models. Never fetch weights implicitly."""
+    path = MODEL_DIR / MODELS[name][0]
     if not path.is_file():
         return None
     try:
@@ -4345,6 +4345,30 @@ def _text_model():
     except ImportError:
         return None
     return SuperRes(path, cpu=True)
+
+
+def _sample_print(en, Wf, shifts, x, y, w, h, name):
+    """Sample one crop directly from the original, with a single subpixel alignment."""
+    sl = np.s_[y:y + h, x:x + w]
+    yy, xx = np.mgrid[y:y + h, x:x + w].astype(np.float32)
+    if shifts:
+        xx += shifts[0][sl]
+        yy += shifts[1][sl]
+    u = Wf[0, 0] * xx + Wf[0, 1] * yy + Wf[0, 2]
+    v = Wf[1, 0] * xx + Wf[1, 1] * yy + Wf[1, 2]
+    x0, y0 = max(0, int(u.min()) - 16), max(0, int(v.min()) - 16)
+    tile = en[y0:int(v.max()) + 18, x0:int(u.max()) + 18]
+    if min(tile.shape[:2]) < 16:
+        return None
+    with _text_model_lock:
+        model = _text_model(name)
+        if model is None:
+            return None
+        hi = model.upscale(tile)
+    # Map pixel centres through both scales. Leave the rest of the panel alone.
+    hi = cv2.GaussianBlur(hi, (0, 0), 0.85)
+    return cv2.remap(hi, (u - x0 + 0.5) * model.scale - 0.5, (v - y0 + 0.5) * model.scale - 0.5,
+                     cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
 
 def upscale_small_print(guide, en, Wf, shifts, region):
@@ -4356,27 +4380,72 @@ def upscale_small_print(guide, en, Wf, shifts, region):
         if area < 120 or max(w, h) > 320:
             continue
         sl = np.s_[y:y + h, x:x + w]
-        yy, xx = np.mgrid[y:y + h, x:x + w].astype(np.float32)
-        if shifts:
-            xx += shifts[0][sl]
-            yy += shifts[1][sl]
-        u = Wf[0, 0] * xx + Wf[0, 1] * yy + Wf[0, 2]
-        v = Wf[1, 0] * xx + Wf[1, 1] * yy + Wf[1, 2]
-        x0, y0 = max(0, int(u.min()) - 16), max(0, int(v.min()) - 16)
-        tile = en[y0:int(v.max()) + 18, x0:int(u.max()) + 18]
-        if min(tile.shape[:2]) < 16:
+        sample = _sample_print(en, Wf, shifts, x, y, w, h, "mangajanai")
+        if sample is None:
             continue
-        with _text_model_lock:
-            model = _text_model()
-            if model is None:
-                return
-            hi = model.upscale(tile)
-        # Map pixel centres through both scales. Leave the rest of the panel alone.
-        hi = cv2.GaussianBlur(hi, (0, 0), 0.85)
-        sample = cv2.remap(hi, (u - x0 + 0.5) * model.scale - 0.5, (v - y0 + 0.5) * model.scale - 0.5,
-                           cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
         use = labels[sl] == i
         guide[sl][use] = clean_lettering(sample, sharpen=False)[use]
+
+
+def render_letter_edges(guide, raw, paste, rects, scale, en, Wf, shifts):
+    """Give black lettering a consistent edge independent of the page's art contrast.
+
+    The sharpened guide is useful for deciding what to paste, but the curve learned
+    from halftones can turn its antialiasing into lumps. Sample the original ink
+    only after ownership is settled. Keep the paste mask and rebuilt paper intact.
+    """
+    lines = np.zeros(paste.shape, np.uint8)
+    for center, (w, h), angle in rects:
+        height = min(w, h)
+        if not (8 <= height <= 30 and max(w, h) >= 1.4 * height):
+            continue
+        pad = 0.5 * height
+        box = cv2.boxPoints((center, (w + pad, h + pad), angle)) / scale
+        cv2.fillConvexPoly(lines, np.rint(box).astype(np.int32), 1)
+    _, groups, boxes, _ = cv2.connectedComponentsWithStats(lines)
+    for i, (x, y, w, h, area) in enumerate(boxes[1:], 1):
+        if area < 150 or w * h * scale ** 2 > 120000:
+            continue
+        sl = np.s_[y:y + h, x:x + w]
+        use = (groups[sl] == i) & paste[sl]
+        if not use.any():
+            continue
+        before = cv2.cvtColor(guide[sl], cv2.COLOR_BGR2GRAY)
+        original = cv2.cvtColor(raw[sl], cv2.COLOR_BGR2GRAY)
+        # Require whole, high-contrast glyphs on light paper. Exclude clipped
+        # strokes, art running out of the box and ink moved by an edge slide.
+        n, labels, stats, _ = cv2.connectedComponentsWithStats((before < 128).astype(np.uint8))
+        left, top, width, height, size = stats.T
+        inside = np.bincount(labels[use & (original < 160)], minlength=n)
+        glyph = (inside >= 0.9 * size) & (size >= 6) & (height * scale <= 33) & (width * scale <= 48)
+        glyph &= (left > 1) & (top > 1) & (left + width < w - 1) & (top + height < h - 1)
+        glyph[0] = False
+        if np.count_nonzero(glyph & (height * scale >= 6)) < 2:
+            continue
+        ink = glyph[labels]
+        kernel = np.ones((3, 3), np.uint8)
+        inner = cv2.dilate(ink.astype(np.uint8), kernel)
+        edge = cv2.dilate(inner, kernel) > 0
+        # Measure the paper beyond the first antialiased pixel.
+        rim = edge & (inner == 0) & (labels == 0)
+        if not rim.any() or (before[rim] > 225).mean() < 0.9:
+            continue
+        if np.ptp(raw[sl][edge], axis=1).max() > CO_CHROMA:
+            continue
+        sample = None
+        if en is not None and os.environ.get("MT_SMALL_PRINT", "1") != "0":
+            sample = _sample_print(en, Wf, shifts, x, y, w, h, "animevideov3")
+        if sample is None:
+            smooth = original
+        else:
+            smooth = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY)
+            # Keep the original contours if the model invents or drops a stroke.
+            changed = ((smooth < 100) & (cv2.erode(original, kernel) > 160)) | (
+                       (original < 100) & (cv2.erode(smooth, kernel) > 160))
+            if changed[edge].any():
+                smooth = original
+        take = use & edge & (ink | (labels == 0))
+        guide[sl][take] = clean_lettering(smooth, sharpen=False)[take, None]
 
 
 def angled_lettering(en_words, Wf, src_words, shape):
@@ -5844,15 +5913,21 @@ def restore_punctuation(out, source, english, mask, original, valid, protected, 
         stats, xy = parts[ids], centers[ids]
         left, top = stats[:, :2].min(axis=0)
         right, bottom = (stats[:, :2] + stats[:, 2:4]).max(axis=0)
-        if aligned_dots(stats, xy):
+        dots = aligned_dots(stats, xy)
+        if dots:
             # The source also prints the mark, possibly a few pixels off the English baseline.
             if not (original[top:bottom, left:right] > 127).any():
                 continue
             x0, y0 = max(0, left - search), max(0, top - search)
             sample = src[y0:bottom + search, x0:right + search]
             _, _, source_stats, source_xy = cv2.connectedComponentsWithStats((sample < 128).astype(np.uint8))
-            source_stats = source_stats[1:]
-            if not aligned_dots(source_stats, source_xy[1:]):
+            # The search margin can graze the previous line. Count only complete
+            # components. The smaller paste margin must still be clear paper.
+            sx, sy, sw, sh, _ = source_stats.T
+            complete = (sx > 0) & (sy > 0) & (sx + sw < sample.shape[1]) & (sy + sh < sample.shape[0])
+            complete[0] = False
+            source_stats = source_stats[complete]
+            if not aligned_dots(source_stats, source_xy[complete]):
                 continue
             left = min(left, x0 + source_stats[:, 0].min())
             top = min(top, y0 + source_stats[:, 1].min())
@@ -5882,6 +5957,12 @@ def restore_punctuation(out, source, english, mask, original, valid, protected, 
         paper = (src[patch] >= 225) & (eng[patch] >= 225)
         rim = np.ones_like(paper)
         rim[margin:-margin, margin:-margin] = False
+        if dots:
+            # Both boxes end at the 128 threshold. Their first exterior pixel
+            # can still be antialiased, especially on a three-pixel dot.
+            fringe = cv2.dilate(((src[patch] < 128) | (eng[patch] < 128)).astype(np.uint8),
+                                np.ones((3, 3), np.uint8)) > 0
+            paper |= fringe & (src[patch] >= 128) & (eng[patch] >= 128)
         if paper[rim].mean() < 0.94:
             continue
         error = np.abs(out[patch][..., 0].astype(np.int16) - english[patch][..., 0])
@@ -6056,6 +6137,9 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             sr_regions[1] += n - 1
             choice = use_sr[lab]
             en_c = np.where(choice[..., None], en_c, en_lc)
+            # The edge pass needs the unsharpened version of the same pixels.
+            # Keep the model out of regions rejected for textured backgrounds.
+            np.copyto(en_w, en_l, where=(~choice)[..., None])
             # the Lens patch reads en_all: Lanczos everywhere, the model only inside flat regions
             en_all[v > 0] = en_lc[v > 0]
             sel = (v > 0) & choice
@@ -6270,6 +6354,14 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                 letters &= (v > 0) & ~(e_j | gone | source_art | source_balloon)
                 alpha[letters, 0] = np.maximum(alpha[letters, 0], original_mask[letters] / 255)
                 full[letters] = np.maximum(full[letters], original_mask[letters])
+        if words and words[j]:
+            reads = [w for w in words[j] if LATIN.search(w["text"])
+                     and (sfx_k is None or id(w) not in erased_words)]
+            paste = (alpha[..., 0] > 0.95) & (v > 0) & (mask > 127)
+            if sfx_k is not None:
+                paste &= ~(kept | source_art | angled | e_j | gone)
+            render_letter_edges(en_c, en_w, paste, word_boxes_small(reads, Ws, field), S,
+                                en if en_sr is None else None, Wf, shifts)
         out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
         # A kept source label can overlap a donor label that was removed from the
         # English guide. Restore the source pixels in that narrow overlap so the
