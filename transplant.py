@@ -2077,6 +2077,34 @@ def match_caption_print(gray, source, sample):
     return matched.astype(np.float32), corr
 
 
+def caption_glyphs(english, words):
+    """Separate outlined English ink from hatching before replacing caption art."""
+    ink = english < 85
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8))
+    ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    near = cv2.dilate(words.astype(np.uint8), ring) > 0
+    inside = np.bincount(labels[ink & near], minlength=n)
+    core = np.bincount(labels[english < 45], minlength=n)
+    _, _, width, height, area = stats.T
+    candidate = (inside >= 0.8 * area) & (area >= 8) & (width < 100) & (height < 75)
+    candidate[0] = False
+    glyph = candidate & (core >= 0.7 * area)
+
+    # Thin letters and the dots over them can be mostly antialiased. A clear
+    # outline is independent evidence for the whole component, even on dark art.
+    # Skip the first pixel of antialiasing. Hatching usually crosses this rim.
+    inner = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    for i in np.flatnonzero(candidate & ~glyph):
+        x, y, w, h, _ = stats[i]
+        if x < 3 or y < 3 or x + w + 3 > ink.shape[1] or y + h + 3 > ink.shape[0]:
+            continue
+        sl = np.s_[y - 3:y + h + 3, x - 3:x + w + 3]
+        part = (labels[sl] == i).astype(np.uint8)
+        rim = cv2.dilate(part, ring) > cv2.dilate(part, inner)
+        glyph[i] = (english[sl][rim] > 215).mean() >= 0.90
+    return glyph[labels]
+
+
 def repair_caption_texture(out, source, english, active, protected, forbid, coarse, words, dots, donors):
     """Continue exposed stipple and hatching under a caption from verified editions."""
     repaired = np.zeros_like(active)
@@ -2114,14 +2142,7 @@ def repair_caption_texture(out, source, english, active, protected, forbid, coar
             continue
         vx, vy = vx / length, vy / length
 
-        ink = eng < 85
-        n, components, shapes, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
-        inside = np.bincount(components[ink & grow(words[sl], 3)], minlength=n)
-        core = np.bincount(components[eng < 45], minlength=n)
-        _, _, width, height, area = shapes.T
-        glyphs = (inside >= 0.8 * area) & (core >= 0.7 * area) & (area >= 8) & (width < 100) & (height < 75)
-        glyphs[0] = False
-        glyph = glyphs[components] & group
+        glyph = caption_glyphs(eng, words[sl]) & group
         if glyph.sum() < 200:
             continue
         silhouette = glyph.astype(np.uint8)
@@ -3616,6 +3637,17 @@ def _translated_speech(lines, flags, paper_labels, english, labels, shapes):
         if len(distinct) >= 3:
             translated.add(i)
             continue
+        # On a diagram a short label can be isolated between two columns of
+        # explanatory text. Require a matching position and size in English,
+        # plus prose on both sides on the very same connected paper.
+        if any(abs(ey - y) < 0.35 * h and 0.7 * h < eh < 1.4 * h
+               and re.fullmatch(r"[A-Z]{4,}", t) for ey, eh, t in near):
+            sides = {np.sign(ex - x) for ex, ey, eh, t in by_paper[label]
+                     if w < abs(ex - x) < 10 * h and abs(ey - y) < 4 * h
+                     and 0.5 * h < eh < 1.5 * h and re.search(r"[a-z]{2,} [a-z]{2,}", t)}
+            if len(sides) == 2:
+                translated.add(i)
+                continue
         # A single punctuated English response inside a closed balloon also settles it (POIS / YES.).
         px, py, pw, ph, _ = shapes[label]
         if px > 0 and py > 0 and px + pw < W and py + ph < H and any(
