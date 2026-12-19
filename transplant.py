@@ -2112,7 +2112,7 @@ def repair_caption_texture(out, source, english, active, protected, forbid, coar
     caption_outline = np.zeros_like(active)
     # The source-texture repair needs a narrow separation halo. The global
     # screen-text ring is intentionally wider for isolated sound effects.
-    caption_ring = max(SY_RING, 8)
+    caption_ring = 3
     if len(donors) < 2 or not coarse.any():
         return repaired, caption_edges, caption_outline
 
@@ -2326,7 +2326,7 @@ def caption_donor_art(source, english, region, exposed, donors):
 def repair_separate_captions(out, source, english, alpha, words, src_words, protected, donors):
     """Restore print where the two editions place a floating caption in separate spots."""
     repaired = np.zeros_like(protected)
-    caption_ring = max(SY_RING, 8)
+    caption_ring = 3
     if words is None or src_words is None:
         return repaired
 
@@ -4504,7 +4504,9 @@ def render_letter_edges(guide, raw, paste, rects, scale, en, Wf, shifts):
                 fallback = cv2.dilate(rejected[labels].astype(np.uint8), kernel, iterations=2) > 0
                 smooth[fallback | changed] = original[fallback | changed]
         take = use & edge & (ink | (labels == 0))
-        guide[sl][take] = clean_lettering(smooth, sharpen=False)[take, None]
+        # Preserve the English scan's coverage. The global levels LUT expands
+        # antialiased strokes and can merge neighboring letters at this scale.
+        guide[sl][take] = smooth[take, None]
         owned[sl][take] = True
     return owned
 
