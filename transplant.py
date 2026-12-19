@@ -2106,10 +2106,11 @@ def caption_glyphs(english, words):
 
 
 def repair_caption_texture(out, source, english, active, protected, forbid, coarse, words, dots, donors):
-    """Continue exposed stipple and hatching under a caption from verified editions."""
+    """Continue stipple and hatching under captions, recording the ink for final rendering."""
     repaired = np.zeros_like(active)
+    caption_edges = np.zeros_like(active)
     if len(donors) < 2 or not coarse.any():
-        return repaired
+        return repaired, caption_edges
 
     def grow(mask, radius):
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
@@ -2212,8 +2213,11 @@ def repair_caption_texture(out, source, english, active, protected, forbid, coar
         window[paint] = np.rint(window[paint] * (1 - weight) + 255 * weight).astype(np.uint8)
         edge = paint & grow(glyph, 1)
         window[edge] = np.minimum(255, eng[edge, None] * (255.0 / 225)).astype(np.uint8)
+        # Keep a fallback in the fill for feathered areas. Where the mask is
+        # solid, let the normal lettering pass sample the unsharpened strokes.
+        caption_edges[sl] |= edge
         repaired[sl] |= used | paint
-    return repaired
+    return repaired, caption_edges
 
 
 def caption_underprint(out, source, guide, caption, lettering, donors):
@@ -2991,9 +2995,10 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     if SY_RESTYLE and glow.any():
         out, hole, flat_letter = restyle_screen_text(out, tg, eg, en_c, hole, flat_letter, glow, screen, near,
                                                      eletter, forbid, sdark, speck[slab], src_words, words)
+    caption_edges = None
     if SY_RESTYLE and donors and words is not None and coarse.any():
-        caption = repair_caption_texture(out, source, cv2.cvtColor(en_c, cv2.COLOR_BGR2GRAY).astype(np.float32),
-                                         (alpha > 0.05) | hole, blank_used | donor, forbid, coarse, words, dots, donors)
+        caption, caption_edges = repair_caption_texture(out, source, english, (alpha > 0.05) | hole,
+                                                        blank_used | donor, forbid, coarse, words, dots, donors)
         hole |= caption
         flat_letter &= ~caption
         if os.environ.get("MT_LOCKDBG") and caption.any():
@@ -3005,6 +3010,11 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
         cv2.imwrite(os.environ["MT_SRCMAP"], sm)
     soft = cv2.GaussianBlur(hole.astype(np.float32), (0, 0), 1.0)
     opaque = (flat_letter & solid) | white_letters
+    if caption_edges is not None:
+        # The texture rebuild owns the surrounding art, while the confirmed
+        # lettering edge must remain the English scan's actual antialiasing.
+        out[caption_edges] = en_c[caption_edges]
+        opaque |= caption_edges
     if blank_used.any():
         # Apply accepted pixels at full weight without changing the surrounding paste feather.
         out[blank_used] = blank_screen[blank_used, None]
@@ -4472,10 +4482,15 @@ def render_letter_edges(guide, raw, paste, rects, scale, en, Wf, shifts):
         else:
             smooth = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY)
             # Keep the original contours if the model invents or drops a stroke.
+            # A stray mark near one glyph shouldn't soften an entire paragraph.
             changed = ((smooth < 100) & (cv2.erode(original, kernel) > 160)) | (
                        (original < 100) & (cv2.erode(smooth, kernel) > 160))
-            if changed[edge].any():
-                smooth = original
+            changed &= edge & use
+            if changed.any():
+                near = cv2.dilate(changed.astype(np.uint8), kernel, iterations=2) > 0
+                rejected = np.bincount(labels[near & ink], minlength=n) > 0
+                fallback = cv2.dilate(rejected[labels].astype(np.uint8), kernel, iterations=2) > 0
+                smooth[fallback | changed] = original[fallback | changed]
         take = use & edge & (ink | (labels == 0))
         guide[sl][take] = clean_lettering(smooth, sharpen=False)[take, None]
 
