@@ -7088,6 +7088,31 @@ def main(argv=None):
     print(f"black point: {B} (source: {src}, {n} samples)")
     lut = levels_lut(B)
 
+    # Editions can mix scans with different black levels in one chapter. A chapter-wide
+    # LUT can crush the shadows on a color/title page whose own black point is lower.
+    # Measure each mapped source page independently and keep the chapter value only for
+    # pages without an English match.
+    page_black = {}
+    if a.no_black_fix:
+        page_black = {k: 0 for k in prep}
+    elif a.black is not None:
+        page_black = {k: B for k in prep}
+    else:
+        for k, entries in prep.items():
+            page_samples = [black_samples(asc, en, Ws) for _, en, Wf, Ws, S, asc in entries]
+            page_samples = [v for v in page_samples if v.size]
+            if page_samples:
+                bk, _, _ = black_point(np.concatenate(page_samples),
+                                       [cv2.cvtColor(th_feats[k].img, cv2.COLOR_BGR2GRAY)])
+                page_black[k] = max(0, min(60, bk))
+            else:
+                page_black[k] = B
+    if page_black and len(set(page_black.values())) > 1:
+        counts = {}
+        for value in page_black.values():
+            counts[value] = counts.get(value, 0) + 1
+        print("page black points: " + ", ".join(f"{value}={count}" for value, count in sorted(counts.items())))
+
     # A manga model redraws a regular halftone grid convincingly, so then it gets all lettering and
     # each patch's brightness is matched to the Thai print. Random stipple it turns into fine soft
     # dots, so there it only gets flat regions (bubbles), like the anime models.
@@ -7144,7 +7169,9 @@ def main(argv=None):
     def page_job(k):
         """One source page composited and written; returns its clip counts."""
         th = th_feats[k].img
-        th_l = cv2.LUT(th, lut)
+        page_B = page_black.get(k, B)
+        page_lut = levels_lut(page_B) if page_B != B else lut
+        th_l = cv2.LUT(th, page_lut)
         dbg = out / f"debug_{k:03d}.jpg" if a.debug else None
         full = None
         if k in prep:
@@ -7155,7 +7182,7 @@ def main(argv=None):
             items = []
             for i, en, Wf, Ws, S, asc in prep[k]:
                 en_sr = sr_pages[i].result() if i in sr_pages else None
-                items.append((en, en_sr, Wf, Ws, S, cv2.LUT(asc, lut)))
+                items.append((en, en_sr, Wf, Ws, S, cv2.LUT(asc, page_lut)))
             if os.environ.get("MT_DUMP"):  # dev: save one page's compositing inputs
                 import pickle
                 with open(Path(os.environ["MT_DUMP"]) / f"page_{k:03d}.pkl", "wb") as fh:
@@ -7218,12 +7245,12 @@ def main(argv=None):
         else:
             res = th_l
         th_feats[k].img = None  # (`th` above keeps it for the black-clip count)
-        if B > 0:
+        if page_B > 0:
             g = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY)
             outside = full == 0 if full is not None else np.ones(g.shape, bool)
             # Only solid areas clearly darker than the black point count: 1-2 px specks below B are
             # JPEG noise and line edges around the flat black fill, which clipping cannot harm.
-            dark = ((cv2.GaussianBlur(g, (5, 5), 0) < B - 6) & outside).astype(np.uint8)
+            dark = ((cv2.GaussianBlur(g, (5, 5), 0) < page_B - 6) & outside).astype(np.uint8)
             dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
             cv2.imwrite(str(out / f"{k:03d}.png"), res)  # lossless; packing step can recompress
             return int(np.count_nonzero(dark)), int(np.count_nonzero(outside))
