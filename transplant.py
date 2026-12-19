@@ -6801,6 +6801,9 @@ class EnglishWords:
 
 
 END_PLATE = re.compile(r"to be continued|next chapter|continued|final chapter|the end", re.I)
+# When replacing one English lettering pass with another, the source may retain the
+# series logo on the final plate. It is artwork/title branding, not a leftover line.
+SAME_LANGUAGE_END_PLATE = re.compile(END_PLATE.pattern + r"|one\s+piece", re.I)
 # the source edition's own end line ("À suivre !"), which the English plate used to cover;
 # "fim" (Portuguese "the end") whole-word only: end_plate still requires a dark plate behind it
 SRC_END = re.compile(r"suivre|continuar|continua|fortsetzung|ติดตาม|bersambung|продолжение|còn tiếp|\bfim\b", re.I)
@@ -7259,6 +7262,9 @@ def main(argv=None):
                     help="language of the high-res source edition (default: th). Any other value is "
                          "treated as Latin script (fr, es...): leftover source text is then found by "
                          "matching Lens lines on the source page instead of by script")
+    ap.add_argument("--replace-english", action="store_true",
+                    help="replace lettering on an existing English source scan with the English donor; "
+                         "use with a high-resolution TCB/source chapter")
     ap.add_argument("--no-lens", action="store_true", help="skip the Google Lens leftover-Thai check")
     ap.add_argument("--verify", action="store_true",
                     help="check lettering, artwork, OCR and page integrity and write verification.json")
@@ -7292,6 +7298,8 @@ def main(argv=None):
                          f".pth/.safetensors path; weights download to {MODEL_DIR} on first use. "
                          f"Needs spandrel (+ torch for a GPU)")
     a = ap.parse_args(argv)
+    if a.replace_english:
+        a.src_lang = "en"
     if a.verify:
         if a.no_lens or a.no_words:
             ap.error("--verify requires Lens and English word boxes")
@@ -7461,8 +7469,9 @@ def main(argv=None):
     plates = {}
     last = len(en_pages) - 1
     if words and last in words:
-        plates[last] = end_plate(inputs[len(plan) - 1][-1][1], words[last])
-        words[last] = [w for w in words[last] if not END_PLATE.search(w["text"])]
+        plate_rx = SAME_LANGUAGE_END_PLATE if a.replace_english else END_PLATE
+        plates[last] = end_plate(inputs[len(plan) - 1][-1][1], words[last], plate_rx)
+        words[last] = [w for w in words[last] if not plate_rx.search(w["text"])]
         if plates[last]:
             print(f"end plate: {len(plates[last])} on English page {last:03d}, left out")
 
@@ -7594,6 +7603,8 @@ def main(argv=None):
                 res_k = tuple(map(_unpack_img, results[files[f]]))
                 residue[f] = [b for b in residue[f] if not shared_art(img, *res_k, b)]
         for f, boxes in residue.items():
+            if a.replace_english and files[f] == last:
+                boxes = [b for b in boxes if not SAME_LANGUAGE_END_PLATE.search(b["text"])]
             sk = sfx_pages.get(files[f])
             if sk is not None:
                 bits, (sh, sw) = sk
@@ -7629,6 +7640,9 @@ def main(argv=None):
                 remaining, ignored = None, 0
             else:
                 remaining, ignored = verify_pages(files, latin=latin, results=results, reads=final_reads)
+                if a.replace_english and remaining:
+                    remaining = [r for r in remaining
+                                 if not (r["page"] == last and SAME_LANGUAGE_END_PLATE.search(r["text"]))]
                 for f, reads in final_reads.items():
                     visual_qa.compare_reads(reports[files[f]], reads)
             plan, remaining, verified = finish_verification(out, plan, en_pages, th_pages, reports, remaining)
