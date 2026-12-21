@@ -22,13 +22,17 @@ CBZ files contain full-resolution PNGs by default. Explicit `--quality N` select
 
 For a library run, use a separate output folder, one page worker on memory-constrained machines, and `--verify`. If OCR fails or detects remaining source lines, the command keeps the chapter's PNGs under `.pages/<title>/<chapter>/`, leaves any existing CBZ untouched, and continues to the next chapter. It exits with an error listing withheld chapters after the batch. OCR can miss visual defects, so keep the original library and spot-check new series before replacing anything.
 
-The argument is the **English** title ID (from `mangaplus.shueisha.co.jp/titles/<id>`). The source edition is found automatically. It is chosen per series, from measurements made on 2026-11-17 (`SOURCE` in `mangatransplant.py`):
+The argument is the **English** title ID (from `mangaplus.shueisha.co.jp/titles/<id>`). The downloader looks up the source edition automatically using the series preferences in `mangatransplant.py`.
 
 | Series | Source | Why |
 |---|---|---|
 | Ichi the Witch, Akane-banashi, One Piece | French | sharp, true black, keeps the Japanese sound effects with small labels |
-| Kagurabachi | Thai | sharpest edition; Thai keeps the Japanese sound effects on this series |
+| Kagurabachi | Portuguese | Keep the redrawn Portuguese sound effects and use English dialogue and narration. |
 | anything else | Thai | |
+
+For Portuguese Kagurabachi, the standalone downloader enables `--keep-sfx`. When using `transplant.py` directly, pass `--src-lang pt --keep-sfx --verify`. The compositor pairs local labels even when the editions put them on opposite sides of the drawing. It keeps the Portuguese effect and suppresses the paired English label. It can still use an English effect elsewhere on the page.
+
+Verification compares protected effect boxes with the original pixels after level correction, even when the final OCR misses the label. The page report records `checked_effect_boxes` and `suppressed_labels`. An unchanged effect that OCR flagged as leftover text can appear in `retained_effects`. A damaged effect or a detected duplicate triggers an English page fallback. Portuguese runs with `--keep-sfx --verify` also keep the English original when three distinct small labels disagree with OCR and lack a reliable visual check. For dense print with three or more unmeasurable labels below 0.6% of page height per character, a single disagreement on those labels triggers fallback. Unresolved source text still blocks the chapter. OCR can miss stylized lettering.
 
 The Thai edition of Ichi, Akane and One Piece erases the Japanese sound effects and draws large Thai ones; Spanish Ichi and Akane are softer than Thai; French Kagurabachi is the softest. These were measured on the latest chapters. Early chapters that came out in a French volume (Ichi and Akane chapter 1) use the volume's lettering, which redraws the big sound effects in French; there the pipeline pastes the English sound effect over a larger area. `--source es` keeps them intact at a softer resolution. `--source fr|es|th|...` overrides the choice. CBZ files go to `./transplanted` (`-o` to change).
 
@@ -53,7 +57,28 @@ The Thai edition of Ichi, Akane and One Piece erases the Japanese sound effects 
 `transplant.py EN_DIR TH_DIR OUT_DIR --debug` runs steps 2-8 on folders you already have and writes mask overlays.
 `--replace-english` is for a high-resolution English source such as a TCB scan. It keeps the source artwork,
 uses the MANGA Plus English folder as the lettering donor, and verifies the replacement as an English-to-English
-operation. It does not apply to volume editions that already meet the quality threshold.
+operation. Keep high-quality volume editions out of the batch.
+
+With `--replace-english --verify`, a framed logo on the final page anchors protection
+for the attached chapter number, scheduling note and angled editorial caption.
+The compositor restores the surrounding source texture while keeping clear of both
+editions' dialogue. Residual OCR still checks that texture. Only the detected print
+itself is exempt. For a recognizable sound label that collides with the print, the
+original effect stays in place and `source_effects_at_footer` lists the omitted label.
+Overlapping dialogue or a pixel mismatch after cleanup triggers English fallback.
+Check `source_badge_intact`, `source_footer_pixels` and `reason` in `verification.json`.
+A missing detection or an OCR miss can still require visual review.
+
+When upgrading an existing English archive, the Python helper
+`verified_source_replacements(report, english, sources, inserts=())` maps source
+page indices to verified output indices. Pass ordered image paths for both editions
+and the exact bytes of any reviewed donor front matter as `inserts`. Keep unmapped
+source color pages and blank spacers in their original slots. It also keeps the
+first illustrated cover when a chapter heading, a reader request and production
+credits appear in the expected places. A chapter heading alone is insufficient.
+The helper rejects
+unverified or reordered story pages, duplicate mappings and color replacements.
+Normal CLI output follows the donor's reading order as described above.
 
 ## Super-resolution models (`--sr`)
 
@@ -77,13 +102,32 @@ Only the English letters are pasted, not the whole lettering block. Where the so
 ## Limits
 
 - Where the English edition left text untranslated (signs, magazines), the result shows the English edition's version of that spot.
-- English pages with no Thai counterpart (front matter) are dropped; Thai-only pages (credits, ads) stay as they are.
+- The standard output keeps unmatched English pages and omits source-only inserts.
 - Only chapters released in both languages can be transplanted.
 
 ### Full-resolution visual verification
 
 The `--verify` option now runs an independent quality pass after compositing and before a CBZ is accepted. For each editable English line it compares final pixels with a frozen, pre-cleanup English warp. It measures connected glyph joins, missing ink and counters, stroke weight, edge sharpness, and the white outline around letters. It also compares the finished page with the aligned source outside lettering, checking protected regions, local artwork shifts, and screentone loss. English OCR reads are compared with a fresh OCR pass on the hybrid page. These checks are independent of the compositor's lettering mask and are recorded in `verification.json` beside the PNG pages.
 
-A failed line is repaired only inside its measured ink and outline region. The verifier tries a mild native-pixel correction and then the original aligned English pixels. It runs the checks again after each repair. If a page still fails, the complete English page replaces that hybrid page. Spread fallbacks are expanded in reading order before the archive is written. A failed OCR pass or a remaining source-language line withholds the CBZ and keeps the PNGs for review.
+The verifier also checks spaces between English letters for isolated dark fragments on light paper. It compares each mark with the aligned English image so that original punctuation stays intact. It limits repairs to the lettering mask and leaves protected areas alone.
+
+OCR sometimes reads cropped artwork as a single letter. The verifier records
+`edge artwork` when an isolated character lies against the page edge on dense ink
+that still matches the source. Words, standalone “I” and “A”, and interior lettering
+remain eligible for the normal checks.
+
+The `paper_haze` check looks for gray patches created by the inpainting or
+texture pass. A repair requires evidence of light paper in both originals.
+It uses the aligned English image within the editable area, protects dark
+strokes and runs before the lettering checks. Real screentone and faint
+linework can still be hard to distinguish, especially on complex backgrounds.
+
+For same-language replacements, `lost_screen` detects areas where a uniform
+field of printed dots became pale and lost contrast. It follows the damaged
+area back to intact printing and restores the original pixels. Both editions'
+text boxes and newly drawn solid strokes block restoration. The final OCR
+pass checks the result again.
+
+For a failed line the verifier tries a mild native-pixel correction and then the original aligned English pixels. It runs the checks again after each repair. If a page still fails, or if source-language text remains after the residue pass, the complete English page replaces that hybrid page. Spread fallbacks are expanded in reading order before the archive is written. A failed OCR pass withholds the CBZ and keeps the PNGs for review. Every source-text fallback is recorded in `verification.json`.
 
 Lines over textured art, retained effects, excluded end plates, and other regions where a reliable reference cannot be isolated are reported as skipped. OCR disagreements are warnings in the JSON report and do not trigger destructive changes by themselves. The verifier is conservative and does not prove that every artistic difference is correct. Keep the source library and review warnings when introducing a new series.

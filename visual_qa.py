@@ -66,6 +66,29 @@ def lost_counters(ink, out):
     return int(np.sum(holes & (left < .18 * area)))
 
 
+def stray_ink(ref, out, ink, height):
+    """Find isolated dark fragments in the paper between English letters."""
+    # An extra mark in a word space doesn't change either neighbouring glyph.
+    # Require a complete output component, surrounded on both sides by type,
+    # with most of its ink well clear of any reference edges.
+    result = np.zeros_like(ink, dtype=bool)
+    if not ink.any() or (ref > 220).mean() < .48:
+        return result
+    x, y, w, h = cv2.boundingRect(ink.astype(np.uint8))
+    paper = cv2.erode(ref, np.ones((5, 5), np.uint8)) > 215
+    new = (out < 110) & paper
+    if new.sum() < 12:
+        return result
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((out < 145).astype(np.uint8))
+    a, b, width, component_height, area = stats.T
+    count = np.bincount(labels[new], minlength=n)
+    ok = (count >= 12) & (count >= .68 * area)
+    ok &= (a > x) & (a + width < x + w) & (b >= y) & (b + component_height <= y + h)
+    ok &= (component_height >= .25 * height) & (np.maximum(width, component_height) <= 1.25 * height)
+    ok[0] = False
+    return ok[labels]
+
+
 def lettering(ref, out, sample, height):
     """Compare the same pixels at the output scale. Return failures and measurements."""
     ink, labels, ids, area = sample
@@ -88,11 +111,14 @@ def lettering(ref, out, sample, height):
     dark = outer & (ref < 155) & ~ink
     missing_white = float((out[white] < 155).mean()) if white.sum() >= 32 else 0.
     excess_white = float((out[dark] > 225).mean()) if dark.sum() >= 50 else 0.
+    extra = int(stray_ink(ref, out, ink, height).sum())
     metrics = dict(glyph_components=len(ids), merged=merged, missing=missing, closed=closed,
+                   stray_ink=extra,
                    weight=round(weight, 3), sharpness=round(sharpness, 3),
                    outline_loss=round(missing_white, 3), outline_gain=round(excess_white, 3))
     failures = [name for name, bad in (
         ('merged', merged), ('missing_ink', missing), ('closed_counter', closed),
+        ('stray_ink', extra),
         ('stroke_weight', not .78 <= weight <= 1.24), ('blur', sharpness < .68),
         ('outline_loss', missing_white > .24), ('outline_gain', excess_white > .78)) if bad]
     return failures, metrics
@@ -111,6 +137,128 @@ def read_matches(expected, box, reads):
     candidates = [normalize(r['text']) for r in sorted(nearby, key=lambda r: r['x'])]
     return target in ''.join(candidates) or any(
         difflib.SequenceMatcher(None, target, text).ratio() >= .88 for text in candidates)
+
+
+def edge_art(text, box, source, out, height):
+    """Isolated Latin OCR hits on a cropped drawing or a large Japanese effect."""
+    x, y, u, v = box
+    h, w = source.shape
+    # Keep ordinary words, standalone I/A, punctuation and interior type eligible.
+    if min(x, y, w-u, h-v) > .15 * height or not re.fullmatch(
+            r'[B-HJ-Z][ぁ-ヿ!?！]*', text.strip()):
+        return False
+    a, b = source[y:v, x:u], out[y:v, x:u]
+    if (a < 80).mean() < .22:
+        return False
+    # A mixed-script display box can contain a real, separately checked subtitle.
+    # Otherwise require evidence the surviving ink is the source drawing itself.
+    stable = (cv2.absdiff(a, b) > 70).mean()
+    if re.search('[ぁ-ヿ]', text) and height > .04*h:
+        return stable < .12
+    return stable < .05 or (stable < .2 and (a < 80).mean() > .7 and (b < 80).mean() > .7)
+
+
+def paper_haze(source, out, ref, allowed):
+    """Locate synthetic gray fill on line art where both originals show paper."""
+    def fraction(m):
+        return cv2.boxFilter(m.astype(np.float32), -1, (15, 15))
+
+    # Require a coherent midtone patch without solid ink. Antialiased
+    # contours and real printed dots normally contain deep blacks.
+    mid = (out > 120) & (out < 246)
+    density = fraction(mid)
+    seed = (density > .86) & allowed
+    if not seed.any():
+        return seed
+    seed &= (fraction(out < 100) < .015) & (fraction(source >= 246) > .48)
+    seed &= (fraction((source > 105) & (source < 246)) < .25)
+    seed &= fraction(ref >= 245) > .32
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(seed.astype(np.uint8))
+    large = stats[:, cv2.CC_STAT_AREA] > 18
+    large[0] = False
+    if not large.any():
+        return np.zeros_like(seed)
+    # Follow the same fill out to its feather. Stop at intact art and type,
+    # and never cross a protected boundary to reach another component.
+    changed = cv2.absdiff(source, out) > 12
+    body = mid & changed & (density > .24) & allowed
+    joined = grow(body, 4) & allowed
+    count, parts = cv2.connectedComponents(joined.astype(np.uint8))
+    active = np.zeros(count, bool)
+    active[parts[large[labels]]] = True
+    active[0] = False
+    take = active[parts] & grow(large[labels], 84) & allowed
+    # Preserve existing dark strokes and their antialiasing.
+    return take & ~grow(out < 70, 1) & ~((out >= 248) & (ref >= 245))
+
+
+def lost_screen(src, out, boxes):
+    """Find flattened areas of uniform printed dots well clear of lettering."""
+    # Uniform at reading scale, strong ink and paper at the original scale.
+    kernel = np.ones((11, 11), np.uint8)
+    smooth = cv2.GaussianBlur(src, (0, 0), 1.6)
+    detail = cv2.absdiff(src, smooth)
+    tone = (cv2.blur(detail, (15, 15)) >= 64) & (cv2.morphologyEx(smooth, cv2.MORPH_GRADIENT, kernel) < 27)
+    if not tone.any():
+        return tone
+    weakened = cv2.absdiff(out, cv2.GaussianBlur(out, (0, 0), 1.6))
+    flat = (cv2.blur(weakened, (11, 11)) < 28) & (cv2.blur(out, (11, 11)) > 181)
+    seed = tone & flat
+    if seed.sum() < 80:
+        return np.zeros_like(seed)
+    clear = np.ones_like(seed)
+    for x, y, u, v in boxes:
+        pad = max(5, min(12, (v-y)//4))
+        clear[max(0,y-pad):max(0,v+pad),max(0,x-pad):max(0,u+pad)] = False
+    # Tilted or vertical sound labels may escape both OCR passes. Protect
+    # newly solid ink over dots and its white surround, even without a box.
+    solid = cv2.GaussianBlur(out, (0, 0), 1.0)
+    new_ink = (solid < 96) & (out < 85)
+    n, ids, marks, _ = cv2.connectedComponentsWithStats(new_ink.astype(np.uint8))
+    # Tiny registration differences along a drawn contour can otherwise
+    # protect fragments of a pale patch. Require a whole new stroke.
+    paper = cv2.erode(smooth, np.ones((5, 5), np.uint8)) > 106
+    introduced = np.bincount(ids[paper], minlength=n)
+    area = marks[:, cv2.CC_STAT_AREA]
+    glyph = (area >= 6) & (introduced >= .55 * area)
+    glyph[0] = False
+    clear &= ~grow(glyph[ids], 5)
+    seed &= clear
+    if seed.sum() < 80:
+        return np.zeros_like(seed)
+    _, lab, stats, _ = cv2.connectedComponentsWithStats(seed.astype(np.uint8))
+    ok = stats[:, cv2.CC_STAT_AREA] >= 80
+    ok[0] = False
+    if not ok.any():
+        return np.zeros_like(seed)
+    # Continue through washed-out dots up to the original print boundary.
+    # A pale fill may leave a few dark flecks, so follow the local loss
+    # of contrast instead of testing individual pixels.
+    faint = (cv2.blur(detail, (11, 11)).astype(np.int16) - cv2.blur(weakened, (11, 11)) > 17)
+    faded = (cv2.blur(out, (9, 9)) > 155) & faint & clear
+    regions = grow(faded, 11) & clear
+    n, parts = cv2.connectedComponents(regions.astype(np.uint8))
+    active = np.zeros(n, bool)
+    active[parts[ok[lab]]] = True
+    active[0] = False
+    restore = grow(active[parts], 9) & grow(ok[lab], 112)
+    return restore & clear & (src != out)
+
+
+def restore_source_screen(source, image, report, source_lines):
+    """Restore only unlettered artwork in same-language replacements before final OCR."""
+    if report['failures'] or not source_lines or not report['lines']:
+        return
+    boxes = [line['box'] for line in report['lines']]
+    for line in source_lines:
+        x, y, w, h = (line[key] for key in ('x', 'y', 'w', 'h'))
+        boxes.append((int(x), int(y), int(np.ceil(x+w)), int(np.ceil(y+h))))
+    take = lost_screen(gray(source), gray(image), boxes)
+    if take.any():
+        image[take] = source[take]
+        x, y, w, h = cv2.boundingRect(take.astype(np.uint8))
+        report['repairs'].append(dict(box=[x, y, x+w, y+h], checks=['lost_screen'],
+                                      mode='source dots', pixels=int(take.sum())))
 
 
 def artwork(source, out, ref, editable, valid, excluded):
@@ -202,6 +350,16 @@ class Reference:
         if source.shape != ref.shape or out.shape != ref.shape:
             raise ValueError("visual verification dimensions differ")
         lines, repairs, failures = [], [], []
+        haze = paper_haze(source, out, ref, editable & valid & ~protected)
+        if haze.any():
+            # Use only the aligned donor. Reintroducing the source here can
+            # restore the very letters the fill was supposed to remove.
+            clean = cv2.addWeighted(ref, 1.65, cv2.GaussianBlur(ref, (5, 5), 1.2), -.65, 0)
+            out[haze] = clean[haze]
+            image[haze] = clean[haze, None]
+            x, y, w, h = cv2.boundingRect(haze.astype(np.uint8))
+            repairs.append(dict(box=[x, y, x+w, y+h], checks=['paper_haze'],
+                                mode='aligned paper', pixels=int(haze.sum())))
         for text, box, poly, height in self.lines:
             x, y, x1, y1 = box
             sl = np.s_[y:y1, x:x1]
@@ -209,6 +367,9 @@ class Reference:
             lines.append(record)
             if not 9 <= height <= 95 or protected[sl].mean() > .35:
                 record['skipped'] = 'display or protected'
+                continue
+            if edge_art(text, box, source, out, height):
+                record['skipped'] = 'edge artwork'
                 continue
             sample = glyphs(ref[sl], poly, height)
             if sample is None:
@@ -229,6 +390,11 @@ class Reference:
             take = (grow(ink, 1) | rim) & editable[sl] & valid[sl] & ~protected[sl]
             if 'outline_gain' in bad:
                 take |= grow(ink, max(5, round(.19 * height))) & editable[sl] & valid[sl] & ~protected[sl]
+            if 'stray_ink' in bad:
+                extra = stray_ink(ref[sl], out[sl], ink, height)
+                if (extra & (~editable[sl] | ~valid[sl] | protected[sl])).any():
+                    continue
+                take |= grow(extra, 2) & (ref[sl] > 215) & editable[sl] & valid[sl] & ~protected[sl]
             for mode in ('mild', 'original'):
                 candidate = out[sl].copy()
                 raw = ref[sl][take]
