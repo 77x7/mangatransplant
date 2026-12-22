@@ -631,12 +631,17 @@ def readings_of(token):
     return [token] if fixed == token else [token, fixed]
 
 
+def garbled(text):
+    """Capitals ending in lowercase, such as ITcos for IT..., are a misreading."""
+    return bool(re.search(r"[A-Z]{2,}[a-z]+", text))
+
+
 def blocks(lines, taken):
     """Collect unfitted OCR lines, merge duplicate readings, and group neighbours."""
     unique = []
     lines = [l for l in lines if not partial_word(l[0], l[1], lines)]
     for text, box, poly, h in sorted(
-        lines, key=lambda l: (-len(clean_text(l[0])), -len(l[0].split()))
+        lines, key=lambda l: (garbled(l[0]), -len(clean_text(l[0])), -len(l[0].split()))
     ):
         token = clean_text(text)
         options = readings_of(token)
@@ -657,6 +662,8 @@ def blocks(lines, taken):
             if min(u, r["ink"][2]) - max(x, r["ink"][0]) > 0.6 * (u - x)
             and min(v, r["ink"][3]) - max(y, r["ink"][1]) > 0.55 * (v - y)
         ]
+        if same and garbled(text):
+            continue
         if same:
             same[0]["polys"].append(poly)
             for option in options:
@@ -790,15 +797,20 @@ def ellipsis(stats, centers, keep, x, baseline, slope, cap, right):
                     found.append((a, b, c))
     if len(found) != 1:
         return []
-    # A row of halftone looks the same, but has more dots like it all around.
+    # A row of halftone looks the same, but its dots continue at the same
+    # spacing on most sides. A few specks of art nearby prove nothing.
     size = np.median([stats[k, 4] for k in found[0]])
+    pitch = (centers[found[0][2]][0] - centers[found[0][0]][0]) / 2
+    around = 0
     for k in keep:
         if k in found[0] or not 0.45 * size < stats[k, 4] < 2.2 * size:
             continue
         if max(stats[k, 2], stats[k, 3]) > 0.36 * cap:
             continue
-        if min(np.hypot(*(centers[k] - centers[j])) for j in found[0]) < 0.6 * cap:
-            return []
+        apart = min(np.hypot(*(centers[k] - centers[j])) for j in found[0])
+        around += 0.6 * pitch < apart < 1.3 * pitch
+    if around >= 4:
+        return []
     return list(found[0])
 
 
@@ -1234,7 +1246,8 @@ def finish_marks(engine, ref, image, lines, records, allowed, owned):
         found = []
         used = set()
         # The fitted line predicts where every mark must be.
-        for i, ch in enumerate(line.text):
+        # A line set as a block already has the marks of its transcript.
+        for i, ch in enumerate("" if row.get("reading") else line.text):
             if ch not in MARK_SIZES or ch not in fonts.chars[face]:
                 continue
             f, left, top = line.parts[i]
