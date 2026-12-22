@@ -289,6 +289,9 @@ def forms(fonts, face, text):
     if '"' in text and {"“", "”"} <= fonts.chars[face]:
         # Opening and closing quotes lean in opposite directions.
         text = re.sub(r'(^|(?<=[ (]))"', "“", text).replace('"', "”")
+    if "’" in fonts.chars[face]:
+        # Printed apostrophes are the slanted ones. OCR cannot tell.
+        text = text.replace("'", "’")
     options = [text]
     if text.upper() == text:
         options.append("".join(c if c == "I" else c.lower() for c in text))
@@ -867,6 +870,28 @@ def clear_apostrophes(words, guide, out, allowed, fixed):
     return cleared
 
 
+def clear_ghosts(guide, out, cover, poly, allowed, fixed):
+    """Remove scan ink of this line which the new letters do not cover.
+
+    Only on plain paper, and only islands inside the line itself.
+    """
+    line = np.zeros_like(guide)
+    cv2.fillConvexPoly(line, np.asarray(poly, "int32"), 1)
+    near = qa.grow(cover > 0.3, 5) & (line > 0)
+    clean = ~qa.grow(cover > 0.02, 1)
+    paper = near & clean
+    if paper.sum() < 40 or (guide[qa.grow(cover > 0.3, 7) & ~qa.grow(cover > 0.3, 3)] > 215).mean() < 0.85:
+        return
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(((out < 250) & clean).astype("uint8"))
+    height = np.ptp(np.asarray(poly)[:, 1])
+    inside = np.bincount(labels[paper], minlength=n)
+    for k in range(1, n):
+        # A stroke of the drawing continues beyond the lettering.
+        if inside[k] >= 0.9 * stats[k, 4] and max(stats[k, 2:4]) < 0.5 * height:
+            spot = (labels == k) & allowed & ~fixed
+            out[spot] = 255
+
+
 def finish_line(fonts, face, words, p, guide, out, allowed, owned):
     """Add the dots after a line which OCR did not report."""
     cap = p[3] * -Word(fonts, face, "E").top
@@ -1137,6 +1162,7 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                 if errors:
                     row["reason"] = "block " + ", ".join(errors)
                     continue
+                clear_ghosts(ref[wide], trial, cover, item["poly"], allowed[wide], owned[wide])
                 specks = clear_apostrophes(grown, ref[wide], trial, allowed[wide], owned[wide] | zone)
                 image[wide] = trial
                 owned[wide] |= zone
