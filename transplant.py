@@ -9534,6 +9534,18 @@ def main(argv=None):
                     src, page_art, gray, allowed, zone, text_src))
                 proof.mark_reference_art(margin_repair.straight_rules(
                     src, proof.ref, gray, allowed & ~zone, text_src))
+                import title_logo
+                credits = [line for line in dialogue_lines
+                           if title_logo.CREDIT.search(line[0]) or " " in line[0].strip()]
+                renamed, info["title_logo"] = title_logo.replace(
+                    src, proof.ref, gray, en_src_boxes(page_words, affines), registered_prints(),
+                    (proof.flags & 1) == 1, print_mosaic.lettering_zone(proof.ref, credits),
+                    sys.modules[__name__])
+                if renamed.any():
+                    allowed |= renamed
+                    proof.flags[renamed] &= 0xFD
+                    proof.reopened |= renamed
+                    proof.mark_reference_art(renamed)
             info["outlined_extensions"] = caption_layers.outlined_extensions(
                 src, proof.ref, gray, proof.lines, allowed)
             for part in info["outlined_extensions"]:
@@ -9564,6 +9576,23 @@ def main(argv=None):
                 for *_, sl, inside in effect_lines[k][known:]:
                     proof.flags[sl][inside] |= 2
                     allowed[sl][inside] = False
+            if k in effect_lines:
+                import page_audit
+                hard = margin_repair.fixed_effects(
+                    gray.shape, core, effect_lines[k], suppressed[k], info.get("redraws", []))
+                hard |= margin_repair.end_plate(gray.shape, src_found[source_pages[k]])
+                if info["title_logo"]:
+                    hard &= ~renamed
+                blocks = margin_repair.text_blocks(text_src, detections[0])
+                counted = (proof.flags & 5) == 1
+                mended, info["mended"] = page_audit.mend(
+                    src, proof.ref, gray, registered_prints(), hard, counted, blocks, zone,
+                    match_caption_print)
+                mended |= page_audit.mend_type(src, proof.ref, gray, hard, counted, zone)
+                cleaned = page_audit.faint_traces(src, gray)
+                cleaned |= page_audit.beyond_english(gray, text_src, (proof.flags & 1) == 1)
+                proof.reopened |= mended | cleaned
+                proof.mark_reference_art(mended)
             if typesetter is not None:
                 info["scan_contours"] = []
                 import second_reader
@@ -9593,6 +9622,9 @@ def main(argv=None):
             for part in info["outlined_titles"]:
                 x, y, u, v = part["box"]
                 proof.mark_reference_art(np.s_[y:v, x:u])
+            if k in effect_lines:
+                left = page_audit.issues(src, proof.ref, gray, hard, counted, blocks, letters=zone)
+                info["page_audit"] = left[:20]
             edits = gray != visual_qa.gray(res)
             res[edits] = gray[edits, None]
             # Grayscale conversion can change an apparently monochrome JPEG
@@ -9771,6 +9803,9 @@ def main(argv=None):
                                                   [line["box"] for line in reports[k]["lines"]], detector.device)
                     reports[k]["comic_vision"] = dict(info, warnings=warnings + learned + info.get("warnings", []))
                     reports[k]["failures"].extend(issues)
+                    reports[k]["failures"].extend(
+                        dict(checks=["differs from English"], box=spot["box"], weight=spot["weight"])
+                        for spot in info.get("page_audit", []) if spot["weight"] > 15000)
                     if "donor_footer" in info:
                         x,y,u,v = info["donor_footer"]["box"]
                         if hashlib.sha256(visual_qa.gray(img[y:v,x:u]).tobytes()).hexdigest() != info["donor_footer"]["digest"]:

@@ -116,6 +116,8 @@ The Portuguese staging pass checks for repeated vertical redraws and records the
 
 `margin_repair.py` works on the wide safety margin around sound effects. It restores clipped English letters, opens leftover source dialogue for repair, clears bare paper and solid black, and finds rows of lettering that OCR missed. A missed row is only typeset when it reads as ordinary words, otherwise the scan stays.
 
+`title_logo.py` finds the English series logo by its shape beside the author's line, prints it, and removes the logo of the source edition. `page_audit.py` compares every finished page with the English page, mends spots that disagree from other editions, and holds a page whose remaining difference is large.
+
 `second_reader.py` reads each English line with Tesseract before it can be typeset. If two passes agree on a different, sensible reading, the line stays a scan and is listed as `disputed reading`. This catches some transcription errors, not all: about a third of planted one-letter real-word errors on chapter 137, with no false alarms on 387 lines. Typeset text still needs to be read.
 
 Kagurabachi dialogue uses two similar families, CC Meanwhile and CC Grim N Gritty. `dialogue` in the font inventory lists the families per series, and `block_type.choose_families` picks one per balloon from whole words, before any letter may be adjusted. Commercial fonts stay out of this repository.

@@ -65,7 +65,17 @@ def joined(ref, out, ink):
     # Specks of the drawing may run together. That needs no letter at all.
     letters = np.array([size[k] >= tall for k in pairs // n])
     joins = np.bincount(pairs % n, minlength=n) > 1
-    return int(np.sum(joins & (np.bincount(pairs % n, weights=letters, minlength=n) > 0)))
+    joins &= np.bincount(pairs % n, weights=letters, minlength=n) > 0
+    count = 0
+    for k in np.flatnonzero(joins):
+        x, y, w, h = cv2.boundingRect((after == k).astype(np.uint8))
+        sl = np.s_[max(0, y-3):y+h+3, max(0, x-3):x+w+3]
+        near = sum(grow(before[sl] == i, 2).astype(int) for i in (pairs // n)[pairs % n == k])
+        contact = (near > 1) & (after[sl] == k)
+        # Some letters of a font sit so close that the English print shows no
+        # clean gap between them either. That is spacing, not damage.
+        count += not contact.any() or np.median(ref[sl][contact]) > 175
+    return int(count)
 
 
 def lost_counters(ink, out):

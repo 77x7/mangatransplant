@@ -1,0 +1,238 @@
+"""Compare the finished page with the English page everywhere, and mend what disagrees.
+
+Other checks look at known lines of lettering or at areas nobody should have touched.
+Leftovers and damage between the two were only found by eye. Here every spot counts:
+ours may differ from English only where it is an untouched piece of the source's own art,
+such as a redrawn sound effect.
+"""
+
+import cv2
+import numpy as np
+
+import visual_qa as qa
+
+TOLERANCE = 30
+
+
+def soft(a, sigma=1.8):
+    return cv2.GaussianBlur(np.asarray(a, "f"), (0, 0), sigma)
+
+
+def excess(art, guide):
+    """How much darker (positive) or lighter (negative) art is than English within 3 pixels."""
+    kernel = np.ones((7, 7), "uint8")
+    a, g = soft(art), soft(guide)
+    low, high = cv2.erode(g, kernel), cv2.dilate(g, kernel)
+    return np.maximum(0, low - a) - np.maximum(0, a - high)
+
+
+def dropped_strokes(source, guide, image):
+    """English ink the source edition left out as a whole, such as Japanese effects it redrew.
+
+    Damage takes a piece out of a stroke. The rest of the stroke still stands on our page.
+    """
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((guide < 110).astype("uint8"))
+    here = qa.grow(image < 150, 2)
+    present = np.bincount(labels[here], minlength=n) / np.maximum(1, stats[:, 4])
+    gone = (present < 0.45) & (stats[:, 4] >= 60)
+    gone[0] = False
+    return qa.grow(gone[labels], 6)
+
+
+def scope(source, image, keep, valid, blocks):
+    """Where a difference counts: what we changed, and source dialogue still standing."""
+    changed = qa.grow(cv2.absdiff(source, image) > 12, 2)
+    return valid & ~keep & (changed | blocks)
+
+
+def issues(source, guide, image, keep, valid, blocks, least=30, letters=None):
+    """Every disagreeing spot, strongest first."""
+    diff = excess(image, guide)
+    area = scope(source, image, keep, valid, blocks)
+    dropped = dropped_strokes(source, guide, image)
+    if letters is not None:
+        # A missing English letter is always a defect.
+        dropped &= ~letters
+    diff[(diff < 0) & dropped] = 0
+    found = []
+    for kind, mask in (("extra", diff > TOLERANCE), ("lost", diff < -TOLERANCE)):
+        mask &= area
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(
+            cv2.dilate(mask.astype("uint8"), np.ones((9, 9), "uint8")))
+        for k in range(1, n):
+            x, y, w, h = (int(v) for v in stats[k][:4])
+            sl = np.s_[y : y + h, x : x + w]
+            own = mask[sl] & (labels[sl] == k)
+            size = int(own.sum())
+            if size >= least:
+                found.append(dict(kind=kind, box=[x, y, x + w, y + h], pixels=size,
+                                  weight=int(np.abs(diff[sl][own]).sum())))
+    return sorted(found, key=lambda f: -f["weight"])
+
+
+def sharpened(guide, source, bare):
+    """The English scan with the contrast of the source print."""
+    g = np.asarray(guide, "f")
+    crisp = np.clip(g + 1.3 * (g - cv2.GaussianBlur(g, (0, 0), 1.6)), 0, 255)
+    if bare.sum() < 2000:
+        return np.clip((crisp - 60) * 1.55, 0, 255)
+    q = np.linspace(1, 99, 16)
+    knots = np.maximum.accumulate(np.percentile(crisp[bare], q) + np.arange(16) * 1e-3)
+    return np.interp(crisp, knots, np.percentile(source[bare], q)).astype("f")
+
+
+def borrow(image, guide, soft_area, real, limit=11, reach=110):
+    """Fill small soft patches with print from a place nearby which looks the same in English.
+
+    Stairs, walls and screens repeat. Copying real dots keeps the print's texture, and the
+    English page decides both that the tone matches and where edges run.
+    """
+    g = soft(guide, 1.5)
+    height, width = image.shape
+    done = np.zeros_like(soft_area)
+    ys, xs = np.nonzero(soft_area)
+    if not len(ys):
+        return done
+    whole = cv2.integral((~real).astype("uint8"))
+    for y0 in range(ys.min(), ys.max() + 1, 14):
+        for x0 in range(xs.min(), xs.max() + 1, 42):
+            cell = np.s_[y0 : y0 + 14, x0 : x0 + 42]
+            part = soft_area[cell]
+            if part.sum() < 12:
+                continue
+            m = 3
+            t, l = max(0, y0 - m), max(0, x0 - m)
+            want = g[t : y0 + part.shape[0] + m, l : x0 + part.shape[1] + m]
+            h, w = want.shape
+            a, b = max(0, t - reach), max(0, l - reach)
+            field = g[a : min(height, t + h + reach), b : min(width, l + w + reach)]
+            if min(field.shape[0] - h, field.shape[1] - w) < 1:
+                continue
+            cost = cv2.matchTemplate(field, want, cv2.TM_SQDIFF) / want.size
+            rows, cols = np.indices(cost.shape)
+            top, left = rows + a, cols + b
+            unusable = (whole[top + h, left + w] - whole[top, left + w]
+                        - whole[top + h, left] + whole[top, left]) > 0
+            cost[unusable] = np.inf
+            k = int(np.argmin(cost))
+            i, j = divmod(k, cost.shape[1])
+            if not np.isfinite(cost[i, j]) or np.sqrt(cost[i, j]) > limit:
+                continue
+            dy, dx = a + i - t, b + j - l
+            py, px = np.nonzero(part)
+            py, px = py + y0, px + x0
+            image[py, px] = image[py + dy, px + dx]
+            done[py, px] = True
+    return done
+
+
+def mend(source, guide, image, prints, keep, valid, blocks, zone, fit, allowed=None):
+    """Repair every disagreeing spot. Returns the mask and one record per spot."""
+    from print_mosaic import levels
+
+    used = np.zeros(image.shape, bool)
+    records = []
+    found = issues(source, guide, image, keep, valid, blocks)
+    if not found:
+        return used, records
+    diff = excess(image, guide)
+    dropped = dropped_strokes(source, guide, image)
+    diff = np.where((diff < 0) & dropped, 0, np.abs(diff))
+    area = scope(source, image, keep, valid, blocks)
+    bad = (diff > TOLERANCE) & area
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(qa.grow(bad, 9).astype("uint8"))
+    lawful = valid & ~keep & ~zone & ~(dropped & (guide < 200))
+    if allowed is not None:
+        lawful &= allowed
+    for k in range(1, n):
+        x, y, w, h = (int(v) for v in stats[k][:4])
+        own = labels[y : y + h, x : x + w] == k
+        if (bad[y : y + h, x : x + w] & own).sum() < 30:
+            continue
+        m = 80
+        a, b = max(0, x - m), max(0, y - m)
+        sl = np.s_[b : y + h + m, a : x + w + m]
+        spot = np.zeros(image[sl].shape, bool)
+        spot[y - b : y - b + h, x - a : x - a + w] = own
+        spot &= lawful[sl]
+        if not spot.any():
+            continue
+        s, g, o = source[sl].astype("f"), guide[sl].astype("f"), image[sl].astype("f")
+        ring = ~spot & valid[sl] & (np.abs(excess(source[sl], guide[sl])) == 0)
+        before = float(np.abs(excess(o, g))[spot].sum())
+        options = [("source", s, spot)]
+        for index, (print_, _, ok) in enumerate(prints):
+            d = print_[sl].astype("f")
+            shared = ring & ok[sl]
+            if shared.sum() < 1500:
+                continue
+            matched = fit(d, s, shared)
+            if matched is not None and matched[1] > 0.55:
+                options.append((index, levels(matched[0], s, shared), spot & ok[sl]))
+        choice, best = None, before
+        for name, art, ok in options:
+            trial = o.copy()
+            trial[ok] = art[ok]
+            left = float(np.abs(excess(trial, g))[spot].sum())
+            if left < 0.6 * best:
+                choice, best, result = name, left, trial
+        if choice is None or best > 0.25 * before:
+            # No edition is bare here. English always shows the right content.
+            trial = o.copy()
+            trial[spot] = sharpened(g, s, ring)[spot]
+            left = float(np.abs(excess(trial, g))[spot].sum())
+            if left < 0.6 * best:
+                choice, best, result = "english", left, trial
+        if choice is None:
+            continue
+        image[sl] = np.where(spot, np.rint(result).clip(0, 255), image[sl]).astype("uint8")
+        if choice == "english":
+            view = image[sl]
+            borrow(view, guide[sl], spot, ~spot & valid[sl] & ~zone[sl])
+            image[sl] = view
+        used[sl] |= spot
+        records.append(dict(box=[x, y, x + w, y + h], pixels=int(spot.sum()), print=str(choice),
+                            before=int(before), after=int(best)))
+    return used, records
+
+
+def mend_type(source, guide, image, keep, valid, zone):
+    """Return damaged lettering to the English print, before it is typeset.
+
+    Only strokes which gained or lost ink are touched, so sharp type stays as it is.
+    """
+    bad = (np.abs(excess(image, guide)) > TOLERANCE) & zone & valid & ~keep
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(qa.grow(bad, 6).astype("uint8"))
+    used = np.zeros_like(zone)
+    for k in range(1, n):
+        x, y, w, h = (int(v) for v in stats[k][:4])
+        sl = np.s_[y : y + h, x : x + w]
+        own = labels[sl] == k
+        if (bad[sl] & own).sum() >= 30:
+            used[sl] |= own & zone[sl] & valid[sl] & ~keep[sl]
+    crisp = np.clip((guide.astype("f") - 128) * 1.1 + 128, 0, 255)
+    image[used] = np.rint(crisp[used]).astype("uint8")
+    return used
+
+
+def faint_traces(source, image):
+    """Erase dim outlines of removed captions inside solid black."""
+    around = cv2.medianBlur(image, 15)
+    trace = (around < 8) & (image > 0) & (image <= 90) & (cv2.absdiff(source, image) > 0)
+    image[trace] = 0
+    return trace
+
+
+def beyond_english(image, text_src, valid):
+    """Erase specks of source lettering where the English page has already ended."""
+    area = qa.grow(text_src, 6) & ~valid
+    if not area.any():
+        return area
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((image < 200).astype("uint8"))
+    inside = np.bincount(labels[area], minlength=n)
+    small = (np.maximum(stats[:, 2], stats[:, 3]) <= 30) & (np.minimum(stats[:, 2], stats[:, 3]) <= 5)
+    small &= inside > 0.8 * stats[:, 4]
+    small[0] = False
+    speck = qa.grow(small[labels], 1) & area
+    image[speck] = 255
+    return speck

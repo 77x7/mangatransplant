@@ -1203,6 +1203,10 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                 # A balloon whose font is already decided needs less from a line
                 # with art running through its letters.
                 floor = 0.87 if strong and typical > 0.9 else 0.895 if only else 0.93
+                if item["h"] < 26 and sum(c.isalpha() for c in item["text"]) >= 12:
+                    # Even the right font cannot score higher against tiny, soft print.
+                    # Many letters together still prove the match.
+                    floor = min(floor, 0.915)
                 if score < floor:
                     continue
                 # Dots can lie beyond the OCR box. Widen the canvas to reach them.
