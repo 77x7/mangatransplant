@@ -9499,6 +9499,7 @@ def main(argv=None):
                 proof.lines[:] = margin_repair.tidy_lines(proof.lines)
                 hard = margin_repair.fixed_effects(
                     gray.shape, core, effect_lines[k], suppressed[k], info.get("redraws", []))
+                hard |= margin_repair.end_plate(gray.shape, src_found[source_pages[k]])
                 dialogue_lines = margin_repair.spoken(proof.lines, suppressed[k])
                 missed = margin_repair.unread(proof.ref, dialogue_lines,
                     margin_repair.glyph_reader(typesetter) if typesetter else margin_repair.read_row)
@@ -9508,13 +9509,15 @@ def main(argv=None):
                 zone = print_mosaic.lettering_zone(proof.ref, dialogue_lines)
                 released, stale = margin_repair.release(
                     src, proof.ref, gray, allowed, (proof.flags & 5) == 1, dialogue_lines, text_src,
-                    hard, suppressed[k], zone, margin_repair.printed_effects(core, effect_lines[k]))
+                    hard, suppressed[k], zone, margin_repair.printed_effects(core, effect_lines[k]),
+                    detections[0])
                 allowed |= released
                 proof.flags[released] &= 0xFD
+                proof.reopened = released
                 proof.mark_reference_art(margin_repair.mend_letters(
                     proof.ref, gray, allowed, dialogue_lines, zone))
                 info["released_margin"] = int(released.sum())
-                page_art = margin_repair.without_labels(src, proof.ref, suppressed[k], zone)
+                page_art = margin_repair.without_labels(src, proof.ref, suppressed[k], zone, text_src)
                 bare = caption_layers.unlettered(src, np.ones_like(allowed), detections[0])[1]
                 restored, info["print_mosaic"] = print_mosaic.restore(
                     src, page_art, gray, allowed, dialogue_lines, bare, registered_prints,

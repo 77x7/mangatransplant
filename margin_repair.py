@@ -75,6 +75,15 @@ def fixed_effects(shape, core, effects, suppressed, redraws=()):
     return hard
 
 
+def end_plate(shape, words):
+    """The strip of a closing plate. A later stage replaces it as a whole."""
+    mask = np.zeros(shape, bool)
+    for w in words:
+        if re.match(r"\s*continua[.!…\s]*$", w["text"], re.I) and w["y"] > 0.8 * shape[0]:
+            mask[max(0, round(w["y"] - 1.6 * w["h"])) :] = True
+    return mask
+
+
 def spoken(lines, suppressed):
     """Lines of dialogue, without English sound labels which were left out."""
     result = []
@@ -87,21 +96,86 @@ def spoken(lines, suppressed):
     return result
 
 
-def release(source, guide, image, allowed, valid, lines, text_src, hard, suppressed, zone, exact=None):
+def clipped(guide, image, lines, allowed):
+    """Lettering of dialogue lines which lost only a part to a safety margin."""
+    from print_mosaic import lettering_zone
+
+    result = np.zeros_like(allowed)
+    for line in lines:
+        x, y, u, v = line[1]
+        if sum(c.isalpha() for c in line[0]) < 3 or allowed[max(0, y) : v, max(0, x) : u].all():
+            continue
+        zone = lettering_zone(guide, [line])
+        if not zone.any() or allowed[zone].mean() < 0.6:
+            continue
+        # Some of its ink must really be missing.
+        ink = zone & ~allowed & (guide < 90)
+        nearly = allowed[zone].mean() > 0.95
+        if nearly or ink.sum() >= 8 and (image[ink] > 150).mean() > 0.15:
+            result |= zone
+    return result
+
+
+def variation(a, size=21):
+    mean = cv2.blur(a, (size, size))
+    return np.sqrt(np.maximum(0, cv2.blur(a * a, (size, size)) - mean * mean))
+
+
+def extra_marks(image, guide, area):
+    """Small separate marks of source ink where English shows no ink at all."""
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((image < 128).astype("uint8"))
+    bare = cv2.erode(guide, np.ones((5, 5), "uint8"), borderType=cv2.BORDER_REPLICATE) > 160
+    inside = np.bincount(labels[area], minlength=n)
+    alone = np.bincount(labels[area & bare], minlength=n)
+    size = np.maximum(stats[:, 2], stats[:, 3])
+    # Halftone dots and grain are smaller, and English shows their tone.
+    small = (stats[:, 4] >= 12) & (size < 45) & (inside > 0.9 * stats[:, 4])
+    small[0] = False
+    ok = small & (alone > 0.6 * stats[:, 4])
+    maybe = small & ~ok & (alone > 0.2 * stats[:, 4])
+    # The rest of the same row goes along, even where it crosses a drawn line.
+    pending = list(np.flatnonzero(ok))
+    while pending:
+        x, y, w, h = stats[pending.pop()][:4]
+        for k in np.flatnonzero(maybe):
+            a, b, c, d = stats[k][:4]
+            if max(a - x - w, x - a - c) < 24 and max(b - y - h, y - b - d) < 6:
+                maybe[k], ok[k] = False, True
+                pending.append(k)
+    # A wide patch lets another edition supply whole strokes.
+    return qa.grow(ok[labels], 14) & area
+
+
+def text_blocks(text_src, detections):
+    """Detected blocks of source text which hold recognised dialogue."""
+    mask = np.zeros_like(text_src)
+    for x, y, w, h, score, kind in detections:
+        if kind not in (1, 2) or score < 0.32:
+            continue
+        sl = label_box((x, y, w, h), mask.shape, 10)
+        if text_src[sl].mean() > 0.2:
+            mask[sl] = True
+    return mask
+
+
+def release(source, guide, image, allowed, valid, lines, text_src, hard, suppressed, zone, exact=None,
+            detections=None):
     """Restore clipped dialogue. Returns the released area and leftover source print."""
     blocked = ~allowed & valid & ~hard
     # Letters may stand right beside an effect. They only yield to its own ink box.
-    letters = zone & ~allowed & valid & ~(hard if exact is None else exact)
+    # And only a line which is mostly printed already was clipped. Anything else
+    # is an English label or misread brushwork the source page replaced.
+    letters = clipped(guide, image, lines, allowed) & zone & ~allowed & valid
+    letters &= ~(hard if exact is None else exact)
     image[letters] = guide[letters]
     # An English label can survive in part where its removal met a margin.
+    foreign = qa.grow(text_src, 14)
     for label in suppressed:
         # Its outline and mending reach well past the letters. Where the source
         # had no text of its own, its art is complete.
         sl = label_box(label, image.shape, max(5, round(0.85 * min(label[2:4]))))
-        own = np.zeros_like(zone)
-        own[label_box(label, image.shape, 5)] = True
         stale = (cv2.absdiff(image[sl], source[sl]) > 6) & ~zone[sl]
-        stale &= own[sl] | ~qa.grow(text_src, 4)[sl]
+        stale &= ~foreign[sl]
         image[sl][stale] = source[sl][stale]
     near = qa.grow(text_src, 45) & blocked & ~letters
     soft = [cv2.GaussianBlur(a.astype("f"), (0, 0), 2.2) for a in (image, guide)]
@@ -111,6 +185,13 @@ def release(source, guide, image, allowed, valid, lines, text_src, hard, suppres
     # Even tone has no such edges, so a faint trace of a white outline shows.
     margin = np.where(high - low < 16, 8, 16)
     stale = near & ((soft[0] < low - margin) | (soft[0] > high + margin))
+    # Leftover text is something the source shows and English does not. The
+    # opposite, art without a foreign sound effect, is already right.
+    stale &= variation(soft[0]) > 1.3 * variation(soft[1]) + 1
+    if detections is not None:
+        blocks = text_blocks(text_src, detections)
+        stale &= blocks
+        stale |= extra_marks(image, guide, near & blocks)
     stale = qa.grow(cv2.morphologyEx(stale.astype("uint8"), cv2.MORPH_OPEN,
                                      np.ones((3, 3), "uint8")) > 0, 5) & near
     # Good source print stays protected. Only leftovers are open for repair.
@@ -123,7 +204,10 @@ def mend_letters(guide, image, allowed, lines, zone):
     Only a line with visibly missing strokes goes back to the English print.
     """
     mended = np.zeros_like(allowed)
-    for _, (x, y, u, v), poly, h in lines:
+    for text, (x, y, u, v), poly, h in lines:
+        if sum(c.isalpha() for c in text) < 2:
+            # An unread row can be foreign brushwork.
+            continue
         m = round(0.6 * h)
         sl = np.s_[max(0, y - m) : v + m, max(0, x - m) : u + m]
         g, o, z = guide[sl], image[sl], zone[sl] & allowed[sl]
@@ -167,13 +251,15 @@ def plain_areas(source, guide, image, allowed, zone, text_src):
     return paper | black | ink
 
 
-def without_labels(source, guide, suppressed, zone):
+def without_labels(source, guide, suppressed, zone, text_src):
     """The English page as a reference for art, without labels which were left out."""
     page = guide.copy()
     soft = cv2.GaussianBlur(source, (0, 0), 1.2)
+    # The source page is no reference where it carries dialogue of its own.
+    keep = zone | qa.grow(text_src, 14)
     for label in suppressed:
         sl = label_box(label, guide.shape, max(5, round(0.85 * min(label[2:4]))))
-        part = ~zone[sl]
+        part = ~keep[sl]
         page[sl][part] = soft[sl][part]
     return page
 

@@ -359,6 +359,8 @@ class Reference:
         self.late_editable = []
         # Specks of art below a retyped apostrophe, each removed on purpose.
         self.cleared = []
+        # Exact spots of the safety margin which were repaired on purpose.
+        self.reopened = None
 
     def without_specks(self, sample, x, y):
         """Do not count a removed speck as a missing letter. Real glyphs are larger."""
@@ -404,6 +406,8 @@ class Reference:
 
     def freeze(self, mask):
         self.flags[mask > 0] |= 8
+        if self.reopened is not None:
+            self.flags[self.reopened] |= 8
         self.ref, self.flags = [cv2.imencode('.png', a, [cv2.IMWRITE_PNG_COMPRESSION, 1])[1]
                                 for a in (self.ref, self.flags)]
 

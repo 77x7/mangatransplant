@@ -131,6 +131,9 @@ def regions(source, image, allowed, letters, lines, stale=None):
     for _, (x, y, u, v), _, h in lines:
         m = round(1.5 * h)
         near[max(0, y - m) : v + m, max(0, x - m) : u + m] = True
+    if stale is not None:
+        # Leftovers count wherever they are, also far from any English line.
+        near |= stale
     free = changed & allowed & ~letters
     n, labels, stats, _ = cv2.connectedComponentsWithStats(
         cv2.dilate((free & near).astype("uint8"), np.ones((9, 9), "uint8"))
