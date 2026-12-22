@@ -864,9 +864,10 @@ def poly_span(poly):
 def as_drawn(score, p):
     """Prefer the style which fits without making its strokes thicker or thinner.
 
-    A thinned bold can match the print of a regular weight almost perfectly.
+    A thinned bold can match the print of a regular weight almost perfectly, and so
+    can a tilted roman that of an italic.
     """
-    return score - 0.03 * abs(float(p[5]))
+    return score - 0.03 * abs(float(p[5])) - 0.04 * abs(float(p[4]))
 
 
 def rank(group, ref, faces, fine=True):
@@ -1359,7 +1360,7 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                 row = {"text": item["text"], "box": list(item["box"]), "accepted": False}
             # The most similar style can still fail the print checks. Try the next.
             for score, reading, p, words, (fonts, style) in sorted(
-                    fits, key=lambda f: -as_drawn(f[0], f[2]))[:3]:
+                    fits, key=lambda f: -as_drawn(f[0], f[2]) - 0.015 * (bool(only) and f[4] == ranked[0][1:]))[:3]:
                 row["block_fit"] = dict(family=fonts.family, face=fonts.styles[style],
                                         score=round(score, 4), block=round(best, 4),
                                         margin=round(best - rival, 4))
