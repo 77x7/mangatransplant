@@ -74,7 +74,7 @@ def joined(ref, out, ink):
         contact = (near > 1) & (after[sl] == k)
         # Some letters of a font sit so close that the English print shows no
         # clean gap between them either. That is spacing, not damage.
-        count += not contact.any() or np.median(ref[sl][contact]) > 175
+        count += not contact.any() or np.median(ref[sl][contact]) > 190
     return int(count)
 
 

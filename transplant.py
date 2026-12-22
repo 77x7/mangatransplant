@@ -9590,6 +9590,8 @@ def main(argv=None):
                 mended, info["mended"] = page_audit.mend(
                     src, proof.ref, gray, registered_prints(), hard, counted, blocks, zone,
                     match_caption_print, text_src=text_src, effects=effect_lines[k])
+                mended |= page_audit.even_tone(
+                    src, proof.ref, gray, registered_prints(), hard, counted, zone, match_caption_print)
                 standing, required = page_audit.lines_zone(proof.ref, gray, dialogue_lines)
                 mended |= page_audit.mend_type(src, proof.ref, gray, hard, counted, standing)
                 cleaned = page_audit.faint_traces(src, gray)

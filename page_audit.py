@@ -209,6 +209,10 @@ def borrow(image, guide, soft_area, real, limit=11, reach=110):
     return done
 
 
+def grain_of(art):
+    return np.abs(np.asarray(art, "f") - soft(art))
+
+
 def mend(source, guide, image, prints, keep, valid, blocks, zone, fit, allowed=None,
          text_src=None, effects=()):
     """Repair every disagreeing spot. Returns the mask and one record per spot."""
@@ -261,6 +265,7 @@ def mend(source, guide, image, prints, keep, valid, blocks, zone, fit, allowed=N
         plain = lambda art: float(np.abs(soft(art) - page)[spot].mean())
         ceiling = plain(o) + 0.5
         choice, best = None, before
+        severe = (bad[y : y + h, x : x + w] & own).sum() >= 30
         for name, art, ok in options:
             trial = o.copy()
             trial[ok] = art[ok]
@@ -272,7 +277,9 @@ def mend(source, guide, image, prints, keep, valid, blocks, zone, fit, allowed=N
             trial = o.copy()
             trial[spot] = sharpened(g, s, ring)[spot]
             left = float(np.abs(excess(trial, g))[spot].sum())
-            if left < 0.6 * best and plain(trial) <= ceiling:
+            # It is soft. On textured art that shows, so it must settle the matter.
+            clear = left < 0.18 * before or grain_of(o)[spot].mean() < 12 or not severe
+            if left < 0.6 * best and plain(trial) <= ceiling and clear:
                 choice, best, result = "english", left, trial
         if choice is None or best > 0.3 * before:
             # A half matching repair brings in something else, such as another
@@ -296,6 +303,66 @@ def mend(source, guide, image, prints, keep, valid, blocks, zone, fit, allowed=N
         records.append(dict(box=[x, y, x + w, y + h], pixels=int(spot.sum()), print=str(choice),
                             before=int(before), after=int(best)))
     return used, records
+
+
+def uneven(image, guide):
+    """How much lighter flat, screened areas are than English, apart from a general offset."""
+    tone = soft(guide, 2)
+    edge = cv2.morphologyEx(tone, cv2.MORPH_GRADIENT, np.ones((9, 9), "uint8"))
+    flat = (soft(guide, 4) > 130) & (soft(guide, 4) < 240) & (edge < 26)
+    diff = soft(image, 4) - soft(guide, 4)
+    size = (121, 121)
+    share = cv2.blur(flat.astype("f"), size) + 1e-3
+    return np.where(flat, diff - cv2.blur(np.where(flat, diff, 0).astype("f"), size) / share, 0)
+
+
+def even_tone(source, guide, image, prints, keep, valid, zone, fit):
+    """Replace pale streaks, left by the glow of removed lettering, with another print."""
+    from print_mosaic import levels
+
+    used = np.zeros(image.shape, bool)
+    changed = qa.grow(cv2.absdiff(source, image) > 12, 4)
+    pale = (uneven(image, guide) > 9) & valid & ~keep & ~zone & changed
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(qa.grow(pale, 7).astype("uint8"))
+    for k in range(1, n):
+        x, y, w, h = (int(v) for v in stats[k][:4])
+        own = labels[y : y + h, x : x + w] == k
+        if (pale[y : y + h, x : x + w] & own).sum() < 60:
+            continue
+        a, b = max(0, x - 90), max(0, y - 90)
+        sl = np.s_[b : y + h + 90, a : x + w + 90]
+        spot = np.zeros(image[sl].shape, bool)
+        spot[y - b : y - b + h, x - a : x - a + w] = own
+        spot &= valid[sl] & ~keep[sl] & ~zone[sl]
+        s, o = source[sl].astype("f"), image[sl].astype("f")
+        ring = ~spot & valid[sl] & (np.abs(excess(source[sl], guide[sl])) < 8)
+        # Texture of the same tone around the streak shows what belongs here.
+        tone = soft(guide[sl], 4)
+        around = ring & (np.abs(tone - np.median(tone[spot])) < 14) if spot.any() else ring
+        if around.sum() < 800:
+            continue
+        usual = float(grain_of(s)[around].mean())
+        error = lambda p: float(np.abs(uneven(p, guide[sl]))[spot].mean())
+        best, result = 0.6 * error(o), None
+        limit = float(np.abs(excess(o, guide[sl]))[spot].sum()) + 200
+        for print_, _, ok in prints:
+            shared = ring & ok[sl]
+            if shared.sum() < 1500 or not ok[sl][spot].all():
+                continue
+            matched = fit(print_[sl].astype("f"), s, shared)
+            if matched is None or matched[1] < 0.55:
+                continue
+            trial = o.copy()
+            trial[spot] = levels(matched[0], s, shared)[spot]
+            if grain_of(trial)[spot].mean() < 0.8 * usual:
+                # The other edition is retouched here. Dull is worse than pale.
+                continue
+            if error(trial) < best and np.abs(excess(trial, guide[sl]))[spot].sum() <= limit:
+                best, result = error(trial), trial
+        if result is not None:
+            image[sl] = np.where(spot, np.rint(result).clip(0, 255), image[sl]).astype("uint8")
+            used[sl] |= spot
+    return used
 
 
 def mend_type(source, guide, image, keep, valid, zone):

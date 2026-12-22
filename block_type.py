@@ -6,6 +6,7 @@ fitted as a unit, and one face must explain every line of the block together.
 """
 
 import gzip
+import copy
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -155,6 +156,31 @@ class Word:
             view = out[t * scale : d * scale, l * scale : r * scale]
             np.maximum(view, cover, out=view)
         return cv2.resize(out, shape[::-1], interpolation=cv2.INTER_AREA)
+
+
+def barred(word):
+    """The word with the lone form of its first I, which many comics fonts draw with bars.
+
+    Letterers also use it to start a name. The font itself only sets it on its own.
+    """
+    if len(word.text) < 2 or word.text[0] not in "Ii" or not word.text[1].isalpha():
+        return None
+    field, x, y, _, _ = outline(word.fonts, word.face, "I")
+    old, left, _ = word.parts[0]
+    if field.shape[1] - 2 * PAD < 1.5 * (old.shape[1] - 2 * PAD):
+        return None
+    other = copy.copy(word)
+    # Both forms end at the same distance from the next letter.
+    other.parts = [(field, left + old.shape[1] - field.shape[1], y), *word.parts[1:]]
+    other.left = min(q for _, q, _ in other.parts) + PAD
+    other.lone_i = True
+    return other
+
+
+def revised(word, text):
+    """The same word with other letters, keeping the lone form of its first I."""
+    other = Word(word.fonts, word.face, text)
+    return (barred(other) or other) if getattr(word, "lone_i", False) else other
 
 
 def blurred(a, sigma):
@@ -405,6 +431,7 @@ def fit_words(line, p, target, slack=1.0, elastic=False):
     fonts, face = line.fonts, line.face
     height = p[3] * -Word(fonts, face, "E").top if "E" in fonts.chars[face] else 20
     pos = 0
+    drift = 0.0
     for token in line.text.split(" "):
         word = Word(fonts, face, token)
         run = p[2] * fonts.faces[face].getlength(line.text[:pos])
@@ -420,12 +447,31 @@ def fit_words(line, p, target, slack=1.0, elastic=False):
         if first < 0.93:
             # Over a long line small errors add up. Three pixels off, a stem already
             # locks onto its neighbour and stays there. Start a little to both sides.
-            for step in np.array([-0.24, -0.12, 0.12, 0.24]) * height:
+            steps = list(np.array([-0.24, -0.12, 0.12, 0.24]) * height)
+            if abs(drift) > 0.05 * height:
+                # The letterer's word spacing differs. The words before tell by how much.
+                steps += [drift, 1.5 * drift, drift - 0.2 * height, drift + 0.2 * height]
+            for step in steps:
                 other = refine(word, target, (x + step, y, *p[2:7]), p[7], room * slack)
                 if other is None:
                     continue
                 score = agreement(word.draw(other[:7], target.shape), target, other[7])
                 if score > first + 0.02:
+                    first, q = score, other
+        if first > 0.85:
+            drift = float(q[0] - x)
+        if line.text.upper() != line.text and sum(c.isalpha() for c in token) >= 2:
+            # A caption can set one name in italics. The line's slant is then a
+            # compromise, so let the word try upright and slanted on its own.
+            for skew in (0.0, 0.2):
+                if abs(skew - q[4]) < 0.06:
+                    continue
+                start = (*q[:4], skew, *q[5:7])
+                other = refine(word, target, start, q[7], room * slack)
+                if other is None:
+                    continue
+                score = agreement(word.draw(other[:7], target.shape), target, other[7])
+                if score > first + 0.006:
                     first, q = score, other
         word, q, shifts = fit_letters(word, q, target, height, elastic)
         cover = word.draw(q[:7], target.shape, shifts, scale=4)
@@ -445,6 +491,16 @@ def fit_letters(word, p, target, height, elastic=False):
     shifts[:, 2:] = 1
     fonts, face = word.fonts, word.face
 
+    wide = barred(word)
+    if wide:
+        plain, other = (agreement(w.draw(p[:7], target.shape), target, p[7]) for w in (word, wide))
+        # The gap to the next letter may differ a little. Allow for it before judging.
+        for step in np.arange(-3.0, 3.1, 1.0):
+            s = shifts.copy()
+            s[0, 0] = step
+            other = max(other, agreement(wide.draw(p[:7], target.shape, s), target, p[7]))
+        if other > plain + 0.008:
+            word = wide
     pieces = [word.draw(p[:7], target.shape, only=i) for i in range(len(word.parts))]
 
     def score(w, s, i, rest):
@@ -491,7 +547,7 @@ def fit_letters(word, p, target, height, elastic=False):
                 value, piece = score(word, s, i, rest)
                 options.append((value - 0.01, word, s, piece))
             swap = ch.swapcase()
-            if step == 1.0 and swap != ch and swap in fonts.chars[face]:
+            if step == 1.0 and swap != ch and not (i == 0 and wide is word) and swap in fonts.chars[face]:
                 a, b = fonts.glyph(face, ch)[0], fonts.glyph(face, swap)[0]
                 # Only a second capital form, never a true lowercase letter.
                 if (
@@ -499,7 +555,7 @@ def fit_letters(word, p, target, height, elastic=False):
                     if ch in "Ii"
                     else 0.82 < len(a) / max(1, len(b)) < 1.22
                 ):
-                    other = Word(fonts, face, word.text[:i] + swap + word.text[i + 1 :])
+                    other = revised(word, word.text[:i] + swap + word.text[i + 1 :])
                     value, piece = score(other, shifts, i, rest)
                     options.append((value - 0.04 * abs(value), other, shifts, piece))
             _, word, shifts, pieces[i] = max(options, key=lambda o: o[0])
@@ -588,7 +644,7 @@ def settle_point(word, p, target, shifts, i, pieces, height):
     for mark in ".,":
         if mark not in word.fonts.chars[word.face]:
             continue
-        trial = Word(word.fonts, word.face, word.text[:i] + mark + word.text[i + 1 :])
+        trial = revised(word, word.text[:i] + mark + word.text[i + 1 :])
         s = shifts.copy()
         s[i, 1:] = 0, 1, 1
 
@@ -805,6 +861,14 @@ def poly_span(poly):
     return float(x.min()), float(x.max())
 
 
+def as_drawn(score, p):
+    """Prefer the style which fits without making its strokes thicker or thinner.
+
+    A thinned bold can match the print of a regular weight almost perfectly.
+    """
+    return score - 0.03 * abs(float(p[5]))
+
+
 def rank(group, ref, faces, fine=True):
     """Give every line of a block one vote on the face, so a single word cannot choose."""
     prepared = []
@@ -831,7 +895,7 @@ def rank(group, ref, faces, fine=True):
                 # Wildly different widths, or missing glyphs, in most lines.
                 continue
             # One unreadable line must not veto a balloon, but it counts against.
-            values = [0.6 if v is None else v if np.isscalar(v) else v[0] for v in values]
+            values = [0.6 if v is None else v if np.isscalar(v) else as_drawn(v[0], v[2]) for v in values]
             scored.append((float(np.average(values, weights=letters)), fonts, face))
         return sorted(scored, key=lambda s: -s[0])
 
@@ -1107,7 +1171,11 @@ def choose_families(engine, ref, lines):
             if not ranked:
                 continue
             best = 0
-            for _, fonts, face in ranked[:1]:
+            # Wider word spacing misleads the ranking of a lone long line. Then every
+            # style is judged by its words.
+            loose = len(group) == 1 and group[0]["readings"][0].count(" ") >= 3
+            by_words = []
+            for _, fonts, face in [(0, *f) for f in pool[name]] if loose else ranked[:1]:
                 values, weights = [], []
                 for row, guide, box, target, slope in prepared:
                     fit = fit_line(fonts, face, row["readings"][0], guide, box, target, slope,
@@ -1118,9 +1186,13 @@ def choose_families(engine, ref, lines):
                             values.append(w[3])
                             weights.append(len(w[0].text))
                 if values:
-                    best = max(best, float(np.average(values, weights=weights)))
+                    mean = float(np.average(values, weights=weights))
+                    by_words.append((mean, fonts, face))
+                    best = max(best, mean)
             scores[name] = best
             leaders[name] = [(fonts, face) for _, fonts, face in ranked[:3]]
+            if loose:
+                leaders[name] = [f[1:] for f in sorted(by_words, key=lambda f: -f[0])[:3]]
         order = sorted(scores, key=scores.get, reverse=True)
         if len(order) < 2 or sum(map(size, voters)) < 4:
             continue
@@ -1223,7 +1295,9 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
             if free and free[0][1].family != family and (
                     not ranked or free[0][0] > ranked[0][0] + 0.03):
                 family, ranked = None, free
-        if not ranked or ranked[0][0] < 0.8:
+        # Given choices were already proven on whole words. Uneven word spacing
+        # lowers the score of a long line without saying anything about the font.
+        if not ranked or ranked[0][0] < (0.6 if choices else 0.8):
             continue
         # Sibling weights of one family may tie. A different family may not.
         best, fonts, face = ranked[0]
@@ -1284,7 +1358,8 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                 # this one joins the records if it is actually printed.
                 row = {"text": item["text"], "box": list(item["box"]), "accepted": False}
             # The most similar style can still fail the print checks. Try the next.
-            for score, reading, p, words, (fonts, style) in sorted(fits, key=lambda f: -f[0])[:3]:
+            for score, reading, p, words, (fonts, style) in sorted(
+                    fits, key=lambda f: -as_drawn(f[0], f[2]))[:3]:
                 row["block_fit"] = dict(family=fonts.family, face=fonts.styles[style],
                                         score=round(score, 4), block=round(best, 4),
                                         margin=round(best - rival, 4))
