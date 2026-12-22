@@ -32,6 +32,7 @@ def dropped_strokes(source, guide, image, text_src=None, effects=()):
     """English ink the source edition left out as a whole, such as Japanese effects it redrew.
 
     Damage takes a piece out of a stroke. The rest of the stroke still stands on our page.
+    Returns the places of dark strokes and of white strokes on black.
     """
     n, labels, stats, _ = cv2.connectedComponentsWithStats((guide < 110).astype("uint8"))
     here = qa.grow(image < 150, 2)
@@ -39,6 +40,20 @@ def dropped_strokes(source, guide, image, text_src=None, effects=()):
     gone = (present < 0.45) & (stats[:, 4] >= 60)
     gone[0] = False
     mask = qa.grow(gone[labels], 6)
+    # The same for white lettering on black, where the source page is plain black.
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((guide > 120).astype("uint8"))
+    plain = cv2.dilate(source, np.ones((9, 9), "uint8")) < 40
+    if text_src is not None:
+        plain &= ~qa.grow(text_src, 4)
+    present = np.bincount(labels[qa.grow(image > 110, 2)], minlength=n) / np.maximum(1, stats[:, 4])
+    never = np.bincount(labels[plain], minlength=n) / np.maximum(1, stats[:, 4])
+    gone = (present < 0.45) & (never > 0.3) & (stats[:, 4] >= 40)
+    gone[0] = False
+    white = qa.grow(gone[labels], 6)
+    if text_src is not None:
+        # Solid black which never held source text is right as it is, also where an
+        # effect runs from it into lighter art.
+        white |= qa.grow(plain, 5)
     if text_src is not None:
         # The source page is clean here and shows no such ink. It was never ours to lose.
         mask |= (excess(source, guide) < -TOLERANCE) & ~qa.grow(text_src, 4)
@@ -51,7 +66,7 @@ def dropped_strokes(source, guide, image, text_src=None, effects=()):
         missing = (guide < 110) & ~qa.grow(image < 150, 1)
         thick = cv2.distanceTransform(missing.astype("uint8"), cv2.DIST_L2, 5) > 3.5
         mask |= qa.grow(thick & near, 14)
-    return mask
+    return mask, white
 
 
 def lines_zone(guide, image, lines):
@@ -70,7 +85,12 @@ def lines_zone(guide, image, lines):
         if not ink.any():
             continue
         words = re.findall(r"[A-Za-z]+", line[0])
-        label = len(words) == 1 and words[0].lower() not in vocabulary()
+        if not words:
+            # Nobody could read this row. It may hold a Japanese effect.
+            continue
+        # OCR reads the Japanese strokes beside a label as single letters, RMB J.
+        spoken = [w for w in words if len(w) > 1 and w.lower() in vocabulary()]
+        label = not spoken and (len(words) == 1 or min(map(len, words)) == 1)
         # Compare shapes. Screen dots and dark art would pass as ink.
         a, b = ours[zone] - ours[zone].mean(), page[zone] - page[zone].mean()
         present = float((a * b).sum() / (np.sqrt((a * a).sum() * (b * b).sum()) + 1e-3))
@@ -90,7 +110,7 @@ def cut_lines(source, guide, image, text_src):
     blank = cv2.erode(image, np.ones((3, 3), "uint8")) > 236
     line = cv2.morphologyEx(guide, cv2.MORPH_BLACKHAT, np.ones((11, 11), "uint8")) > 45
     paper = cv2.dilate(guide, np.ones((11, 11), "uint8")) > 235
-    lost = (excess(image, guide) < -9) & blank & line & paper & qa.grow(text_src, 6)
+    lost = (excess(image, guide) < -6) & blank & line & paper & qa.grow(text_src, 6)
     # A line goes on beyond the gap. Print the source page never had does not.
     n, labels, stats, _ = cv2.connectedComponentsWithStats((guide < 190).astype("uint8"))
     ours = qa.grow(image < 150, 2)
@@ -111,11 +131,12 @@ def issues(source, guide, image, keep, valid, blocks, least=30, letters=None,
     """Every disagreeing spot, strongest first."""
     diff = excess(image, guide)
     area = scope(source, image, keep, valid, blocks)
-    dropped = dropped_strokes(source, guide, image, text_src, effects)
+    dropped, white = dropped_strokes(source, guide, image, text_src, effects)
     if letters is not None:
         # A missing English letter is always a defect.
         dropped &= ~letters
-    diff[(diff < 0) & dropped] = 0
+        white &= ~letters
+    diff[((diff < 0) & dropped) | ((diff > 0) & white)] = 0
     found = []
     for kind, mask in (("extra", diff > TOLERANCE), ("lost", diff < -TOLERANCE)):
         mask &= area
@@ -200,13 +221,13 @@ def mend(source, guide, image, prints, keep, valid, blocks, zone, fit, allowed=N
     if not found and not cut.any():
         return used, records
     diff = excess(image, guide)
-    dropped = dropped_strokes(source, guide, image, text_src, effects)
-    diff = np.where((diff < 0) & dropped, 0, np.abs(diff))
+    dropped, white = dropped_strokes(source, guide, image, text_src, effects)
+    diff = np.where(((diff < 0) & dropped) | ((diff > 0) & white), 0, np.abs(diff))
     area = scope(source, image, keep, valid, blocks)
     bad = (diff > TOLERANCE) & area
     cut = cut & valid & ~keep & ~dropped & ~zone
     n, labels, stats, _ = cv2.connectedComponentsWithStats(qa.grow(bad | cut, 9).astype("uint8"))
-    lawful = valid & ~keep & ~zone & ~(dropped & (guide < 200))
+    lawful = valid & ~keep & ~zone & ~(dropped & (guide < 200)) & ~(white & (guide > 60))
     if allowed is not None:
         lawful &= allowed
     for k in range(1, n):
