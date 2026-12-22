@@ -1,0 +1,354 @@
+"""Give the wide safety margin around sound effects back to dialogue and artwork.
+
+The compositor protects far more than an effect, which can clip English letters and
+keep scraps of the removed dialogue. Only the effect itself needs protection.
+"""
+
+import re
+
+import cv2
+import numpy as np
+
+import visual_qa as qa
+
+# A word list also holds ag, ka and ut. Short reads must be words people use.
+SHORT = set("""a i am an as at be by do go he if in is it me my no of oh on or so to up us we
+all and any are but can did die for get had has her him his how its let man may men new not now off
+old one our out own ran run saw say see she sir the too two use war was way who why won yes yet you""".split())
+
+
+def ordinary(words):
+    from block_type import vocabulary
+
+    return all(w.lower() in (SHORT if len(w) <= 3 else vocabulary()) for w in words)
+
+
+def tidy_lines(lines):
+    """Remove marks which OCR adds to a line but no English letterer prints."""
+    result = []
+    for text, *rest in lines:
+        clean = re.sub(r"[。、]+$", "", text)
+        clean = re.sub(r"^[|_¦]\s*|\s*[|_¦]$", "", clean)
+        clean = re.sub(r"\.{4,}", "...", clean).strip()
+        result.append((clean or text, *rest))
+
+    def oversized(line):
+        # The same words read twice, once with a box reaching over the next row.
+        x, y, u, v = line[1]
+        return any(o[0] == line[0] and line[3] > 1.5 * o[3] and x - 20 < o[1][0] < u
+                   and y - 20 < o[1][1] < v for o in result)
+
+    return [line for line in result if not oversized(line)]
+
+
+def label_box(label, shape, margin):
+    cx, cy, w, h = label[:4]
+    x, y = max(0, round(cx - w / 2 - margin)), max(0, round(cy - h / 2 - margin))
+    return np.s_[y : min(shape[0], round(cy + h / 2 + margin)),
+                 x : min(shape[1], round(cx + w / 2 + margin))]
+
+
+def printed_effects(core, effects):
+    """The effects alone, without any margin."""
+    mask = core.copy()
+    for *_, sl, inside in effects:
+        mask[sl] |= inside
+    return mask
+
+
+def fixed_effects(shape, core, effects, suppressed, redraws=()):
+    """Pixels which must stay exactly as the source printed them."""
+    hard = qa.grow(core, 5)
+    for *_, sl, inside in effects:
+        y, x = max(0, sl[0].start - 6), max(0, sl[1].start - 6)
+        pad = np.zeros((inside.shape[0] + 12, inside.shape[1] + 12), bool)
+        pad[6:-6, 6:-6] = inside
+        pad = qa.grow(pad, 5)[y - sl[0].start + 6 :, x - sl[1].start + 6 :]
+        view = hard[y : y + pad.shape[0], x : x + pad.shape[1]]
+        view |= pad[: view.shape[0], : view.shape[1]]
+    for label in suppressed:
+        hard[label_box(label, shape, 6)] = True
+    for r in redraws:
+        if r.get("box"):
+            x, y, u, v = r["box"]
+            hard[y:v, x:u] = True
+    return hard
+
+
+def spoken(lines, suppressed):
+    """Lines of dialogue, without English sound labels which were left out."""
+    result = []
+    for line in lines:
+        x, y, u, v = line[1]
+        cx, cy = (x + u) / 2, (y + v) / 2
+        if not any(abs(cx - a) < 0.5 * w + 12 and abs(cy - b) < 0.5 * h + 12
+                   for a, b, w, h, *_ in suppressed):
+            result.append(line)
+    return result
+
+
+def release(source, guide, image, allowed, valid, lines, text_src, hard, suppressed, zone, exact=None):
+    """Restore clipped dialogue. Returns the released area and leftover source print."""
+    blocked = ~allowed & valid & ~hard
+    # Letters may stand right beside an effect. They only yield to its own ink box.
+    letters = zone & ~allowed & valid & ~(hard if exact is None else exact)
+    image[letters] = guide[letters]
+    # An English label can survive in part where its removal met a margin.
+    for label in suppressed:
+        sl = label_box(label, image.shape, 5)
+        stale = (cv2.absdiff(image[sl], source[sl]) > 24) & ~zone[sl]
+        image[sl][stale] = source[sl][stale]
+    near = qa.grow(text_src, 45) & blocked & ~letters
+    soft = [cv2.GaussianBlur(a.astype("f"), (0, 0), 2.2) for a in (image, guide)]
+    # Allow for soft edges and a pixel of misalignment around real contours.
+    kernel = np.ones((5, 5), "uint8")
+    low, high = cv2.erode(soft[1], kernel), cv2.dilate(soft[1], kernel)
+    # Even tone has no such edges, so a faint trace of a white outline shows.
+    margin = np.where(high - low < 16, 8, 16)
+    stale = near & ((soft[0] < low - margin) | (soft[0] > high + margin))
+    stale = qa.grow(cv2.morphologyEx(stale.astype("uint8"), cv2.MORPH_OPEN,
+                                     np.ones((3, 3), "uint8")) > 0, 5) & near
+    # Good source print stays protected. Only leftovers are open for repair.
+    return letters | stale, stale
+
+
+def mend_letters(guide, image, allowed, lines, zone):
+    """Undo art repairs which ran through lettering that nobody recognised.
+
+    Only a line with visibly missing strokes goes back to the English print.
+    """
+    mended = np.zeros_like(allowed)
+    for _, (x, y, u, v), poly, h in lines:
+        m = round(0.6 * h)
+        sl = np.s_[max(0, y - m) : v + m, max(0, x - m) : u + m]
+        g, o, z = guide[sl], image[sl], zone[sl] & allowed[sl]
+        area = np.zeros_like(g)
+        shift = (x - sl[1].start, y - sl[0].start)
+        cv2.fillConvexPoly(area, np.asarray(poly, "int32") + shift, 1)
+        light = np.median(g[area > 0]) < 90 if area.any() else False
+        if light:
+            # Pale words on black. The whole strip is lettering and plain ink.
+            wrong = (np.abs(o.astype(int) - g) > 90) & (area > 0)
+            z = (area > 0) & allowed[sl]
+            core = (area > 0) & (g > 160)
+        else:
+            core = z & (g < 90)
+            wrong = core & (o > 170)
+        if core.sum() < 20 or wrong.sum() < 0.04 * core.sum():
+            continue
+        o[z] = g[z]
+        if light:
+            o[z] = np.clip((g[z].astype("f") - 26) * 1.28, 0, 255).astype("uint8")
+        mended[sl] |= z
+    return mended
+
+
+def plain_areas(source, guide, image, allowed, zone, text_src):
+    """Where a caption was removed and English shows bare paper or solid black, print that."""
+    touched = qa.grow((cv2.absdiff(image, source) > 3), 4) | qa.grow(text_src, 6)
+    free = touched & allowed & ~qa.grow(zone, 1)
+    kernel = np.ones((9, 9), "uint8")
+    low = cv2.erode(guide, kernel, borderType=cv2.BORDER_REPLICATE)
+    high = cv2.dilate(guide, kernel, borderType=cv2.BORDER_REPLICATE)
+    paper = free & (low > 243) & (image < 255)
+    # Slivers of removed letters beside a panel border.
+    near = cv2.erode(guide, np.ones((3, 3), "uint8"), borderType=cv2.BORDER_REPLICATE)
+    paper |= free & (near > 236) & (image < 215)
+    black = free & (high < 14) & (image > 0)
+    # Another edition's print can leave solid ink slightly grey.
+    solid = cv2.dilate(guide, np.ones((3, 3), "uint8"), borderType=cv2.BORDER_REPLICATE) < 62
+    ink = free & solid & (image > 0)
+    image[paper], image[black | ink] = 255, 0
+    return paper | black | ink
+
+
+def even_screens(source, guide, image, allowed, zone, repaired, api):
+    """Lay the page's own dot screen over patches which only show blurred tone."""
+    g = guide.astype("f")
+    tone = cv2.GaussianBlur(g, (0, 0), 2)
+    slope = cv2.morphologyEx(tone, cv2.MORPH_GRADIENT, np.ones((7, 7), "uint8"))
+    changed = cv2.blur(cv2.absdiff(source, image), (7, 7)) > 12
+    gap = (slope < 23) & (tone > 130) & (tone < 238) & changed & allowed & ~repaired
+    gap &= ~qa.grow(zone, 1)
+    gap = cv2.morphologyEx(gap.astype("uint8"), cv2.MORPH_OPEN, np.ones((5, 5), "uint8")) > 0
+    if gap.sum() < 320:
+        return np.zeros_like(gap)
+    used = np.zeros_like(gap)
+    # The screen fit handles areas up to 384 px. Wide captions go in pieces.
+    ys, xs = np.nonzero(gap)
+    for top in range(ys.min(), ys.max() + 1, 240):
+        for left in range(xs.min(), xs.max() + 1, 240):
+            part = np.zeros_like(gap)
+            cell = np.s_[top : top + 240, left : left + 240]
+            part[cell] = gap[cell]
+            if part.sum() < 50:
+                continue
+            dots, covered = api.phase_screens(source.astype("f"), g, part, changed | zone, radius=145)
+            image[covered] = dots[covered].round().clip(0, 255)
+            used |= covered
+    return used
+
+
+def unread(guide, lines, reader=None):
+    """Rows of lettering beside known lines which OCR did not report.
+
+    Returns new lines. The text is empty unless a second engine reads it reliably.
+    """
+    known = np.zeros_like(guide, bool)
+    rows = []
+    for text, (x, y, u, v), poly, h in lines:
+        q = np.asarray(poly, "int32") + (x, y)
+        line = np.zeros_like(guide)
+        cv2.fillConvexPoly(line, q, 1)
+        known |= line > 0
+        a, b = q.min(0)
+        c, d = q.max(0)
+        if 12 <= h <= 60 and c - a > d - b:
+            rows.append((a, b, c, d, h))
+    n, labels, stats, centers = cv2.connectedComponentsWithStats((guide < 128).astype("uint8"))
+    covered = np.bincount(labels[known], minlength=n)
+    found = []
+    for a, b, c, d, h in rows:
+        # The rows above and below, and the rest of this one.
+        for x0, x1, yy in ((a - 2 * h, c + 2 * h, (b + d) / 2 - 1.12 * h),
+                           (a - 2 * h, c + 2 * h, (b + d) / 2 + 1.12 * h),
+                           (a - 4 * h, a, (b + d) / 2), (c, c + 4 * h, (b + d) / 2)):
+            ids = [k for k in np.flatnonzero(
+                       (abs(centers[:, 1] - yy) < 0.35 * h) & (centers[:, 0] > x0) & (centers[:, 0] < x1))
+                   if k and covered[k] < 0.3 * stats[k, 4]
+                   and 0.45 * h < stats[k, 3] < 1.25 * h and 0.08 * h < stats[k, 2] < 1.5 * h]
+            if len(ids) < 2:
+                continue
+            ids.sort(key=lambda k: stats[k, 0])
+            # Letters of one row share their size and follow each other closely.
+            run = [ids[0]]
+            for k in ids[1:]:
+                gap = stats[k, 0] - stats[run[-1], 0] - stats[run[-1], 2]
+                if gap < 1.1 * h:
+                    run.append(k)
+                elif len(run) < 2:
+                    run = [k]
+            size = stats[run, 3]
+            if len(run) < 2 or size.max() > 1.35 * size.min():
+                continue
+            ink = np.isin(labels, run)
+            x, y, w, t = cv2.boundingRect(ink.astype("uint8"))
+            pad = round(0.5 * h)
+            sl = np.s_[max(0, y - pad) : y + t + pad, max(0, x - pad) : x + w + pad]
+            own = ink[sl]
+            rim = qa.grow(own, 3) & ~qa.grow(own, 1)
+            # Art has no even white outline, lettering over art always has.
+            if (guide[sl][rim] > 190).mean() < 0.8:
+                continue
+            box = (sl[1].start, sl[0].start, min(guide.shape[1], x + w + pad), min(len(guide), y + t + pad))
+            lx, ly = x - box[0], y - box[1]
+            m = 3
+            poly = np.array([[lx - m, ly - m], [lx + w + m, ly - m], [lx + w + m, ly + t + m], [lx - m, ly + t + m]])
+            if any(abs(box[0] - f[1][0]) < h and abs(box[1] - f[1][1]) < 0.5 * h for f in found):
+                continue
+            text = reader(guide[sl], poly) if reader else ""
+            # Dots after the last letter belong to the row.
+            dots = [k for k in np.flatnonzero(
+                        (centers[:, 0] > x + w) & (centers[:, 0] < x + w + 1.4 * h)
+                        & (abs(stats[:, 1] + stats[:, 3] - y - t) < 0.2 * h))
+                    if k and 4 <= stats[k, 4] and max(stats[k, 2:4]) < 0.3 * h
+                    and min(stats[k, 2:4]) > 0.06 * h]
+            fused = [k for k in np.flatnonzero(
+                         (centers[:, 0] > x + w) & (centers[:, 0] < x + w + 1.4 * h)
+                         & (abs(stats[:, 1] + stats[:, 3] - y - t) < 0.2 * h))
+                     if k and stats[k, 3] < 0.3 * h and stats[k, 2] > 1.5 * stats[k, 3]]
+            if fused or len(dots) == 2:
+                # Dots which ran together could be typeset as a wrong mark.
+                text = ""
+            if len(dots) in (1, 3) and not fused:
+                end = max(stats[k, 0] + stats[k, 2] for k in dots)
+                poly[1:3, 0] = end - box[0] + m
+                box = (*box[:2], min(guide.shape[1], end + pad), box[3])
+                text += "." * len(dots) if text and text[-1].isalpha() else ""
+            found.append((text, box, poly, float(t + 2 * m)))
+
+    def part_of_row(row):
+        # Half a row must never be set alone. Its rest would stay soft beside it.
+        x, y, u, v = row[1]
+        return any(o is not row and o[1][0] < u and o[1][2] > x and abs(o[1][1] - y) < 0.5 * row[3]
+                   and o[1][2] - o[1][0] > u - x for o in found)
+
+    return [f for f in found if not part_of_row(f)]
+
+
+def read_row(crop, poly):
+    """A transcript both scales agree on, made of ordinary words only."""
+    import second_reader
+
+    if not second_reader.available():
+        return ""
+    reads = {" ".join(second_reader.tesseract(second_reader.crop(crop, poly, s)).split()) for s in (3, 2)}
+    plain = {second_reader.plain(r) for r in reads}
+    text = min(reads, key=len)
+    words = re.findall(r"[A-Za-z']+", text)
+    if (len(plain) != 1 or not words or not re.fullmatch(r"[A-Za-z .,'!?-]+", text)
+            or not ordinary(words)):
+        return ""
+    return text
+
+
+def glyph_reader(typesetter):
+    """Read a short row letter by letter against the series' own dialogue fonts.
+
+    General OCR fails on two or three letters over art. Separate, well printed
+    capitals can be compared with the font directly, and must form a known word.
+    """
+    from block_type import dialogue_pool
+    from vector_type import cosine
+
+    faces = [f for group in dialogue_pool(typesetter).values() for f in group]
+    faces = faces or [(typesetter.fonts, i) for i in range(len(typesetter.fonts.faces))]
+
+    def read(crop, poly):
+        text = read_row(crop, poly)
+        if text:
+            return text
+        x0, y0 = np.min(poly, axis=0)
+        x1, y1 = np.max(poly, axis=0)
+        n, labels, stats, centers = cv2.connectedComponentsWithStats((crop < 128).astype("uint8"))
+        ids = sorted((k for k in range(1, n) if x0 < centers[k][0] < x1 and y0 < centers[k][1] < y1
+                      and stats[k, 3] > 0.6 * (y1 - y0)), key=lambda k: stats[k, 0])
+        if not 2 <= len(ids) <= 12:
+            return ""
+        tall = np.median([stats[k, 3] for k in ids])
+        breaks = [i for i in range(1, len(ids))
+                  if stats[ids[i], 0] - stats[ids[i - 1], 0] - stats[ids[i - 1], 2] > 0.3 * tall]
+        best = None
+        for fonts, face in faces:
+            word, scores, margins = "", [], []
+            for k in ids:
+                x, y, w, h = stats[k][:4]
+                ink = np.where(labels[y : y + h, x : x + w] == k, 255 - crop[y : y + h, x : x + w], 0)
+                ranked = {}
+                for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+                    for form in (ch, ch.lower()):
+                        if form not in fonts.chars[face]:
+                            continue
+                        a = fonts.glyph(face, form)[0]
+                        gx, gy, gw, gh = cv2.boundingRect(a)
+                        if not gw or not 0.6 < (w / h) / (gw / gh) < 1.6:
+                            continue
+                        a = cv2.resize(a[gy : gy + gh, gx : gx + gw], (int(w), int(h)), interpolation=cv2.INTER_AREA)
+                        a = cv2.GaussianBlur(a.astype("f"), (0, 0), 0.9)
+                        ranked[ch] = max(ranked.get(ch, 0), cosine(a, ink.astype("f")))
+                order = sorted(ranked, key=ranked.get, reverse=True)
+                if not order:
+                    break
+                word += order[0]
+                scores.append(ranked[order[0]])
+                margins.append(ranked[order[0]] - (ranked[order[1]] if len(order) > 1 else 0))
+            if len(word) == len(ids):
+                cuts = [0, *breaks, len(ids)]
+                word = " ".join(word[a:b] for a, b in zip(cuts, cuts[1:]))
+            if len(word.replace(" ", "")) == len(ids) and (best is None or np.mean(scores) > best[0]):
+                best = np.mean(scores), min(scores), min(margins), word
+        if best and best[0] > 0.9 and best[1] > 0.86 and best[2] > 0.05 and ordinary(best[3].split()):
+            return best[3]
+        return ""
+
+    return read

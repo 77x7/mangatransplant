@@ -624,6 +624,9 @@ def readings_of(token):
 
     A reading with a stray stroke is never offered: typeset, it would be a typo.
     """
+    if re.search(r"(?<!\.)\.\.(?!\.)", token):
+        # Nobody prints two dots. The print decides between one and three.
+        return [r for form in (".", "...") for r in readings_of(re.sub(r"(?<!\.)\.\.(?!\.)", form, token))]
     fixed = token if token.endswith("-") else split_reading(token)
     letters = [sum(c.isalpha() for c in t) for t in (token, fixed)]
     if letters[0] != letters[1]:
@@ -653,6 +656,12 @@ def blocks(lines, taken):
             or not horizontal(poly)
         ):
             continue
+        if re.match(r"\.\.(?!\.)", clean_text(text)):
+            # OCR cut off the first dot. Widen the crop to see it.
+            more = min(box[0], round(0.8 * h))
+            box = (box[0] - more, *box[1:])
+            poly = np.asarray(poly) + (more, 0)
+            options = [o for o in options if o.startswith("...")] or options
         q = np.asarray(poly) + np.array(box[:2])
         x, y = q.min(0)
         u, v = q.max(0)
@@ -939,6 +948,36 @@ def quality(guide, out, cover, poly, height):
     return errors, metrics, sample
 
 
+def measured_dashes(text, line, p, guide):
+    """OCR reports every dash as a hyphen. Its printed length tells which it is."""
+    fonts, face = line.fonts, line.face
+    kinds = [c for c in "-–—" if c in fonts.chars[face]]
+    if len(kinds) < 2 or text.upper() == text or not (text[0] in "-–—" or text[-1] in "-–—"):
+        return text
+    n, _, stats, centers = cv2.connectedComponentsWithStats((guide < 128).astype("uint8"))
+    cap = p[3] * -Word(fonts, face, "E").top
+    result = list(text)
+    letters = [i for i, c in enumerate(line.text) if c.isalnum()]
+    for edge, i, side in ((0, letters[0], -1), (-1, letters[-1], 1)):
+        if text[edge] not in "-–—":
+            continue
+        field, left, _ = line.parts[i]
+        x = p[0] + p[2] * (left + (PAD if side < 0 else field.shape[1] - PAD))
+        mark, _, top, _ = fonts.glyph(face, "–" if "–" in kinds else kinds[0])
+        _, row, _, tall = cv2.boundingRect(mark)
+        y = p[1] + p[6] * (x - p[0]) + p[3] * (top + row + tall / 2)
+        found = [
+            stats[k, 2] for k in range(1, n)
+            if stats[k, 3] < 0.25 * cap and stats[k, 2] > 1.6 * stats[k, 3]
+            and abs(centers[k][1] - y) < 0.2 * cap
+            and -0.15 * cap < side * (centers[k][0] - x) < 1.6 * cap
+        ]
+        if len(found) == 1:
+            width = found[0] / p[2]
+            result[edge] = min(kinds, key=lambda c: abs(np.log(cv2.boundingRect(fonts.glyph(face, c)[0])[2] / width)))
+    return "".join(result)
+
+
 def dialogue_pool(engine):
     """Every face of the families this series uses for dialogue."""
     names = getattr(engine.search, "dialogue", ())
@@ -1134,6 +1173,9 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                 for fonts, style in styles:
                     fit = fit_line(fonts, style, reading, guide, box, target, slope,
                                    span=poly_span(item["poly"]))
+                    if fit and mixed[0] and (exactly := measured_dashes(reading, fit[1], fit[2], guide)) != reading:
+                        fit = fit_line(fonts, style, exactly, guide, box, target, slope,
+                                       span=poly_span(item["poly"])) or fit
                     words = fit and fit_words(fit[1], fit[2], target, elastic=mixed[0] and not exact)
                     if words and min(w[3] for w in words) < 0.93 and (
                             fonts.family, fonts.styles[style]) in proven:
@@ -1158,7 +1200,10 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                 # pass on the evidence of a decisive block and its other words.
                 typical = float(np.mean([w[3] for w in words]))
                 strong = decisive and best >= 0.9 and len(prepared) >= 3
-                if score < (0.87 if strong and typical > 0.9 else 0.93):
+                # A balloon whose font is already decided needs less from a line
+                # with art running through its letters.
+                floor = 0.87 if strong and typical > 0.9 else 0.895 if only else 0.93
+                if score < floor:
                     continue
                 # Dots can lie beyond the OCR box. Widen the canvas to reach them.
                 wide = np.s_[y:v, x : min(ref.shape[1], u + round(1.6 * item["h"]))]

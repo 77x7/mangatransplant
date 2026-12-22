@@ -27,6 +27,10 @@ def lettering_zone(guide, lines):
         a, b = max(0, x - m), max(0, y - m)
         sl = np.s_[b : min(len(guide), v + m), a : min(guide.shape[1], u + m)]
         g = guide[sl]
+        inner = g[max(0, y - b) : v - b, max(0, x - a) : u - a]
+        if inner.size and np.median(inner) < 90:
+            # White captions on black are lettering as well.
+            g = 255 - g
         line = np.zeros_like(g)
         cv2.fillConvexPoly(line, np.asarray(poly, "int32") + (x - a, y - b), 1)
         n, labels, stats, _ = cv2.connectedComponentsWithStats((g < 140).astype("uint8"))
@@ -92,9 +96,12 @@ def unread_marks(guide, labels, stats, line, h):
     return result
 
 
-def regions(source, image, allowed, letters, lines):
+def regions(source, image, allowed, letters, lines, stale=None):
     """Areas near dialogue whose pixels no longer match the source print."""
     changed = mean(cv2.absdiff(source, image).astype("f"), 7) > 9
+    if stale is not None:
+        # Print of the removed dialogue which is still there, unchanged.
+        changed |= stale
     near = np.zeros_like(allowed)
     for _, (x, y, u, v), _, h in lines:
         m = round(1.5 * h)
@@ -150,13 +157,21 @@ def levels(art, source, shared):
     return ((art - low) * 255 / (high - low)).clip(0, 255)
 
 
-def restore(source, guide, image, allowed, lines, source_safe, references, fit):
+def disagreement(art, guide):
+    """How far art leaves the tones English shows within a pixel or two, 0 where it fits."""
+    kernel = np.ones((5, 5), "uint8")
+    soft, page = blur(np.asarray(art, "f"), 1.6), blur(np.asarray(guide, "f"), 1.6)
+    low, high = cv2.erode(page, kernel), cv2.dilate(page, kernel)
+    return np.maximum(0, np.maximum(low - soft, soft - high) - 30)
+
+
+def restore(source, guide, image, allowed, lines, source_safe, references, fit, stale=None):
     """Returns the mask of replaced pixels and one record per rebuilt area."""
     used = np.zeros_like(allowed)
     records = []
     letters = lettering_zone(guide, lines)
     prints = None
-    for (x, y, u, v), part in regions(source, image, allowed, letters, lines):
+    for (x, y, u, v), part in regions(source, image, allowed, letters, lines, stale):
         if prints is None:
             prints = references()
         m = 90
@@ -239,6 +254,27 @@ def restore(source, guide, image, allowed, lines, source_safe, references, fit):
         for i, (_, art, *_) in enumerate(options):
             pick = take & (choice == i)
             result[pick] = art[pick]
+        # Last check of the patchwork against the English page. A spot which is
+        # clearly too light or too dark takes the edition agreeing best there.
+        excess = disagreement(result, g) * truth
+        wrong = cv2.morphologyEx(((excess > 0) & free).astype("uint8"), cv2.MORPH_OPEN,
+                                 np.ones((2, 2), "uint8"))
+        wrong = qa.grow(wrong > 0, 6) & free
+        if wrong.any():
+            rivals = np.stack([
+                np.where(valid, mean(disagreement(art, g) * truth, 13) + 0.1 * penalty, 1e3)
+                for _, art, _, valid, penalty in options
+            ])
+            # One edition per spot keeps strokes continuous.
+            _, spots = cv2.connectedComponents(qa.grow(wrong, 2).astype("uint8"))
+            for k in np.unique(spots[wrong]):
+                spot = wrong & (spots == k)
+                scores = [float(q[spot].mean()) for q in rivals]
+                i = int(np.argmin(scores))
+                if scores[i] < 0.5 * float(mean(excess, 13)[spot].mean()):
+                    result[spot] = options[i][1][spot]
+                    choice[spot] = i
+                    take |= spot
         image[sl][take] = np.rint(result[take]).clip(0, 255)
         used[sl] |= take
         records.append(dict(

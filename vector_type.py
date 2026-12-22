@@ -866,7 +866,7 @@ class Typesetter:
                     row["search"].update(decision="fallback", rejected=reason)
                     continue
                 # A thin baseline can hide real emphasis even with high cosine similarity.
-                if (self.search and not reason and metrics["weight"] < .90
+                if (self.search and not reason and metrics["weight"] < .95
                         and text.isupper() and info["family"] == self.fonts.family):
                     from dialogue_type import recover_emphasis
                     better = recover_emphasis(self, text, ref[sl], image[sl], sample, height,

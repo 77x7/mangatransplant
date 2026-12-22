@@ -9495,14 +9495,38 @@ def main(argv=None):
             if k in effect_lines:
                 import print_details
                 import print_mosaic
+                import margin_repair
+                proof.lines[:] = margin_repair.tidy_lines(proof.lines)
+                hard = margin_repair.fixed_effects(
+                    gray.shape, core, effect_lines[k], suppressed[k], info.get("redraws", []))
+                dialogue_lines = margin_repair.spoken(proof.lines, suppressed[k])
+                missed = margin_repair.unread(proof.ref, dialogue_lines,
+                    margin_repair.glyph_reader(typesetter) if typesetter else margin_repair.read_row)
+                info["unread_lines"] = [dict(text=t, box=list(b)) for t, b, *_ in missed]
+                proof.lines.extend(line for line in missed if line[0])
+                dialogue_lines += missed
+                zone = print_mosaic.lettering_zone(proof.ref, dialogue_lines)
+                released, stale = margin_repair.release(
+                    src, proof.ref, gray, allowed, (proof.flags & 5) == 1, dialogue_lines, text_src,
+                    hard, suppressed[k], zone, margin_repair.printed_effects(core, effect_lines[k]))
+                allowed |= released
+                proof.flags[released] &= 0xFD
+                proof.mark_reference_art(margin_repair.mend_letters(
+                    proof.ref, gray, allowed, dialogue_lines, zone))
+                info["released_margin"] = int(released.sum())
                 bare = caption_layers.unlettered(src, np.ones_like(allowed), detections[0])[1]
                 restored, info["print_mosaic"] = print_mosaic.restore(
-                    src, proof.ref, gray, allowed, proof.lines, bare, registered_prints,
-                    match_caption_print)
+                    src, proof.ref, gray, allowed, dialogue_lines, bare, registered_prints,
+                    match_caption_print, stale)
                 proof.mark_reference_art(restored)
+                known_art = restored
                 restored, info["print_details"] = print_details.exposed_print(
                     src, proof.ref, gray, allowed & ~restored, proof.lines, src_found[source_pages[k]], sys.modules[__name__], registered_prints)
                 proof.mark_reference_art(restored)
+                proof.mark_reference_art(margin_repair.even_screens(
+                    src, proof.ref, gray, allowed, zone, known_art | restored, sys.modules[__name__]))
+                proof.mark_reference_art(margin_repair.plain_areas(
+                    src, proof.ref, gray, allowed, zone, text_src))
             info["outlined_extensions"] = caption_layers.outlined_extensions(
                 src, proof.ref, gray, proof.lines, allowed)
             for part in info["outlined_extensions"]:
