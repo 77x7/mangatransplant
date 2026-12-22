@@ -105,7 +105,15 @@ def replace(source, guide, image, en_words, prints, valid, keep_lines, api):
     # The logo keeps ragged edges and scratches. Take the printed shape with its rim.
     box = np.zeros(image.shape, bool)
     box[max(0, y - 8) : v + 8, max(0, x - 10) : u + 10] = True
-    letters = qa.grow(ink, 4) & (guide < 150) & box
+    # Where both logos overlap, pieces of the letters looked shared and are missing
+    # from the ink. Every dark shape which lies in this box belongs to the logo.
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((guide < 150).astype("uint8"))
+    inside = np.bincount(labels[box], minlength=n) / np.maximum(1, stats[:, 4])
+    heavy = np.bincount(labels[solid(guide)], minlength=n) >= 40
+    whole = (inside > 0.95) & (stats[:, 4] >= 80) & heavy
+    whole[0] = False
+    letters = (qa.grow(ink, 4) & (guide < 150) & box) | whole[labels]
+    ink = ink | (whole[labels] & solid(guide))
     near = cv2.distanceTransform((~letters).astype("uint8"), cv2.DIST_L2, 5)
     light = [float(guide[(near > r) & (near <= r + 1) & valid].mean()) for r in range(1, 14)]
     peak = int(np.argmax(light[:8]))
