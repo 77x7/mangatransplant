@@ -84,14 +84,46 @@ def end_plate(shape, words):
     return mask
 
 
+def repeated_labels(lines, suppressed):
+    """Further copies of a sound label which was left out elsewhere on the page.
+
+    Strokes beside a tilted copy spoil its reading, so it is missed and can stay
+    in part. One removal is no pattern, two at different places are.
+    """
+    places = {}
+    for cx, cy, w, h, *name in suppressed:
+        token = re.sub(r"[^A-Z]", "", str(name[0]).upper()) if name else ""
+        spots = places.setdefault(token, [])
+        if len(token) >= 3 and all(np.hypot(cx - a, cy - b) > max(w, h) for a, b in spots):
+            spots.append((cx, cy))
+    names = {t for t, spots in places.items() if len(spots) >= 2}
+    found = []
+    for text, (x, y, u, v), *_ in lines:
+        token = re.sub(r"[^A-Z]", "", text.upper())
+        name = next((t for t in names if t in token and len(token) <= len(t) + 2), None)
+        if name and " " not in text.strip():
+            found.append(((x + u) / 2, (y + v) / 2, 0.8 * (u - x), 0.8 * (v - y), name))
+    return found
+
+
 def spoken(lines, suppressed):
     """Lines of dialogue, without English sound labels which were left out."""
     result = []
     for line in lines:
         x, y, u, v = line[1]
         cx, cy = (x + u) / 2, (y + v) / 2
-        if not any(abs(cx - a) < 0.5 * w + 12 and abs(cy - b) < 0.5 * h + 12
-                   for a, b, w, h, *_ in suppressed):
+        token = re.sub(r"[^A-Z]", "", line[0].upper())
+
+        def same(label):
+            a, b, w, h, *name = label
+            if abs(cx - a) < 0.5 * w + 12 and abs(cy - b) < 0.5 * h + 12:
+                return True
+            # OCR reads strokes beside a tilted label as further letters.
+            name = re.sub(r"[^A-Z]", "", str(name[0]).upper()) if name else ""
+            return (len(name) >= 3 and name in token and len(token) <= len(name) + 2
+                    and np.hypot(cx - a, cy - b) < 0.75 * max(w, h))
+
+        if not any(same(label) for label in suppressed):
             result.append(line)
     return result
 
@@ -250,7 +282,11 @@ def plain_areas(source, guide, image, allowed, zone, text_src):
     black = free & (high < 14) & (image > 0)
     # Another edition's print can leave solid ink slightly grey.
     solid = cv2.dilate(guide, np.ones((3, 3), "uint8"), borderType=cv2.BORDER_REPLICATE) < 62
-    ink = free & solid & (image > 0)
+    # Dark, textured art is not solid ink. A title's glow may lie over it, so
+    # anything lighter than grey needs solid black all around in English.
+    wide = cv2.dilate(cv2.GaussianBlur(guide, (0, 0), 1), np.ones((13, 13), "uint8"),
+                      borderType=cv2.BORDER_REPLICATE) < 36
+    ink = free & solid & (image > 0) & ((image < 110) | wide)
     image[paper], image[black | ink] = 255, 0
     return paper | black | ink
 
