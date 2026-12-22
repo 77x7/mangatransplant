@@ -9496,7 +9496,7 @@ def main(argv=None):
                 import print_details
                 import print_mosaic
                 import margin_repair
-                proof.lines[:] = margin_repair.tidy_lines(proof.lines)
+                proof.lines[:] = margin_repair.tidy_lines(proof.lines, proof.ref)
                 suppressed[k].extend(margin_repair.repeated_labels(proof.lines, suppressed[k]))
                 hard = margin_repair.fixed_effects(
                     gray.shape, core, effect_lines[k], suppressed[k], info.get("redraws", []))

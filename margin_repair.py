@@ -23,10 +23,35 @@ def ordinary(words):
     return all(w.lower() in (SHORT if len(w) <= 3 else vocabulary()) for w in words)
 
 
-def tidy_lines(lines):
+def printed_semicolon(guide, box, poly, height):
+    """Whether a compact dot really stands above the comma at the end of a line.
+
+    A stroke of the drawing which ends there reads as one, in every OCR engine.
+    """
+    x, y, u, v = box
+    crop = guide[y:v, x:u]
+    line = np.zeros_like(crop)
+    cv2.fillConvexPoly(line, np.asarray(poly, "int32"), 1)
+    n, labels, stats, centers = cv2.connectedComponentsWithStats((crop < 140).astype("uint8"))
+    inside = np.bincount(labels[line > 0], minlength=n) > 0.3 * stats[:, 4]
+    tall = [k for k in range(1, n) if inside[k] and stats[k, 3] > 0.55 * height]
+    if not tall:
+        return True
+    end = max(stats[k, 0] + 0.6 * stats[k, 2] for k in tall)
+    top, base = (np.median([stats[k, 1] + e * stats[k, 3] for k in tall]) for e in (0, 1))
+    return any(
+        3 <= stats[k, 4] and max(stats[k, 2:4]) < 0.34 * height and centers[k][0] > end
+        and max(stats[k, 2:4]) < 2 * min(stats[k, 2:4]) + 1
+        and top < centers[k][1] < 0.45 * top + 0.55 * base
+        for k in range(1, n))
+
+
+def tidy_lines(lines, guide=None):
     """Remove marks which OCR adds to a line but no English letterer prints."""
     result = []
     for text, *rest in lines:
+        if guide is not None and text.endswith(";") and not printed_semicolon(guide, *rest[:3]):
+            text = text[:-1] + ","
         clean = re.sub(r"[。、]+$", "", text)
         clean = re.sub(r"^[|_¦]\s*|\s*[|_¦]$", "", clean)
         clean = re.sub(r"\.{4,}", "...", clean).strip()
@@ -178,6 +203,36 @@ def extra_marks(image, guide, area):
     return qa.grow(ok[labels], 14) & area
 
 
+def bold_marks(source, image, guide, area, reach=None):
+    """Large ? and ! of the source which OCR did not report with their word.
+
+    They are thick, separate shapes, and English shows a much lighter tone there.
+    """
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((source < 128).astype("uint8"))
+    size = np.maximum(stats[:, 2], stats[:, 3])
+    inside = np.bincount(labels[area], minlength=n)
+    around = inside if reach is None else np.bincount(labels[reach], minlength=n)
+    ok = (stats[:, 4] >= 120) & (size < 95) & (around > 0.85 * stats[:, 4])
+    ok[0] = False
+    soft = [cv2.GaussianBlur(a, (0, 0), 3) for a in (source, guide)]
+    for k in np.flatnonzero(ok):
+        x, y, w, h = stats[k][:4]
+        sl = np.s_[y : y + h, x : x + w]
+        own = labels[sl] == k
+        thick = cv2.distanceTransform(np.pad(own, 1).astype("uint8"), cv2.DIST_L2, 5).max()
+        ok[k] = (thick >= 5 and (image[sl][own] < 128).mean() > 0.4
+                 # Blurring lightens a small dot far more than a long stroke.
+                 and soft[1][sl][own].mean() > soft[0][sl][own].mean() + (60 if max(w, h) > 30 else 30))
+    sure = ok & (inside > 0.85 * stats[:, 4])
+    # The dot of a mark can lie just below the detected block of text.
+    for k in np.flatnonzero(ok & ~sure):
+        x, y, w, h = stats[k][:4]
+        sure[k] = any(
+            a - 6 < x + w / 2 < a + c + 6 and -3 <= y - b - d < 0.5 * d and h < 0.6 * d
+            for a, b, c, d in (stats[j][:4] for j in np.flatnonzero(sure)))
+    return qa.grow(sure[labels], 14)
+
+
 def text_blocks(text_src, detections):
     """Detected blocks of source text which hold recognised dialogue."""
     mask = np.zeros_like(text_src)
@@ -226,6 +281,10 @@ def release(source, guide, image, allowed, valid, lines, text_src, hard, suppres
         stale |= extra_marks(image, guide, near & blocks)
     stale = qa.grow(cv2.morphologyEx(stale.astype("uint8"), cv2.MORPH_OPEN,
                                      np.ones((3, 3), "uint8")) > 0, 5) & near
+    if detections is not None:
+        # These can lie further from the recognised words than the limit above.
+        bold = bold_marks(source, image, guide, blocks & valid & ~hard, valid & ~hard)
+        stale |= bold & valid & ~hard & ~zone
     # Good source print stays protected. Only leftovers are open for repair.
     return letters | stale, stale
 

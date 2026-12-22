@@ -131,7 +131,9 @@ def lettering(ref, out, sample, height):
     outer = grow(ink, max(5, round(.19 * height))) & ~near
     dark = outer & (ref < 155) & ~ink
     missing_white = float((out[white] < 155).mean()) if white.sum() >= 32 else 0.
-    excess_white = float((out[dark] > 225).mean()) if dark.sum() >= 50 else 0.
+    # A sharp dot screen is mostly white between its dots. Judge its tone.
+    tone = cv2.GaussianBlur(out, (0, 0), 2)
+    excess_white = float((tone[dark] > 225).mean()) if dark.sum() >= 50 else 0.
     extra = int(stray_ink(ref, out, ink, height).sum())
     metrics = dict(local_contrast_loss=local_loss, glyph_components=len(ids), merged=merged, missing=missing, closed=closed,
                    stray_ink=extra,
