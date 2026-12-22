@@ -204,6 +204,7 @@ def mend_letters(guide, image, allowed, lines, zone):
     Only a line with visibly missing strokes goes back to the English print.
     """
     mended = np.zeros_like(allowed)
+    near = np.ones((3, 3), "uint8")
     for text, (x, y, u, v), poly, h in lines:
         if sum(c.isalpha() for c in text) < 2:
             # An unread row can be foreign brushwork.
@@ -217,12 +218,15 @@ def mend_letters(guide, image, allowed, lines, zone):
         light = np.median(g[area > 0]) < 90 if area.any() else False
         if light:
             # Pale words on black. The whole strip is lettering and plain ink.
-            wrong = (np.abs(o.astype(int) - g) > 90) & (area > 0)
+            low, high = cv2.erode(g, near), cv2.dilate(g, near)
+            wrong = ((o < low.astype(int) - 60) | (o > high.astype(int) + 60)) & (area > 0)
             z = (area > 0) & allowed[sl]
             core = (area > 0) & (g > 160)
         else:
             core = z & (g < 90)
-            wrong = core & (o > 170)
+            # Thin sharp letters can sit a pixel beside the soft scan. Ink is
+            # only missing where there is none close by either.
+            wrong = core & (cv2.erode(o, near) > 150)
         if core.sum() < 20 or wrong.sum() < 0.04 * core.sum():
             continue
         o[z] = g[z]
