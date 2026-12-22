@@ -715,7 +715,7 @@ class Typesetter:
             "bounds": params.tolist(),
         }
 
-    def apply(self, ref, image, lines, allowed, *, contours=None):
+    def apply(self, ref, image, lines, allowed, *, contours=None, reader=None):
         """Use original OCR and aligned English pixels as independent constraints."""
         import visual_qa as qa
 
@@ -724,6 +724,11 @@ class Typesetter:
         isolated = set()
         screened = {}
         lines = list(lines)
+        # A transcript which a second engine credibly contradicts stays a scan.
+        verdicts = reader(ref, lines) if reader else {}
+        disputed = [(k, read) for k, (verdict, read) in verdicts.items() if verdict == "disputed"]
+        blocked = {k for k, _ in disputed}
+        lines = [line for line in lines if (line[0], *line[1]) not in blocked]
         seen = set()
         for text, (x, y, u, v), poly, height in lines:
             key = (text, x, y, u, v)
@@ -907,6 +912,10 @@ class Typesetter:
                 if self.search and contours is not None:
                     row["unconfirmed_characters"] = outline_retry.unconfirmed_characters(row)
                 row["digest"] = line_digest(image, row)
+                if verdicts:
+                    row["second_reader"] = verdicts.get((row["text"], *row["box"]), ("unread",))[0]
+        records.extend(dict(text=k[0], box=list(k[1:]), accepted=False, reason="disputed reading",
+                            second_read=read) for k, read in disputed)
         return records
 
     def _retry_screened(self, row, token, guide, image, original, height, poly, allowed, owned):

@@ -24,9 +24,10 @@ class FontSearch:
         seen = set(primary.fonts.face_hashes)
         self.faces = []
         content = json.loads(catalog.read_text())
-        # Optional exact face for condensed mixed-case narration.
+        # Optional exact face for condensed narration, confirmed per series.
+        # A lookalike from another publisher's book must not pass as exact.
         self.caption = None
-        if item := content.get("caption"):
+        if item := content.get("captions", {}).get(primary.series):
             file = (catalog.parent / item["path"]).resolve()
             if not file.is_relative_to(catalog.parent) or file.suffix.lower() not in (".ttf", ".otf"):
                 raise ValueError("Expected a local caption font")

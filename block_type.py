@@ -273,17 +273,21 @@ def glance(fonts, face, text, guide, box, target, slope=0.0):
     return best
 
 
-def fit_line(fonts, face, text, guide, box, target, slope=0.0, scale=2, rounds=2):
+def fit_line(fonts, face, text, guide, box, target, slope=0.0, scale=2, rounds=2, span=None):
     """Fit a full line, then return the parameters of its words."""
     x0, top, x1, base = box
+    spans = [(x0, x1)]
+    if span:
+        l, r = span
+        spans += [s for s in ((l, x1), (x0, r), (l, r)) if max(abs(s[0] - x0), abs(s[1] - x1)) > 3]
     best = None
     for form in forms(fonts, face, text):
         line = Word(fonts, face, form)
         mixed = text.upper() != text
         cap = -Word(fonts, face, "E" if "E" in fonts.chars[face] and not mixed else form).top
         # The measured box spans letters only, not marks at either end. A tall
-        # parenthesis may or may not have been counted, so compare both.
-        for extra in ("", "()") if set(form) & set("()") else ("",):
+        # parenthesis, ! or ? may or may not have been counted, so compare both.
+        for extra in ("", "()!?") if set(form) & set("()!?") else ("",):
             letters = [i for i, c in enumerate(form) if c.isalnum() or c in extra]
             if not letters:
                 continue
@@ -292,18 +296,20 @@ def fit_line(fonts, face, text, guide, box, target, slope=0.0, scale=2, rounds=2
             left, width = a + PAD, b + g.shape[1] - PAD - (a + PAD)
             if cap <= 0 or width <= 0:
                 continue
-            sx = (x1 - x0) / width
-            # Ascenders, descenders and parentheses can mislead the height.
-            for factor in (1.0, 0.89, 0.79, 0.7) if mixed else (1.0,):
-                sy = factor * (base - top) / cap
-                if not 0.62 < sx / sy < 1.6:
-                    continue
-                start = (x0 - sx * left, base - slope * (x1 - x0) / 2, sx, sy, 0.0, 0.0, slope)
-                cover = line.draw(start, target.shape)
-                # Prefer the measured height unless another is clearly better.
-                score = agreement(cover, target, 1.3) - (0 if factor == 1 else 0.02)
-                if best is None or score > best[0]:
-                    best = score, line, start
+            # Ascenders, descenders and parentheses can mislead the height, and
+            # a first or last letter fused with art the width.
+            for l, r in spans:
+                sx = (r - l) / width
+                for factor in (1.0, 0.89, 0.79, 0.7) if mixed else (1.0,):
+                    sy = factor * (base - top) / cap
+                    if not 0.62 < sx / sy < 1.6:
+                        continue
+                    start = (l - sx * left, base - slope * (r - l) / 2, sx, sy, 0.0, 0.0, slope)
+                    cover = line.draw(start, target.shape)
+                    # Prefer the measured box unless another is clearly better.
+                    score = agreement(cover, target, 1.3) - 0.02 * ((factor != 1) + ((l, r) != (x0, x1)))
+                    if best is None or score > best[0]:
+                        best = score, line, start
     if best is None:
         return
     score, line, start = best
@@ -554,6 +560,12 @@ def poly_slope(poly):
     return float(np.clip(np.mean(slopes), -0.2, 0.2))
 
 
+def poly_span(poly):
+    """Where OCR saw the line begin and end."""
+    x = np.asarray(poly)[:, 0]
+    return float(x.min()), float(x.max())
+
+
 def rank(group, ref, faces):
     """Give every line of a block one vote on the face, so a single word cannot choose."""
     prepared = []
@@ -775,6 +787,15 @@ def recover(engine, ref, image, lines, records, allowed, owned):
             continue
         # Sibling weights of one family may tie. A different family may not.
         best, fonts, face = ranked[0]
+        proven = set()
+        if not mixed[0]:
+            # Related comic faces tie on soft print. Faces already proven on
+            # this page settle a near tie, but never overrule a clear winner.
+            proven = {(r["family"], r["face"]) for r in done if r.get("score", 0) >= 0.975}
+            known = [s for s in ranked if (s[1].family, s[1].styles[s[2]]) in proven]
+            if known and best - known[0][0] < 0.015:
+                best, fonts, face = known[0]
+                ranked = [known[0]]
         rival = next((s for s, f, _ in ranked if f.family != fonts.family), 0)
         if best - rival < 0.008:
             continue
@@ -791,8 +812,14 @@ def recover(engine, ref, image, lines, records, allowed, owned):
                 continue
             fits = []
             for reading in item["readings"][:3]:
-                fit = fit_line(fonts, face, reading, guide, box, target, slope)
+                fit = fit_line(fonts, face, reading, guide, box, target, slope,
+                               span=poly_span(item["poly"]))
                 words = fit and fit_words(fit[1], fit[2], target, elastic=mixed[0] and not exact)
+                if words and min(w[3] for w in words) < 0.93 and (
+                        fonts.family, fonts.styles[face]) in proven:
+                    # Soft print of a face known from this page may need small
+                    # corrections of letter width, never another face.
+                    words = fit_words(fit[1], fit[2], target, elastic=True) or words
                 if words:
                     fits.append((min(w[3] for w in words), reading, fit[2], words))
             if not fits:

@@ -126,8 +126,8 @@ def inventory(root, fetch=False):
         previous = json.loads((root / "inventory.json").read_text())
     except (OSError, ValueError):
         previous = {}
-    if "caption" in previous:
-        report["caption"] = previous["caption"]
+    if "captions" in previous:
+        report["captions"] = previous["captions"]
     (root / "inventory.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

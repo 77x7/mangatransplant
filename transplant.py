@@ -9522,8 +9522,10 @@ def main(argv=None):
                     allowed[sl][inside] = False
             if typesetter is not None:
                 info["scan_contours"] = []
+                import second_reader
                 info["vector_type"] = typesetter.apply(
-                    proof.ref, gray, proof.lines, allowed, contours=info["scan_contours"])
+                    proof.ref, gray, proof.lines, allowed, contours=info["scan_contours"],
+                    reader=second_reader.check if second_reader.available() else None)
                 fits = sum(row["accepted"] for row in info["vector_type"])
                 info["lettering_coverage"] = dict(attempts=len(info["vector_type"]), fits=fits,
                                                   contours=len(info["scan_contours"]))
