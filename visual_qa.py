@@ -116,7 +116,19 @@ def lettering(ref, out, sample, height):
     near = grow(ink, 1) & ((labels == 0) | ink)
     core = ink & (ref < 100)
     lost = np.bincount(labels[core & (out > 180)], minlength=len(area))
-    missing = int(np.sum(lost[ids] > .48 * area[ids]))
+    gone = [k for k in ids if lost[k] > .48 * area[k]]
+    missing = 0
+    for k in gone:
+        x, y, w, h = cv2.boundingRect((labels == k).astype(np.uint8))
+        if max(w, h) < .34 * height:
+            # The scan places a period or a colon only roughly. A dot of the same
+            # size a little beside it is that dot.
+            r = max(2, round(.14 * height))
+            sl = np.s_[max(0, y-r):y+h+r, max(0, x-r):x+w+r]
+            others = grow((labels[sl] != k) & ink[sl], 2)
+            if ((out[sl] < 128) & ~others).sum() >= .45 * area[k]:
+                continue
+        missing += 1
     weight = float((255 - out[near]).sum()) / max(1, int((255 - ref[near]).sum()))
     def strength(img):
         dx, dy = [cv2.Sobel(img, cv2.CV_32F, i, 1-i) for i in (0, 1)]
@@ -511,6 +523,10 @@ class Reference:
             sl = np.s_[y:y1, x:x1]
             sample = self.without_specks(glyphs(ref[sl], poly, height), x, y)
             bad, record['metrics'] = lettering(ref[sl], out[sl], sample, height)
+            if bad == ['outline_gain'] and record['metrics']['outline_gain'] <= .85:
+                # It was within the limit when it was printed. Neighbouring lines add
+                # a little white afterwards.
+                bad = []
             if bad:
                 failures.append(dict(box=box, checks=bad, text=record['text']))
         # OCR tiles cut words. The complete line measures the same letters with

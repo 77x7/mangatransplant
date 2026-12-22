@@ -141,6 +141,10 @@ def replace(source, guide, image, en_words, prints, valid, keep_lines, api):
     layer = np.where(near < max(2.2, rim * 0.5), face, 255)
     own = zone & area
     img[own] = np.rint(img * (1 - weight) + layer * weight).clip(0, 255).astype("uint8")[own]
+    # Old ink must not show through at the edge of the glow.
+    # Light dot screens are nearly as bright, so only pure white around it counts.
+    bright = cv2.erode(guide, np.ones((3, 3), "uint8")) > 241
+    img[area & bright & (near <= rim + 4) & ~qa.grow(ink, 1)] = 255
     before, after = (float(np.abs(excess(p, guide))[area].sum()) for p in (image, img))
     if after > before:
         return nothing, None

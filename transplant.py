@@ -9585,6 +9585,8 @@ def main(argv=None):
                     hard &= ~renamed
                 blocks = margin_repair.text_blocks(text_src, detections[0])
                 counted = (proof.flags & 5) == 1
+                signed = [(part["box"], gray[part["box"][1]:part["box"][3], part["box"][0]:part["box"][2]].copy())
+                          for part in info["outlined_extensions"]]
                 mended, info["mended"] = page_audit.mend(
                     src, proof.ref, gray, registered_prints(), hard, counted, blocks, zone,
                     match_caption_print, text_src=text_src, effects=effect_lines[k])
@@ -9592,6 +9594,8 @@ def main(argv=None):
                 mended |= page_audit.mend_type(src, proof.ref, gray, hard, counted, standing)
                 cleaned = page_audit.faint_traces(src, gray)
                 cleaned |= page_audit.beyond_english(gray, text_src, (proof.flags & 1) == 1)
+                for (x, y, u, v), print_ in signed:
+                    gray[y:v, x:u] = print_
                 proof.reopened |= mended | cleaned
                 proof.mark_reference_art(mended)
             if typesetter is not None:
