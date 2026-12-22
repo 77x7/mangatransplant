@@ -461,6 +461,8 @@ def fit_letters(word, p, target, height, elastic=False):
 
     if (run := word.text.find("...")) >= 0:
         place_ellipsis(word, p, target, shifts, pieces, run, height)
+    elif word.text[-1:] == "." and len(word.text) > 1:
+        place_period(word, p, target, shifts, pieces, height)
 
     reach = max(1.2, 0.11 * height)
     steps = (1.0, 0.5, 1.0, 0.5, 0.25, 0.25) if elastic else (1.0, 0.5, 0.25)
@@ -543,6 +545,32 @@ def place_ellipsis(word, p, target, shifts, pieces, run, height):
     shifts[:] = moved
     for i, q in zip(dots, drawn):
         pieces[i] = q
+
+
+def place_period(word, p, target, shifts, pieces, height):
+    """Letterers tuck a period under T, P or a slanted D. The font's spacing does not."""
+    i = len(word.text) - 1
+    rest = np.max(pieces[:i], axis=0)
+    ys, xs = np.nonzero(pieces[i] > 0.3)
+    if not len(ys):
+        return
+    reach = 0.5 * height
+    m = max(4, round(reach) + 3)
+    sl = np.s_[max(0, ys.min() - 4) : ys.max() + 5, max(0, xs.min() - m) : xs.max() + m]
+    clear = cv2.dilate(rest[sl], np.ones((3, 3), "uint8")) < 0.1
+
+    def error(dx):
+        s = shifts.copy()
+        s[i, 0] += dx
+        piece = word.draw(p[:7], target.shape, s, only=i)
+        cover = np.maximum(rest, piece)
+        return float(np.square(blurred(cover, p[7])[sl] - target[sl])[clear].sum()), s, piece
+
+    start = error(0.0)
+    best = min((error(dx) for dx in np.arange(-reach, reach + 0.1, 1.0)), key=lambda t: t[0])
+    # A clear printed dot must explain the move.
+    if best[0] < 0.6 * start[0]:
+        shifts[:], pieces[i] = best[1], best[2]
 
 
 def settle_point(word, p, target, shifts, i, pieces, height):
