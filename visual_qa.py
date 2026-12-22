@@ -486,6 +486,13 @@ class Reference:
             bad, record['metrics'] = lettering(ref[sl], out[sl], sample, height)
             if bad:
                 failures.append(dict(box=box, checks=bad, text=record['text']))
+        # OCR tiles cut words. The complete line measures the same letters with
+        # its real surroundings, so its verdict stands for the fragment.
+        from vector_type import partial_word
+        failed = {(f['text'], *f['box']) for f in failures}
+        sound = [line for line, record in zip(self.lines, lines)
+                 if 'metrics' in record and (line[0], *line[1]) not in failed]
+        failures = [f for f in failures if not partial_word(f['text'], f['box'], sound)]
         art, stats = artwork(source, out, ref, editable, valid, (flags & 4 != 0) & ~editable)
         return dict(lines=lines, repairs=repairs, failures=failures + art, **stats)
 
@@ -644,7 +651,9 @@ def audit_print(source, guide, output, letters, prints=None):
     A removed caption makes the source look more detailed than the art behind it.
     prints() loads the raw registered editions, to tell real art from a washed-out fill.
     """
-    issues = displaced_annotations(source, guide, output)
+    # Art copied from a registered edition is not a displaced caption.
+    issues = [item for item in displaced_annotations(source, guide, output)
+              if prints is None or not confirmed_print(guide, output, item['box'], prints())]
     warnings = []
     for x, y, w, h, pixels in texture_losses(source, guide, output, letters):
         item = dict(checks=['lost background detail'], box=[x, y, x+w, y+h], pixels=pixels)

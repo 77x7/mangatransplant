@@ -8612,6 +8612,19 @@ def retained_reads(hits, labels, source, output):
                         for name,cx,cy,width,height,sl,inside in labels)):
                 matched.add(id(hit))
                 continue
+        # A misread letter in a label whose own pixels, and the whole box around
+        # it, still equal the source is that same retained label.
+        if len(token) >= 5 and any(
+                abs(len(name) - len(token)) <= 1
+                and difflib.SequenceMatcher(None, name, token, autojunk=False).ratio() >= .8
+                and abs(cx-x-w/2) < .15*w and abs(cy-y-h/2) < .2*h
+                and .6 < width/max(1, w) < 1.6 and .6 < height/max(1, h) < 1.6
+                and np.array_equal(source[sl][inside], output[sl][inside])
+                for name, cx, cy, width, height, sl, inside in labels):
+            box = np.s_[max(0, int(y)):max(0, int(y+h)), max(0, int(x)):max(0, int(x+w))]
+            if np.array_equal(source[box], output[box]):
+                matched.add(id(hit))
+                continue
         for other in exact:
             if norm_text(hit["text"]) != norm_text(other["text"]):
                 continue

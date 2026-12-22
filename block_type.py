@@ -15,16 +15,16 @@ import numpy as np
 
 import visual_qa as qa
 from dialogue_type import horizontal
-from vector_type import cosine
+from vector_type import cosine, partial_word
 
 PAD = 24
-FIT_TEXT = re.compile(r"[A-Za-z0-9 .,'!?()-]+")
+FIT_TEXT = re.compile(r"[A-Za-z0-9 .,'!?():;\"-]+")
 
 
 def clean_text(text):
     return " ".join(
         text.translate(
-            str.maketrans({"’": "'", "‘": "'", "…": "...", "‑": "-", "‐": "-", "–": "-"})
+            str.maketrans({"’": "'", "‘": "'", "…": "...", "‑": "-", "‐": "-", "–": "-", "—": "-", "“": '"', "”": '"'})
         ).split()
     )
 
@@ -238,6 +238,17 @@ def plain_i(fonts, face):
 
 def forms(fonts, face, text):
     """Comics faces often hold a second set of capitals in the lowercase slots."""
+    if text.upper() != text:
+        # Narration is set with typographic marks. OCR reports plain ones.
+        if "’" in fonts.chars[face]:
+            text = text.replace("'", "’")
+        if text.count('"') and {"“", "”"} <= fonts.chars[face]:
+            text = re.sub(r'(^|(?<=[ (]))"', "“", text).replace('"', "”")
+        dashes = [d + text[1:] for d in "—–" if text[0] == "-" and d in fonts.chars[face]]
+        return [t for t in [text, *dashes] if set(t) <= fonts.chars[face] | {" "}]
+    if '"' in text and {"“", "”"} <= fonts.chars[face]:
+        # Opening and closing quotes lean in opposite directions.
+        text = re.sub(r'(^|(?<=[ (]))"', "“", text).replace('"', "”")
     options = [text]
     if text.upper() == text:
         options.append("".join(c if c == "I" else c.lower() for c in text))
@@ -280,8 +291,9 @@ def fit_line(fonts, face, text, guide, box, target, slope=0.0, scale=2, rounds=2
     if span:
         l, r = span
         spans += [s for s in ((l, x1), (x0, r), (l, r)) if max(abs(s[0] - x0), abs(s[1] - x1)) > 3]
-    best = None
-    for form in forms(fonts, face, text):
+    def place(form):
+        """The best rough position of one spelling on the measured box."""
+        best = None
         line = Word(fonts, face, form)
         mixed = text.upper() != text
         cap = -Word(fonts, face, "E" if "E" in fonts.chars[face] and not mixed else form).top
@@ -310,6 +322,23 @@ def fit_line(fonts, face, text, guide, box, target, slope=0.0, scale=2, rounds=2
                     score = agreement(cover, target, 1.3) - 0.02 * ((factor != 1) + ((l, r) != (x0, x1)))
                     if best is None or score > best[0]:
                         best = score, line, start
+        return best
+
+    tried = [p for form in forms(fonts, face, text) if (p := place(form))]
+    best = max(tried, key=lambda p: p[0], default=None)
+    if best and scale > 1 and text.upper() == text:
+        # Comics faces draw two shapes of some letters, and a line may mix
+        # them. A wrong shape shifts everything after it, so choose first.
+        for ch in dict.fromkeys(c for c in best[1].text if c.isalpha()):
+            swap = ch.swapcase()
+            if swap not in fonts.chars[face] or ch in "Ii" and not plain_i(fonts, face):
+                continue
+            a, b = (len(fonts.glyph(face, c)[0]) for c in (ch, swap))
+            if not 0.82 < a / max(1, b) < 1.22:
+                continue
+            other = place(best[1].text.replace(ch, swap))
+            if other and other[0] > best[0] + 0.004:
+                best = other
     if best is None:
         return
     score, line, start = best
@@ -370,7 +399,7 @@ def fit_letters(word, p, target, height, elastic=False):
     steps = (1.0, 0.5, 1.0, 0.5, 0.25, 0.25) if elastic else (1.0, 0.5, 0.25)
     for step in steps:
         for i, ch in enumerate(word.text):
-            limit = reach * (2 if ch in ".,'!?-" else 1)
+            limit = reach * (2 if ch in ".,'’\"“”:;!?-" else 1)
             others = [q for j, q in enumerate(pieces) if j != i]
             rest = np.max(others, axis=0) if others else np.zeros_like(target)
             value, piece = score(word, shifts, i, rest)
@@ -404,7 +433,8 @@ def fit_letters(word, p, target, height, elastic=False):
                     options.append((value - 0.04 * abs(value), other, shifts, piece))
             _, word, shifts, pieces[i] = max(options, key=lambda o: o[0])
     for i, ch in enumerate(word.text):
-        if ch in ".,":
+        # Dots of an ellipsis are never commas, and must keep their spacing.
+        if ch in ".," and "." not in (word.text[i - 1 : i], word.text[i + 1 : i + 2]):
             word, shifts = settle_point(word, p, target, shifts, i, pieces, height)
     return word, p, shifts
 
@@ -432,6 +462,10 @@ def settle_point(word, p, target, shifts, i, pieces, height):
             cover = np.maximum(rest, trial.draw(p[:7], target.shape, s, only=i))
             return float(np.square(blurred(cover, p[7])[sl] - target[sl])[clear].sum())
 
+        # Where this mark should sit, seen through the same window and blur.
+        alone = blurred(trial.draw(p[:7], target.shape, s, only=i), p[7])[sl] * clear
+        rows = np.arange(alone.shape[0])[:, None]
+        level = float((alone * rows).sum() / max(1e-6, alone.sum()))
         best = error(s)
         for step in (1.0, 0.5, 0.5, 0.25):
             for move in ((-step, 0, 0, 0), (step, 0, 0, 0), (0, -step, 0, 0), (0, step, 0, 0)):
@@ -443,9 +477,18 @@ def settle_point(word, p, target, shifts, i, pieces, height):
                         break
                     best, s = value, moved
         # Keep the transcript unless the other mark explains the ink clearly better.
-        results.append((best * (0.85 if mark == word.text[i] else 1), trial, s))
-    _, trial, s = min(results, key=lambda r: r[0])
-    return (word, shifts) if trial.text == word.text else (trial, s)
+        results.append((best * (0.85 if mark == word.text[i] else 1), trial, s, level))
+    trial, s = min(results, key=lambda r: r[0])[1:3]
+    if trial.text == word.text or len(results) < 2:
+        return word, shifts
+    # A comma hangs below the baseline. Shape alone is not enough in a blur.
+    ink = np.where(clear, target[sl], 0)
+    ink = np.where(ink > 0.35, ink, 0)
+    if not ink.any():
+        return word, shifts
+    level = float((ink * np.arange(len(ink))[:, None]).sum() / ink.sum())
+    nearest = min(results, key=lambda r: abs(r[3] - level))[1]
+    return (trial, s) if nearest.text == trial.text else (word, shifts)
 
 
 @lru_cache(maxsize=1)
@@ -499,6 +542,7 @@ def readings_of(token):
 def blocks(lines, taken):
     """Collect unfitted OCR lines, merge duplicate readings, and group neighbours."""
     unique = []
+    lines = [l for l in lines if not partial_word(l[0], l[1], lines)]
     for text, box, poly, h in sorted(
         lines, key=lambda l: (-len(clean_text(l[0])), -len(l[0].split()))
     ):
@@ -578,7 +622,7 @@ def rank(group, ref, faces):
         slope = float(np.median([poly_slope(p) for p in row["polys"]]))
         prepared.append((row, guide, box, lettering_only(guide, row["poly"]), slope))
     letters = [sum(c.isalpha() for c in r["readings"][0]) for r, *_ in prepared]
-    if sum(letters) < 6:
+    if sum(letters) < (6 if len(faces) > 4 else 3):
         return prepared, []
 
     def total(call, pool):
@@ -607,6 +651,7 @@ MARK_SIZES = {
     "'": (0.05, 0.4, 0.12, 0.55),
     "-": (0.18, 0.9, 0.05, 0.3),
 }
+MARK_SIZES["’"] = MARK_SIZES["'"]
 
 
 def islands(guide, taken):
@@ -649,7 +694,18 @@ def ellipsis(stats, centers, keep, x, baseline, slope, cap, right):
                 line = centers[a][1] + centers[c][1] - 2 * centers[b][1]
                 if max(size) <= 1.9 * min(size) and abs(line) < 0.12 * cap:
                     found.append((a, b, c))
-    return list(found[0]) if len(found) == 1 else []
+    if len(found) != 1:
+        return []
+    # A row of halftone looks the same, but has more dots like it all around.
+    size = np.median([stats[k, 4] for k in found[0]])
+    for k in keep:
+        if k in found[0] or not 0.45 * size < stats[k, 4] < 2.2 * size:
+            continue
+        if max(stats[k, 2], stats[k, 3]) > 0.36 * cap:
+            continue
+        if min(np.hypot(*(centers[k] - centers[j])) for j in found[0]) < 0.6 * cap:
+            return []
+    return list(found[0])
 
 
 def stamp_mark(fonts, face, ch, ids, labels, stats, guide, p):
@@ -700,7 +756,7 @@ def clear_apostrophes(words, guide, out, allowed, fixed):
     cleared = []
     for word, q, shifts, *_ in words:
         for i, ch in enumerate(word.text):
-            if ch != "'":
+            if ch not in "'’":
                 continue
             own = word.draw(q[:7], guide.shape, shifts, only=i) > 0.3
             if not own.any():
@@ -773,25 +829,59 @@ def recover(engine, ref, image, lines, records, allowed, owned):
             for r in done
         ) and area.mean() > 0.12
 
+    def siblings(group):
+        """Faces of the lines in this block which are already printed."""
+        found = []
+        for item in group:
+            x, y, u, v = item["ink"]
+            for r in done:
+                a, b, c, d = r["box"]
+                if (r.get("score", 0) >= 0.97 and (r.get("family"), r.get("face")) in pool
+                        and min(u, c) - max(x, a) > 0.75 * (u - x)
+                        and min(v, d) - max(y, b) > 0.75 * (v - y)):
+                    found.append((r["family"], r["face"]))
+        return found
+
     caption = caption_font(engine)
     exact = caption is getattr(engine.search, "caption", None)
     faces = [(engine.fonts, i) for i in range(len(engine.fonts.faces))]
     faces += [(e.fonts, 0) for e, _ in engine.search.faces]
+    pool = {}
+    for f, i in faces:
+        pool.setdefault((f.family, f.styles[i]), (f, i))
     for group in blocks(lines, taken):
         mixed = [any(c.islower() for c in r["readings"][0]) for r in group]
         if any(mixed) and not all(mixed):
             continue
         # Mixed-case narration has a single condensed face.
-        prepared, ranked = rank(group, ref, [(caption, 0)] if mixed[0] else faces)
+        # One balloon is one family. Lines already set decide for the others,
+        # and only the weight or slant is still open.
+        known = siblings(group) if not mixed[0] else []
+        family = known[0][0] if known and len({f for f, _ in known}) == 1 else None
+        choices = [(caption, 0)] if mixed[0] else faces
+        if family:
+            choices = [face for key, face in pool.items() if key[0] == family]
+        prepared, ranked = rank(group, ref, choices)
+        if family and (not ranked or ranked[0][0] < 0.93):
+            # One misjudged neighbour must not lock out a clearly better face.
+            free = rank(group, ref, faces)[1]
+            if free and free[0][1].family != family and (
+                    not ranked or free[0][0] > ranked[0][0] + 0.03):
+                family, ranked = None, free
         if not ranked or ranked[0][0] < 0.8:
             continue
         # Sibling weights of one family may tie. A different family may not.
         best, fonts, face = ranked[0]
         proven = set()
+        # Only an open contest, won clearly, counts as decisive evidence.
+        decisive = not mixed[0] and not family and best - next(
+            (s for s, f, _ in ranked if f.family != fonts.family), 0) >= 0.02
         if not mixed[0]:
             # Related comic faces tie on soft print. Faces already proven on
             # this page settle a near tie, but never overrule a clear winner.
             proven = {(r["family"], r["face"]) for r in done if r.get("score", 0) >= 0.975}
+            if family:
+                proven |= {key for key in pool if key[0] == family}
             known = [s for s in ranked if (s[1].family, s[1].styles[s[2]]) in proven]
             if known and best - known[0][0] < 0.015:
                 best, fonts, face = known[0]
@@ -811,70 +901,78 @@ def recover(engine, ref, image, lines, records, allowed, owned):
             if not printed.any() or owned[sl][printed].mean() > 0.35:
                 continue
             fits = []
+            # Emphasis changes per line. With the family known, each line may
+            # still choose between its weights and slants.
+            styles = [face]
+            if family:
+                styles += [i for i in range(len(fonts.faces)) if i != face]
             for reading in item["readings"][:3]:
-                fit = fit_line(fonts, face, reading, guide, box, target, slope,
-                               span=poly_span(item["poly"]))
-                words = fit and fit_words(fit[1], fit[2], target, elastic=mixed[0] and not exact)
-                if words and min(w[3] for w in words) < 0.93 and (
-                        fonts.family, fonts.styles[face]) in proven:
-                    # Soft print of a face known from this page may need small
-                    # corrections of letter width, never another face.
-                    words = fit_words(fit[1], fit[2], target, elastic=True) or words
-                if words:
-                    fits.append((min(w[3] for w in words), reading, fit[2], words))
+                for style in styles:
+                    fit = fit_line(fonts, style, reading, guide, box, target, slope,
+                                   span=poly_span(item["poly"]))
+                    words = fit and fit_words(fit[1], fit[2], target, elastic=mixed[0] and not exact)
+                    if words and min(w[3] for w in words) < 0.93 and (
+                            fonts.family, fonts.styles[style]) in proven:
+                        # Soft print of a face known from this page may need small
+                        # corrections of letter width, never another face.
+                        words = fit_words(fit[1], fit[2], target, elastic=True) or words
+                    if words:
+                        fits.append((min(w[3] for w in words), reading, fit[2], words, style))
             if not fits:
                 continue
-            score, reading, p, words = max(fits, key=lambda f: f[0])
             row = rows.get((item["text"], *item["box"]))
             if row is None:
                 # Later passes know only the rejected lines they saw before, so
                 # this one joins the records if it is actually printed.
                 row = {"text": item["text"], "box": list(item["box"]), "accepted": False}
-            row["block_fit"] = dict(family=fonts.family, face=fonts.styles[face],
-                                    score=round(score, 4), block=round(best, 4),
-                                    margin=round(best - rival, 4))
-            # Art between two keylines can lower one word's score. It may only
-            # pass on the evidence of a decisive block and its other words.
-            typical = float(np.mean([w[3] for w in words]))
-            strong = not mixed[0] and best >= 0.9 and best - rival >= 0.02 and len(prepared) >= 3
-            if score < (0.87 if strong and typical > 0.9 else 0.93):
-                continue
-            # Dots can lie beyond the OCR box. Widen the canvas to reach them.
-            wide = np.s_[y:v, x : min(ref.shape[1], u + round(1.6 * item["h"]))]
-            extra = ref[wide].shape[1] - guide.shape[1]
-            grown = [(*w[:4], np.pad(w[4], ((0, 0), (0, extra)))) for w in words]
-            cover, dots = finish_line(fonts, face, grown, p, ref[wide], None, None, owned[wide])
-            trial = image[wide].copy()
-            zone = paint(trial, ref[wide], cover, allowed[wide], owned[wide])
-            if zone is None:
-                row["reason"] = "keyline"
-                continue
-            errors, metrics, sample = quality(ref[wide], trial, cover, item["poly"], item["h"])
-            if errors:
-                row["reason"] = "block " + ", ".join(errors)
-                continue
-            specks = clear_apostrophes(grown, ref[wide], trial, allowed[wide], owned[wide] | zone)
-            image[wide] = trial
-            owned[wide] |= zone
-            row["box"] = [x, y, x + trial.shape[1], v] if dots else row["box"]
-            row.pop("reason", None)
-            row.update(
-                accepted=True, family=fonts.family, face=fonts.styles[face],
-                score=round(score, 5), metrics=metrics, reading=reading,
-                glyphs=" ".join(w[0].text for w in words) + dots,
-                fitted_text="".join(c for c in reading if c.isalpha()),
-                added_marks=dots,
-                unfitted_components=sum(
-                    not owned[wide][sample[1] == k].any() for k in sample[2]),
-            )
-            row.setdefault("search", {})["decision"] = "block"
-            if not any(row is r for r in records):
-                records.append(row)
-            if mixed[0]:
-                row["caption_face"] = True
-                row["approximate_face"] = not exact
-            if specks:
-                row["cleared"] = [(a + x, b + y, c, d) for a, b, c, d in specks]
+            # The most similar style can still fail the print checks. Try the next.
+            for score, reading, p, words, style in sorted(fits, key=lambda f: -f[0])[:3]:
+                row["block_fit"] = dict(family=fonts.family, face=fonts.styles[style],
+                                        score=round(score, 4), block=round(best, 4),
+                                        margin=round(best - rival, 4))
+                # Art between two keylines can lower one word's score. It may only
+                # pass on the evidence of a decisive block and its other words.
+                typical = float(np.mean([w[3] for w in words]))
+                strong = decisive and best >= 0.9 and len(prepared) >= 3
+                if score < (0.87 if strong and typical > 0.9 else 0.93):
+                    continue
+                # Dots can lie beyond the OCR box. Widen the canvas to reach them.
+                wide = np.s_[y:v, x : min(ref.shape[1], u + round(1.6 * item["h"]))]
+                extra = ref[wide].shape[1] - guide.shape[1]
+                grown = [(*w[:4], np.pad(w[4], ((0, 0), (0, extra)))) for w in words]
+                cover, dots = finish_line(fonts, style, grown, p, ref[wide], None, None, owned[wide])
+                trial = image[wide].copy()
+                zone = paint(trial, ref[wide], cover, allowed[wide], owned[wide])
+                if zone is None:
+                    row["reason"] = "keyline"
+                    continue
+                errors, metrics, sample = quality(ref[wide], trial, cover, item["poly"], item["h"])
+                if errors:
+                    row["reason"] = "block " + ", ".join(errors)
+                    continue
+                specks = clear_apostrophes(grown, ref[wide], trial, allowed[wide], owned[wide] | zone)
+                image[wide] = trial
+                owned[wide] |= zone
+                row["box"] = [x, y, x + trial.shape[1], v] if dots else row["box"]
+                row.pop("reason", None)
+                row.update(
+                    accepted=True, family=fonts.family, face=fonts.styles[style],
+                    score=round(score, 5), metrics=metrics, reading=reading,
+                    glyphs=" ".join(w[0].text for w in words) + dots,
+                    fitted_text="".join(c for c in reading if c.isalpha()),
+                    added_marks=dots,
+                    unfitted_components=sum(
+                        not owned[wide][sample[1] == k].any() for k in sample[2]),
+                )
+                row.setdefault("search", {})["decision"] = "block"
+                if not any(row is r for r in records):
+                    records.append(row)
+                if mixed[0]:
+                    row["caption_face"] = True
+                    row["approximate_face"] = not exact
+                if specks:
+                    row["cleared"] = [(a + x, b + y, c, d) for a, b, c, d in specks]
+                break
 
 
 def finish_marks(engine, ref, image, lines, records, allowed, owned):
@@ -938,12 +1036,13 @@ def finish_marks(engine, ref, image, lines, records, allowed, owned):
                 k = min(near, key=lambda k: abs(centers[k][0] - px))
                 used.add(k)
                 found.append((ch, k))
+        dotted = []
         if text[-1:].isalpha():
             end = p[0] + p[2] * line.right
             for k in ellipsis(stats, centers, keep, end, p[1] + p[6] * (end - p[0]),
                               p[6], cap, guide.shape[1]):
                 if k not in used:
-                    found.append((".", k))
+                    dotted.append((".", k))
         if text[:1].isalpha() or re.match(r"\.\.[A-Za-z]", text):
             # OCR drops leading dots or reads only two of them.
             first = next(i for i, c in enumerate(line.text) if c.isalpha())
@@ -954,8 +1053,12 @@ def finish_marks(engine, ref, image, lines, records, allowed, owned):
             mirror[:, 0] = width - 1 - mirror[:, 0]
             dots = ellipsis(every[1], mirror, every[3], width - 1 - start,
                             p[1] + p[6] * (start - p[0]), -p[6], cap, width)
-            found += [(".", k) for k in dots if k in keep and k not in used]
+            dotted += [(".", k) for k in dots if k in keep and k not in used]
+        found += dotted
         added = ""
+        before = image[wide].copy(), owned[wide].copy()
+        expected = [k for _, k in dotted]
+        printed = set()
         for ch, k in found:
             # OCR confuses a period with a comma. The printed shape decides.
             shapes = [c for c in (".," if ch in ".," else ch) if c in fonts.chars[face]]
@@ -971,6 +1074,11 @@ def finish_marks(engine, ref, image, lines, records, allowed, owned):
             image[wide] = trial
             owned[wide] |= zone
             added += ch
+            printed.add(k)
+        if printed & set(expected) and not set(expected) <= printed:
+            # Part of an ellipsis is a typo. Restore the scan.
+            image[wide], owned[wide] = before
+            added = ""
         if added:
             marks = row.setdefault("fitted_marks", {})
             marks["glyphs"] = marks.get("glyphs", "") + added

@@ -68,6 +68,29 @@ def judge(text, reads):
     return "disputed"
 
 
+def hidden_question(guide, text, poly, height):
+    """A question mark read as a letter leaves its dot below the hook."""
+    if text[-1:] not in "Z27S":
+        return False
+    mask = np.zeros_like(guide)
+    cv2.fillConvexPoly(mask, np.asarray(poly, "int32"), 1)
+    mask = cv2.dilate(mask, np.ones((5, 5), "uint8"))
+    n, labels, stats, centers = cv2.connectedComponentsWithStats((guide < 140).astype("uint8"))
+    inside = np.bincount(labels[mask > 0], minlength=n) > 0.7 * stats[:, 4]
+    tall = [k for k in range(1, n) if inside[k] and 0.4 * height < stats[k, 3] < 1.4 * height]
+    if len(tall) < 2:
+        return False
+    last = max(tall, key=lambda k: stats[k, 0] + stats[k, 2])
+    x, y, w, h = stats[last][:4]
+    base = np.median([stats[k, 1] + stats[k, 3] for k in tall if k != last])
+    return any(
+        3 <= stats[k, 4] and max(stats[k, 2:4]) < 0.35 * height
+        and x - 0.1 * w < centers[k][0] < x + w and y + h <= stats[k, 1] + 1
+        and abs(stats[k, 1] + stats[k, 3] - base) < 0.2 * height and y + h < base - 0.05 * height
+        for k in range(1, n) if k != last
+    )
+
+
 def check(guide, lines, workers=4):
     """Return {(text, *box): (verdict, read)} for lines which might be typeset."""
     if not available():
@@ -80,6 +103,9 @@ def check(guide, lines, workers=4):
     def one(item):
         key, poly = item
         x, y, u, v = key[1:]
+        height = np.ptp(np.asarray(poly)[:, 1])
+        if hidden_question(guide[y:v, x:u], key[0], poly, height):
+            return key, ("disputed", key[0][:-1] + "?")
         reads = [tesseract(crop(guide[y:v, x:u], poly, s)) for s in (3, 2)]
         return key, (judge(key[0], reads), reads[0])
 
