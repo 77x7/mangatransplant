@@ -34,6 +34,8 @@ class FontSearch:
             self.caption = Fonts(file)
             if self.caption.face_hashes != [item["sha256"]]:
                 raise ValueError(f"Caption font changed: {file.name}")
+        # Families a series is known to letter its dialogue in, chosen per balloon.
+        self.dialogue = tuple(content.get("dialogue", {}).get(primary.series, ()))
         for item in content["faces"]:
             digest = item["sha256"]
             if digest in seen or not item["uppercase"]:

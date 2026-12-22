@@ -116,6 +116,8 @@ The Portuguese staging pass checks for repeated vertical redraws and records the
 
 `second_reader.py` reads each English line with Tesseract before it can be typeset. If two passes agree on a different, sensible reading, the line stays a scan and is listed as `disputed reading`. This catches some transcription errors, not all: about a third of planted one-letter real-word errors on chapter 137, with no false alarms on 387 lines. Typeset text still needs to be read.
 
+Kagurabachi dialogue uses two similar families, CC Meanwhile and CC Grim N Gritty. `dialogue` in the font inventory lists the families per series, and `block_type.choose_families` picks one per balloon from whole words, before any letter may be adjusted. Commercial fonts stay out of this repository.
+
 The narration face is set per series under `captions` in the font inventory. `auto_upgrade.py --lettering CONFIG.json` enables font lettering for the series in that file, using the Portuguese edition. Without the option, the updater behaves as before.
 
 For remaining uppercase lines, `comic_vision.scan_contours` lists repairs using aligned English ink. The renderer isolates letter-sized components, restores strokes with a contrast curve that preserves the English threshold mask, and clears intrusions in the adjacent light keyline. These edits do not retype OCR output. `lettering_coverage` counts fits and contour repairs separately. Ten or more attempts without a fit trigger a review warning. Duplicate OCR boxes can generate multiple attempts and missed text can escape the counts. A verified chapter can still have visibly uneven lettering.

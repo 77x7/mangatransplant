@@ -67,19 +67,56 @@ def shaped_parts(fonts, face, text):
     return parts
 
 
+@lru_cache(maxsize=4096)
+def contextual(fonts, face, before, ch, after):
+    """One letter as the font draws it between these neighbours."""
+    before, after = (c if c.isalpha() else "" for c in (before, after))
+    for l, n in ((before, after), ("N" if before else "", "N" if after else "")):
+        context = l + ch + n
+        parts = shaped_parts(fonts, face, context) if len(context) > 1 else None
+        if parts:
+            field, x, y = parts[len(l)]
+            # A lone I can be wider than the I inside a word.
+            length = fonts.faces[face].getlength
+            return field, x - (length(l + "N") - length("N") if l else 0), y
+    return None
+
+
 class Word:
     """Glyph outlines on a common baseline. The origin is the left end of the baseline."""
 
     def __init__(self, fonts, face, text):
         self.fonts, self.face, self.text = fonts, face, text
-        self.parts = []
+        self.parts, self.pens = [], []
         pen = 0.0
         for i, ch in enumerate(text):
             field, x, y, advance, _ = outline(fonts, face, ch)
             # Kerning comes from the shaped prefix, not from isolated advances.
             self.parts.append((field, pen + x, y))
+            self.pens.append(pen)
             pen = fonts.faces[face].getlength(text[: i + 1])
-        self.parts = shaped_parts(fonts, face, text) or self.parts
+        shaped = shaped_parts(fonts, face, text)
+        core = re.search(r"[A-Za-z](?:.*[A-Za-z])?", text)
+        if shaped:
+            self.parts = shaped
+        elif core and core[0] != text and (inner := shaped_parts(fonts, face, core[0])):
+            # Marks like ! have two islands, but must not cost the letters
+            # between them their contextual shapes.
+            start = fonts.faces[face].getlength(text[: core.start()])
+            self.parts[core.start() : core.end()] = [(f, x + start, y) for f, x, y in inner]
+        elif len(text) > 1:
+            # Touching letters cannot be cut from the whole word. Take each one
+            # from a short context, which selects the same alternate shape.
+            length = fonts.faces[face].getlength
+            for i, ch in enumerate(text):
+                if i and text[i - 1].isalpha() and ch.isalpha():
+                    # Measure the prefix inside a word. Its last letter can
+                    # have another width when nothing follows.
+                    self.pens[i] = length(text[:i] + "N") - length("N")
+                part = ch.isalpha() and contextual(
+                    fonts, face, text[i - 1 : i] if i else "", ch, text[i + 1 : i + 2])
+                if part:
+                    self.parts[i] = part[0], part[1] + self.pens[i], part[2]
         self.advance = pen
         self.left = min(x for _, x, _ in self.parts) + PAD
         self.right = max(x + f.shape[1] for f, x, _ in self.parts) - PAD
@@ -136,7 +173,10 @@ def refine(word, target, start, sigma, room, scale=2, rounds=2):
     low[2:4] = np.maximum(low[2:4], 0.4 * p[2:4])
     low[-1], high[-1] = max(0.45, low[-1]), min(2.2, high[-1])
     p = np.clip(p, low + 1e-6, high - 1e-6)
-    for _ in range(rounds):
+    final = scale
+    for turn in range(rounds):
+        # Approach on a coarse raster, finish on the precise one.
+        scale = final if turn == rounds - 1 else 1
         # Compare inside the white keyline. Art beyond it is not evidence.
         drawn = word.draw(p[:7], target.shape, scale=scale)
         y, x = np.where(cv2.dilate(drawn, np.ones((9, 9), "uint8")) > 0.3)
@@ -252,6 +292,8 @@ def forms(fonts, face, text):
     options = [text]
     if text.upper() == text:
         options.append("".join(c if c == "I" else c.lower() for c in text))
+        if "'" in text and "’" in fonts.chars[face]:
+            options.append(text.replace("'", "’"))
         if plain_i(fonts, face):
             options.append(re.sub(r"(?<=[A-Z])I|I(?=[A-Z])", "i", text))
     return [t for t in dict.fromkeys(options) if set(t) <= fonts.chars[face] | {" "}]
@@ -329,6 +371,11 @@ def fit_line(fonts, face, text, guide, box, target, slope=0.0, scale=2, rounds=2
     if best and scale > 1 and text.upper() == text:
         # Comics faces draw two shapes of some letters, and a line may mix
         # them. A wrong shape shifts everything after it, so choose first.
+        if "'" in best[1].text and "’" in fonts.chars[face]:
+            other = place(best[1].text.replace("'", "’"))
+            # At this size both fit. The slanted mark is the usual one in print.
+            if other and other[0] > best[0] - 0.01:
+                best = other
         for ch in dict.fromkeys(c for c in best[1].text if c.isalpha()):
             swap = ch.swapcase()
             if swap not in fonts.chars[face] or ch in "Ii" and not plain_i(fonts, face):
@@ -395,10 +442,15 @@ def fit_letters(word, p, target, height, elastic=False):
         delta = blurred(cover, p[7])[near] - target[sl][near]
         return -float(np.square(delta).sum()), piece
 
+    if (run := word.text.find("...")) >= 0:
+        place_ellipsis(word, p, target, shifts, pieces, run, height)
+
     reach = max(1.2, 0.11 * height)
     steps = (1.0, 0.5, 1.0, 0.5, 0.25, 0.25) if elastic else (1.0, 0.5, 0.25)
     for step in steps:
         for i, ch in enumerate(word.text):
+            if ch == "." and "..." in word.text:
+                continue
             limit = reach * (2 if ch in ".,'’\"“”:;!?-" else 1)
             others = [q for j, q in enumerate(pieces) if j != i]
             rest = np.max(others, axis=0) if others else np.zeros_like(target)
@@ -437,6 +489,43 @@ def fit_letters(word, p, target, height, elastic=False):
         if ch in ".," and "." not in (word.text[i - 1 : i], word.text[i + 1 : i + 2]):
             word, shifts = settle_point(word, p, target, shifts, i, pieces, height)
     return word, p, shifts
+
+
+def place_ellipsis(word, p, target, shifts, pieces, run, height):
+    """Move three dots as one unit. Alone, two of them can share one printed dot."""
+    dots = range(run, run + 3)
+    others = [q for j, q in enumerate(pieces) if j not in dots]
+    rest = np.max(others, axis=0) if others else np.zeros_like(target)
+    base = np.max([pieces[i] for i in dots], axis=0) > 0.3
+    ys, xs = np.nonzero(base)
+    if not len(ys):
+        return
+    m = max(4, round(0.45 * height))
+    sl = np.s_[max(0, ys.min() - m) : ys.max() + m, max(0, xs.min() - m) : xs.max() + m]
+    clear = cv2.dilate(rest[sl], np.ones((3, 3), "uint8")) < 0.1
+    gap = 0.5 * p[2] * (word.parts[run + 2][1] - word.parts[run][1])
+
+    def error(move):
+        dx, dy, stretch = move
+        s = shifts.copy()
+        for k, i in enumerate(dots):
+            s[i, 0] += dx + (k - 1) * (stretch - 1) * gap
+            s[i, 1] += dy
+        drawn = [word.draw(p[:7], target.shape, s, only=i) for i in dots]
+        cover = np.maximum(rest, np.max(drawn, axis=0))
+        return float(np.square(blurred(cover, p[7])[sl] - target[sl])[clear].sum()), s, drawn
+
+    reach = 0.4 * height
+    trials = [(dx, 0.0, k) for dx in np.arange(-reach, reach + 0.1, 1.0) for k in (0.85, 1.0, 1.15, 1.3)]
+    best = min(trials, key=lambda t: error(t)[0])
+    for step in (0.5, 0.25):
+        best = min([best, *((best[0] + a * step, best[1] + b * step, best[2] + 0.1 * c * step)
+                            for a, b, c in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)))],
+                   key=lambda t: error(t)[0])
+    _, moved, drawn = error(best)
+    shifts[:] = moved
+    for i, q in zip(dots, drawn):
+        pieces[i] = q
 
 
 def settle_point(word, p, target, shifts, i, pieces, height):
@@ -610,7 +699,7 @@ def poly_span(poly):
     return float(x.min()), float(x.max())
 
 
-def rank(group, ref, faces):
+def rank(group, ref, faces, fine=True):
     """Give every line of a block one vote on the face, so a single word cannot choose."""
     prepared = []
     for row in group:
@@ -632,16 +721,18 @@ def rank(group, ref, faces):
                 call(fonts, face, r["readings"][0], *rest) for r, *rest in prepared
             ]
             found = [v is not None for v in values]
-            if not all(found) and (len(faces) > 1 or not any(found)):
-                # A missing punctuation glyph or a wildly different width.
+            if np.dot(letters, found) < 0.6 * sum(letters):
+                # Wildly different widths, or missing glyphs, in most lines.
                 continue
-            values = [v if np.isscalar(v) else v[0] for v in values if v is not None]
-            votes = [n for n, ok in zip(letters, found) if ok]
-            scored.append((float(np.average(values, weights=votes)), fonts, face))
+            # One unreadable line must not veto a balloon, but it counts against.
+            values = [0.6 if v is None else v if np.isscalar(v) else v[0] for v in values]
+            scored.append((float(np.average(values, weights=letters)), fonts, face))
         return sorted(scored, key=lambda s: -s[0])
 
     short = total(glance, faces)[:9]
     coarse = total(lambda *a: fit_line(*a, scale=1, rounds=1), [s[1:] for s in short])
+    if not fine:
+        return prepared, coarse
     return prepared, total(fit_line, [s[1:] for s in coarse[:4]])
 
 
@@ -811,7 +902,103 @@ def quality(guide, out, cover, poly, height):
     return errors, metrics, sample
 
 
-def recover(engine, ref, image, lines, records, allowed, owned):
+def dialogue_pool(engine):
+    """Every face of the families this series uses for dialogue."""
+    names = getattr(engine.search, "dialogue", ())
+    faces = [(engine.fonts, i) for i in range(len(engine.fonts.faces))]
+    faces += [(e.fonts, 0) for e, _ in engine.search.faces]
+    return {name: [f for f in faces if f[0].family == name] for name in names}
+
+
+def choose_families(engine, ref, lines):
+    """Decide the family of each balloon from rigid whole words.
+
+    Similar comic faces look alike once every letter may bend. Whole words keep
+    their real proportions, and the longest lines of a balloon vote together.
+    """
+    pool = {name: faces for name, faces in dialogue_pool(engine).items() if faces}
+    if len(pool) < 2:
+        return []
+    decided = []
+    for group in blocks(lines, lambda r: False):
+        if any(c.islower() for r in group for c in r["readings"][0]):
+            continue
+        size = lambda r: sum(c.isalpha() for c in r["readings"][0])
+        voters = sorted(group, key=size, reverse=True)[:3]
+        scores, leaders = {}, {}
+        trials = {name: rank(voters, ref, faces, fine=False) for name, faces in pool.items()}
+        rough = {name: t[1][0][0] for name, t in trials.items() if t[1]}
+        top = max(rough, key=rough.get, default=None)
+        rest = max((v for name, v in rough.items() if name != top), default=0)
+        if top and rough[top] >= 0.93 and rough[top] - rest >= 0.05:
+            # Already decided by whole lines. No need for the slower comparison.
+            decided.append((group, top, {k: round(v, 4) for k, v in rough.items()},
+                            [(f, i) for _, f, i in trials[top][1][:3]]))
+            continue
+        for name, (prepared, ranked) in trials.items():
+            if not ranked:
+                continue
+            best = 0
+            for _, fonts, face in ranked[:1]:
+                values, weights = [], []
+                for row, guide, box, target, slope in prepared:
+                    fit = fit_line(fonts, face, row["readings"][0], guide, box, target, slope,
+                                   span=poly_span(row["poly"]))
+                    words = fit and fit_words(fit[1], fit[2], target)
+                    for w in words or ():
+                        if sum(c.isalpha() for c in w[0].text) >= 2:
+                            values.append(w[3])
+                            weights.append(len(w[0].text))
+                if values:
+                    best = max(best, float(np.average(values, weights=weights)))
+            scores[name] = best
+            leaders[name] = [(fonts, face) for _, fonts, face in ranked[:3]]
+        order = sorted(scores, key=scores.get, reverse=True)
+        if len(order) < 2 or sum(map(size, voters)) < 4:
+            continue
+        lead = scores[order[0]] - scores[order[1]]
+        if scores[order[0]] >= 0.95 and lead >= 0.012:
+            decided.append((group, order[0], {k: round(v, 4) for k, v in scores.items()},
+                            leaders[order[0]]))
+    return decided
+
+
+def set_dialogue(engine, ref, image, lines, records, allowed, owned):
+    """Print balloons of a secondary dialogue family, and reserve them.
+
+    Returns the lines left for the other passes, and rejected lines to report.
+    The older passes only know the primary family and would bend it to fit.
+    """
+    decided = choose_families(engine, ref, lines)
+    reserved = [d for d in decided if d[1] != engine.fonts.family]
+    rejected = []
+    for group, name, _, faces in reserved:
+        recover(engine, ref, image, lines, records, allowed, owned, groups=[group],
+                only=name, choices=faces)
+        done = {(r["text"], *r["box"][:2]) for r in records if r.get("accepted")}
+        for item in group:
+            if (item["text"], *item["box"][:2]) not in done:
+                rejected.append(dict(text=item["text"], box=list(item["box"]), accepted=False,
+                                     reason="dialogue fit", dialogue=name))
+    for r in records:
+        for group, name, scores, _ in reserved:
+            if any(r["text"] == i["text"] and list(r["box"][:2]) == list(i["box"][:2]) for i in group):
+                r["dialogue_scores"] = scores
+    held = [item["ink"] for group, *_ in reserved for item in group]
+
+    def free(line):
+        q = np.asarray(line[2]) + np.array(line[1][:2])
+        x, y = q.min(0)
+        u, v = q.max(0)
+        return not any(
+            min(u, c) - max(x, a) > 0.5 * min(u - x, c - a)
+            and min(v, d) - max(y, b) > 0.5 * min(v - y, d - b) for a, b, c, d in held)
+
+    return [line for line in lines if free(line)], rejected
+
+
+def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, only=None,
+            choices=None):
     """Fit complete blocks after the letter-by-letter passes have given up."""
     from type_clusters import caption_font
 
@@ -849,7 +1036,7 @@ def recover(engine, ref, image, lines, records, allowed, owned):
     pool = {}
     for f, i in faces:
         pool.setdefault((f.family, f.styles[i]), (f, i))
-    for group in blocks(lines, taken):
+    for group in blocks(lines, taken) if groups is None else groups:
         mixed = [any(c.islower() for c in r["readings"][0]) for r in group]
         if any(mixed) and not all(mixed):
             continue
@@ -857,12 +1044,12 @@ def recover(engine, ref, image, lines, records, allowed, owned):
         # One balloon is one family. Lines already set decide for the others,
         # and only the weight or slant is still open.
         known = siblings(group) if not mixed[0] else []
-        family = known[0][0] if known and len({f for f, _ in known}) == 1 else None
-        choices = [(caption, 0)] if mixed[0] else faces
+        family = only or (known[0][0] if known and len({f for f, _ in known}) == 1 else None)
+        options = [(caption, 0)] if mixed[0] else faces
         if family:
-            choices = [face for key, face in pool.items() if key[0] == family]
-        prepared, ranked = rank(group, ref, choices)
-        if family and (not ranked or ranked[0][0] < 0.93):
+            options = choices or [face for key, face in pool.items() if key[0] == family]
+        prepared, ranked = rank(group, ref, options, fine=not only)
+        if family and not only and (not ranked or ranked[0][0] < 0.93):
             # One misjudged neighbour must not lock out a clearly better face.
             free = rank(group, ref, faces)[1]
             if free and free[0][1].family != family and (
@@ -903,11 +1090,11 @@ def recover(engine, ref, image, lines, records, allowed, owned):
             fits = []
             # Emphasis changes per line. With the family known, each line may
             # still choose between its weights and slants.
-            styles = [face]
+            styles = [(fonts, face)]
             if family:
-                styles += [i for i in range(len(fonts.faces)) if i != face]
+                styles += [i for i in options if i != (fonts, face)]
             for reading in item["readings"][:3]:
-                for style in styles:
+                for fonts, style in styles:
                     fit = fit_line(fonts, style, reading, guide, box, target, slope,
                                    span=poly_span(item["poly"]))
                     words = fit and fit_words(fit[1], fit[2], target, elastic=mixed[0] and not exact)
@@ -917,7 +1104,7 @@ def recover(engine, ref, image, lines, records, allowed, owned):
                         # corrections of letter width, never another face.
                         words = fit_words(fit[1], fit[2], target, elastic=True) or words
                     if words:
-                        fits.append((min(w[3] for w in words), reading, fit[2], words, style))
+                        fits.append((min(w[3] for w in words), reading, fit[2], words, (fonts, style)))
             if not fits:
                 continue
             row = rows.get((item["text"], *item["box"]))
@@ -926,7 +1113,7 @@ def recover(engine, ref, image, lines, records, allowed, owned):
                 # this one joins the records if it is actually printed.
                 row = {"text": item["text"], "box": list(item["box"]), "accepted": False}
             # The most similar style can still fail the print checks. Try the next.
-            for score, reading, p, words, style in sorted(fits, key=lambda f: -f[0])[:3]:
+            for score, reading, p, words, (fonts, style) in sorted(fits, key=lambda f: -f[0])[:3]:
                 row["block_fit"] = dict(family=fonts.family, face=fonts.styles[style],
                                         score=round(score, 4), block=round(best, 4),
                                         margin=round(best - rival, 4))

@@ -723,12 +723,22 @@ class Typesetter:
         pending = []
         isolated = set()
         screened = {}
-        lines = list(lines)
+        original = lines = list(lines)
         # A transcript which a second engine credibly contradicts stays a scan.
         verdicts = reader(ref, lines) if reader else {}
         disputed = [(k, read) for k, (verdict, read) in verdicts.items() if verdict == "disputed"]
         blocked = {k for k, _ in disputed}
         lines = [line for line in lines if (line[0], *line[1]) not in blocked]
+        # A question mark read as a letter is certain from its dot. Use it.
+        marks = {k: read for k, read in disputed if read == k[0][:-1] + "?"}
+        lines += [(marks[k], box, poly, height) for text, box, poly, height in original
+                  if (k := (text, *box)) in marks]
+        reserved_records, dialogue_rejects = [], []
+        owned = np.zeros_like(ref, bool)
+        if self.search and contours is not None and self.search.dialogue:
+            import block_type
+            lines, dialogue_rejects = block_type.set_dialogue(
+                self, ref, image, lines, reserved_records, allowed, owned)
         seen = set()
         for text, (x, y, u, v), poly, height in lines:
             key = (text, x, y, u, v)
@@ -784,7 +794,6 @@ class Typesetter:
 
         pending.sort(key=lambda item: (isolated_line(item), -len(item[1])))
         predictions = self.predict([item[-1] for item in pending])
-        owned = np.zeros_like(ref, bool)
         attempted = set()
         full_words = []
         retries = []
@@ -907,6 +916,8 @@ class Typesetter:
             import scan_contours
             contours.extend(scan_contours.recover(ref, image, lines, records, allowed, owned))
             type_clusters.finish_edges(ref, image, lines, records, allowed, owned)
+        # The passes above only know the lines they were given.
+        records.extend(reserved_records)
         for row in records:
             if row["accepted"]:
                 if self.search and contours is not None:
@@ -914,6 +925,7 @@ class Typesetter:
                 row["digest"] = line_digest(image, row)
                 if verdicts:
                     row["second_reader"] = verdicts.get((row["text"], *row["box"]), ("unread",))[0]
+        records.extend(dialogue_rejects)
         records.extend(dict(text=k[0], box=list(k[1:]), accepted=False, reason="disputed reading",
                             second_read=read) for k, read in disputed)
         return records
