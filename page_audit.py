@@ -312,29 +312,42 @@ def uneven(image, guide):
     flat = (soft(guide, 4) > 130) & (soft(guide, 4) < 240) & (edge < 26)
     diff = soft(image, 4) - soft(guide, 4)
     size = (121, 121)
-    share = cv2.blur(flat.astype("f"), size) + 1e-3
-    return np.where(flat, diff - cv2.blur(np.where(flat, diff, 0).astype("f"), size) / share, 0)
+    # A logo or its glow nearby must not shift what counts as the usual offset.
+    usual = flat & (np.abs(diff) < 25)
+    share = cv2.blur(usual.astype("f"), size) + 1e-3
+    return np.where(flat, diff - cv2.blur(np.where(usual, diff, 0).astype("f"), size) / share, 0)
 
 
 def even_tone(source, guide, image, prints, keep, valid, zone, fit):
-    """Replace pale streaks, left by the glow of removed lettering, with another print."""
+    """Replace pale streaks, left by the glow of removed lettering, with another print.
+
+    An edition is rarely bare everywhere. Each one supplies the part where it shows
+    the same even tone as English.
+    """
     from print_mosaic import levels
 
     used = np.zeros(image.shape, bool)
-    changed = qa.grow(cv2.absdiff(source, image) > 12, 4)
-    pale = (uneven(image, guide) > 9) & valid & ~keep & ~zone & changed
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(qa.grow(pale, 7).astype("uint8"))
+    changed = qa.grow(cv2.absdiff(source, image) > 12, 4) & valid & ~keep & ~zone
+    streak = uneven(image, guide)
+    pale = (streak > 5) & changed
+    if (pale & (streak > 9)).sum() < 40:
+        return used
+    clean = []
+    for print_, _, ok in prints:
+        off = np.maximum(np.abs(uneven(print_, guide)) / 6, np.abs(excess(print_, guide)) / TOLERANCE)
+        clean.append(ok & (cv2.dilate(off.astype("f"), np.ones((9, 9), "uint8")) < 1))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(qa.grow(pale, 14).astype("uint8"))
     for k in range(1, n):
         x, y, w, h = (int(v) for v in stats[k][:4])
         own = labels[y : y + h, x : x + w] == k
-        if (pale[y : y + h, x : x + w] & own).sum() < 60:
+        if ((streak > 9) & pale)[y : y + h, x : x + w][own].sum() < 40:
             continue
         a, b = max(0, x - 90), max(0, y - 90)
         sl = np.s_[b : y + h + 90, a : x + w + 90]
         spot = np.zeros(image[sl].shape, bool)
         spot[y - b : y - b + h, x - a : x - a + w] = own
-        spot &= valid[sl] & ~keep[sl] & ~zone[sl]
-        s, o = source[sl].astype("f"), image[sl].astype("f")
+        spot &= changed[sl]
+        s = source[sl].astype("f")
         ring = ~spot & valid[sl] & (np.abs(excess(source[sl], guide[sl])) < 8)
         # Texture of the same tone around the streak shows what belongs here.
         tone = soft(guide[sl], 4)
@@ -342,26 +355,32 @@ def even_tone(source, guide, image, prints, keep, valid, zone, fit):
         if around.sum() < 800:
             continue
         usual = float(grain_of(s)[around].mean())
-        error = lambda p: float(np.abs(uneven(p, guide[sl]))[spot].mean())
-        best, result = 0.6 * error(o), None
-        limit = float(np.abs(excess(o, guide[sl]))[spot].sum()) + 200
-        for print_, _, ok in prints:
-            shared = ring & ok[sl]
-            if shared.sum() < 1500 or not ok[sl][spot].all():
+        rest = spot.copy()
+        order = sorted(range(len(prints)), key=lambda i: -int((clean[i][sl] & spot).sum()))
+        for i in order:
+            part = cv2.morphologyEx((clean[i][sl] & rest).astype("uint8"), cv2.MORPH_OPEN,
+                                    np.ones((5, 5), "uint8")) > 0
+            shared = ring & prints[i][2][sl] & clean[i][sl]
+            bad = part & pale[sl]
+            if bad.sum() < 80 or shared.sum() < 1500:
                 continue
-            matched = fit(print_[sl].astype("f"), s, shared)
+            matched = fit(prints[i][0][sl].astype("f"), s, shared)
             if matched is None or matched[1] < 0.55:
                 continue
+            o = image[sl].astype("f")
             trial = o.copy()
-            trial[spot] = levels(matched[0], s, shared)[spot]
-            if grain_of(trial)[spot].mean() < 0.8 * usual:
-                # The other edition is retouched here. Dull is worse than pale.
+            trial[part] = levels(matched[0], s, shared)[part]
+            off = [np.abs(uneven(p, guide[sl])) for p in (o, trial)]
+            error = [float(p[bad].mean()) for p in off]
+            whole = [float(p[part].mean()) for p in off]
+            harm = [float(np.abs(excess(p, guide[sl]))[part].sum()) for p in (o, trial)]
+            # A retouched edition can be dull here. Dull is worse than pale.
+            if (error[1] > 0.7 * error[0] or whole[1] > whole[0] + 1 or harm[1] > harm[0] + 200
+                    or grain_of(trial)[part].mean() < 0.8 * usual):
                 continue
-            if error(trial) < best and np.abs(excess(trial, guide[sl]))[spot].sum() <= limit:
-                best, result = error(trial), trial
-        if result is not None:
-            image[sl] = np.where(spot, np.rint(result).clip(0, 255), image[sl]).astype("uint8")
-            used[sl] |= spot
+            image[sl] = np.where(part, np.rint(trial).clip(0, 255), image[sl]).astype("uint8")
+            used[sl] |= part
+            rest &= ~part
     return used
 
 
@@ -407,3 +426,32 @@ def beyond_english(image, text_src, valid):
     speck = qa.grow(small[labels] & (ink < 0.08), 1) & area
     image[speck] = 255
     return speck
+
+
+def cut_slivers(source, guide, image):
+    """Erase slivers of source lettering past the last printed row of the English page.
+
+    The aligned English page can end a little before ours. Its blank border looks like
+    paper, so a sign which was relettered up to there keeps a row of dashes.
+    """
+    used = np.zeros(image.shape, bool)
+    blank = (guide >= 250).mean(1) > 0.995
+    end = len(guide)
+    while end > 0 and blank[end - 1]:
+        end -= 1
+    if not 2 <= len(guide) - end <= 60:
+        return used
+    removed = (source < 110) & (image > 200)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((image[end:] < 200).astype("uint8"))
+    for x, y, w, h, area in stats[1:]:
+        if h > 4 or w > 40:
+            continue
+        a, b = max(0, x - 3), end + max(0, y - 4)
+        around = np.s_[b : end + y + h + 4, a : x + w + 3]
+        # The rest of the letter it belonged to was erased right here.
+        if removed[around].mean() > 0.12:
+            spot = np.s_[end + y : end + y + h, x : x + w]
+            used[spot] |= image[spot] < 250
+    used = qa.grow(used, 1) & (np.arange(len(image))[:, None] >= end)
+    image[used] = 255
+    return used

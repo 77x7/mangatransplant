@@ -9596,6 +9596,7 @@ def main(argv=None):
                 mended |= page_audit.mend_type(src, proof.ref, gray, hard, counted, standing)
                 cleaned = page_audit.faint_traces(src, gray)
                 cleaned |= page_audit.beyond_english(gray, text_src, (proof.flags & 1) == 1)
+                cleaned |= page_audit.cut_slivers(src, proof.ref, gray)
                 for (x, y, u, v), print_ in signed:
                     gray[y:v, x:u] = print_
                 proof.reopened |= mended | cleaned
