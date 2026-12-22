@@ -95,8 +95,13 @@ def release(source, guide, image, allowed, valid, lines, text_src, hard, suppres
     image[letters] = guide[letters]
     # An English label can survive in part where its removal met a margin.
     for label in suppressed:
-        sl = label_box(label, image.shape, 5)
-        stale = (cv2.absdiff(image[sl], source[sl]) > 24) & ~zone[sl]
+        # Its outline and mending reach well past the letters. Where the source
+        # had no text of its own, its art is complete.
+        sl = label_box(label, image.shape, max(5, round(0.85 * min(label[2:4]))))
+        own = np.zeros_like(zone)
+        own[label_box(label, image.shape, 5)] = True
+        stale = (cv2.absdiff(image[sl], source[sl]) > 6) & ~zone[sl]
+        stale &= own[sl] | ~qa.grow(text_src, 4)[sl]
         image[sl][stale] = source[sl][stale]
     near = qa.grow(text_src, 45) & blocked & ~letters
     soft = [cv2.GaussianBlur(a.astype("f"), (0, 0), 2.2) for a in (image, guide)]
@@ -160,6 +165,55 @@ def plain_areas(source, guide, image, allowed, zone, text_src):
     ink = free & solid & (image > 0)
     image[paper], image[black | ink] = 255, 0
     return paper | black | ink
+
+
+def without_labels(source, guide, suppressed, zone):
+    """The English page as a reference for art, without labels which were left out."""
+    page = guide.copy()
+    soft = cv2.GaussianBlur(source, (0, 0), 1.2)
+    for label in suppressed:
+        sl = label_box(label, guide.shape, max(5, round(0.85 * min(label[2:4]))))
+        part = ~zone[sl]
+        page[sl][part] = soft[sl][part]
+    return page
+
+
+def straight_rules(source, guide, image, allowed, text_src):
+    """Redraw the outer edge of a level panel border which a caption covered.
+
+    The intact part of the same border in the source gives its exact profile.
+    """
+    used = np.zeros_like(allowed)
+    covered = qa.grow(text_src, 8)
+    for turn in (False, True):
+        s, g, o, a, c, w = (m.T if turn else m for m in (source, guide, image, allowed, covered, used))
+        run = cv2.morphologyEx((g < 110).astype("uint8"), cv2.MORPH_OPEN, np.ones((1, 181), "uint8"))
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(run)
+        for x, y, width, tall, _ in stats[1:]:
+            if tall > 9 or y < 12 or y + tall + 12 > len(g):
+                continue
+            columns = np.arange(x + 3, x + width - 3)
+            for side in (-1, 1):
+                # Six rows out into the gutter, and two into the border itself.
+                edge = y if side < 0 else y + tall - 1
+                rows = np.arange(edge - 6, edge + 2) if side < 0 else np.arange(edge - 1, edge + 7)
+                outside = rows[:3] if side < 0 else rows[-3:]
+                if (g[outside][:, columns] > 243).mean() < 0.97:
+                    continue
+                band = np.ix_(rows, columns)
+                hidden = c[band].any(0)
+                clean = ~hidden & (np.abs(o[band].astype(int) - s[band]).max(0) < 3)
+                if clean.sum() < 60 or not hidden.any():
+                    continue
+                profile = np.median(s[band][:, clean], axis=1)
+                # A sloped or hand drawn border has no single profile.
+                if np.abs(s[band][:, clean].astype("f") - profile[:, None]).mean() > 14:
+                    continue
+                fix = hidden & a[band].all(0)
+                for j in np.flatnonzero(fix):
+                    o[rows, columns[j]] = np.rint(profile)
+                    w[rows, columns[j]] = True
+    return used
 
 
 def even_screens(source, guide, image, allowed, zone, repaired, api):

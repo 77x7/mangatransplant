@@ -38,6 +38,18 @@ def lettering_zone(guide, lines):
         size = np.maximum(stats[:, 2], stats[:, 3])
         ok = (inside > 0.5 * stats[:, 4]) & (size < 2.5 * h) & (stats[:, 4] >= 3)
         ok[0] = False
+        letters = ok & (size > 0.35 * h)
+        if letters.sum() >= 3:
+            # Specks of the drawing also fall inside the box. A real dot or
+            # comma sits in the same clean white as the letters.
+            big = letters[labels]
+            for k in np.flatnonzero(ok & ~letters):
+                a0, b0 = max(0, stats[k, 0] - 4), max(0, stats[k, 1] - 4)
+                spot = np.s_[b0 : stats[k, 1] + stats[k, 3] + 4, a0 : stats[k, 0] + stats[k, 2] + 4]
+                own = labels[spot] == k
+                ring = qa.grow(own, 3) & ~qa.grow(own, 1) & ~qa.grow(big[spot], 1)
+                if ring.any() and (g[spot][ring] > 205).mean() < 0.75:
+                    ok[k] = False
         ink = ok[labels]
         width = max(1, int(line.any(0).sum()))
         if (ink & (line > 0)).any(0).sum() < 0.45 * width:
@@ -45,13 +57,26 @@ def lettering_zone(guide, lines):
             ink |= (line > 0) & (g < 140)
         ink |= unread_marks(g, labels, stats, line, h)
         rim = qa.grow(ink, 2)
-        reach = qa.grow(ink, max(4, round(0.26 * h)))
+        reach = qa.grow(ink, outline_width(g, ink, max(4, round(0.26 * h))))
         paper = (g > 196) & reach
         # Follow only paper connected to the letter edge.
         _, ids = cv2.connectedComponents((paper | rim).astype("uint8"))
         touching = np.unique(ids[rim])
         zone[sl] |= rim | (np.isin(ids, touching[touching > 0]) & reach)
     return cv2.morphologyEx(zone.astype("uint8"), cv2.MORPH_CLOSE, np.ones((3, 3), "uint8")) > 0
+
+
+def outline_width(guide, ink, limit):
+    """Measure the white outline around letters, up to a limit.
+
+    On light, textured paper a fixed width would also reserve the drawing.
+    """
+    far = cv2.distanceTransform((~ink).astype("uint8"), cv2.DIST_L2, 5)
+    for k in range(4, limit + 1):
+        ring = (far > k - 1) & (far <= k)
+        if ring.any() and (guide[ring] > 225).mean() < 0.72:
+            return max(4, k - 1)
+    return limit
 
 
 def unread_marks(guide, labels, stats, line, h):

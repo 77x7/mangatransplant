@@ -9514,9 +9514,10 @@ def main(argv=None):
                 proof.mark_reference_art(margin_repair.mend_letters(
                     proof.ref, gray, allowed, dialogue_lines, zone))
                 info["released_margin"] = int(released.sum())
+                page_art = margin_repair.without_labels(src, proof.ref, suppressed[k], zone)
                 bare = caption_layers.unlettered(src, np.ones_like(allowed), detections[0])[1]
                 restored, info["print_mosaic"] = print_mosaic.restore(
-                    src, proof.ref, gray, allowed, dialogue_lines, bare, registered_prints,
+                    src, page_art, gray, allowed, dialogue_lines, bare, registered_prints,
                     match_caption_print, stale)
                 proof.mark_reference_art(restored)
                 known_art = restored
@@ -9524,9 +9525,11 @@ def main(argv=None):
                     src, proof.ref, gray, allowed & ~restored, proof.lines, src_found[source_pages[k]], sys.modules[__name__], registered_prints)
                 proof.mark_reference_art(restored)
                 proof.mark_reference_art(margin_repair.even_screens(
-                    src, proof.ref, gray, allowed, zone, known_art | restored, sys.modules[__name__]))
+                    src, page_art, gray, allowed, zone, known_art | restored, sys.modules[__name__]))
                 proof.mark_reference_art(margin_repair.plain_areas(
-                    src, proof.ref, gray, allowed, zone, text_src))
+                    src, page_art, gray, allowed, zone, text_src))
+                proof.mark_reference_art(margin_repair.straight_rules(
+                    src, proof.ref, gray, allowed & ~zone, text_src))
             info["outlined_extensions"] = caption_layers.outlined_extensions(
                 src, proof.ref, gray, proof.lines, allowed)
             for part in info["outlined_extensions"]:

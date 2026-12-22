@@ -51,10 +51,21 @@ def glyphs(ref, polygon, height):
 def joined(ref, out, ink):
     # Hysteresis avoids counting a single threshold crossing on antialiased edges.
     _, before = cv2.connectedComponents((ref < 155).astype(np.uint8))
-    n, after = cv2.connectedComponents((out < 112).astype(np.uint8))
+    # Letters merge across the gap between them. Two which touch the same
+    # drawn line further away are still separate letters.
+    n, after = cv2.connectedComponents(((out < 112) & grow(ink, 3)).astype(np.uint8))
     overlap = ink & (after > 0) & (ref < 110)
     pairs, count = np.unique(before[overlap].astype(np.int64) * n + after[overlap], return_counts=True)
-    return int(np.sum(np.bincount(pairs[count >= 6] % n) > 1))
+    pairs = pairs[count >= 6]
+    if not len(pairs):
+        return 0
+    ids = np.unique(pairs // n)
+    size = {k: np.ptp(np.nonzero((before == k) & ink)[0]) + 1 for k in ids}
+    tall = .5 * np.percentile(list(size.values()), 80)
+    # Specks of the drawing may run together. That needs no letter at all.
+    letters = np.array([size[k] >= tall for k in pairs // n])
+    joins = np.bincount(pairs % n, minlength=n) > 1
+    return int(np.sum(joins & (np.bincount(pairs % n, weights=letters, minlength=n) > 0)))
 
 
 def lost_counters(ink, out):
