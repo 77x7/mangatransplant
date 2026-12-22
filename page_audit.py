@@ -81,6 +81,25 @@ def lines_zone(guide, image, lines):
     return damaged, required
 
 
+def cut_lines(source, guide, image, text_src):
+    """Thin drawn lines which end in blank paper where source lettering was removed.
+
+    Blurring hides a hairline from the general comparison, but on bare paper even a
+    faint difference proves that something is missing.
+    """
+    blank = cv2.erode(image, np.ones((3, 3), "uint8")) > 236
+    line = cv2.morphologyEx(guide, cv2.MORPH_BLACKHAT, np.ones((11, 11), "uint8")) > 45
+    paper = cv2.dilate(guide, np.ones((11, 11), "uint8")) > 235
+    lost = (excess(image, guide) < -9) & blank & line & paper & qa.grow(text_src, 6)
+    # A line goes on beyond the gap. Print the source page never had does not.
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((guide < 190).astype("uint8"))
+    ours = qa.grow(image < 150, 2)
+    kept = np.bincount(labels[ours], minlength=n) / np.maximum(1, stats[:, 4])
+    known = kept > 0.25
+    known[0] = False
+    return lost & qa.grow(known[labels], 1)
+
+
 def scope(source, image, keep, valid, blocks):
     """Where a difference counts: what we changed, and source dialogue still standing."""
     changed = qa.grow(cv2.absdiff(source, image) > 12, 2)
@@ -177,21 +196,23 @@ def mend(source, guide, image, prints, keep, valid, blocks, zone, fit, allowed=N
     used = np.zeros(image.shape, bool)
     records = []
     found = issues(source, guide, image, keep, valid, blocks, text_src=text_src, effects=effects)
-    if not found:
+    cut = np.zeros_like(used) if text_src is None else cut_lines(source, guide, image, text_src)
+    if not found and not cut.any():
         return used, records
     diff = excess(image, guide)
     dropped = dropped_strokes(source, guide, image, text_src, effects)
     diff = np.where((diff < 0) & dropped, 0, np.abs(diff))
     area = scope(source, image, keep, valid, blocks)
     bad = (diff > TOLERANCE) & area
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(qa.grow(bad, 9).astype("uint8"))
+    cut = cut & valid & ~keep & ~dropped & ~zone
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(qa.grow(bad | cut, 9).astype("uint8"))
     lawful = valid & ~keep & ~zone & ~(dropped & (guide < 200))
     if allowed is not None:
         lawful &= allowed
     for k in range(1, n):
         x, y, w, h = (int(v) for v in stats[k][:4])
         own = labels[y : y + h, x : x + w] == k
-        if (bad[y : y + h, x : x + w] & own).sum() < 30:
+        if (bad[y : y + h, x : x + w] & own).sum() < 30 and (cut[y : y + h, x : x + w] & own).sum() < 10:
             continue
         m = 80
         a, b = max(0, x - m), max(0, y - m)
@@ -213,22 +234,38 @@ def mend(source, guide, image, prints, keep, valid, blocks, zone, fit, allowed=N
             matched = fit(d, s, shared)
             if matched is not None and matched[1] > 0.55:
                 options.append((index, levels(matched[0], s, shared), spot & ok[sl]))
+        # The tolerant measure forgives a missing thin line beside white. No repair may
+        # move the plain average difference away from English either.
+        page = soft(g)
+        plain = lambda art: float(np.abs(soft(art) - page)[spot].mean())
+        ceiling = plain(o) + 0.5
         choice, best = None, before
         for name, art, ok in options:
             trial = o.copy()
             trial[ok] = art[ok]
             left = float(np.abs(excess(trial, g))[spot].sum())
-            if left < 0.6 * best:
+            if left < 0.6 * best and plain(trial) <= ceiling:
                 choice, best, result = name, left, trial
         if choice is None or best > 0.25 * before:
             # No edition is bare here. English always shows the right content.
             trial = o.copy()
             trial[spot] = sharpened(g, s, ring)[spot]
             left = float(np.abs(excess(trial, g))[spot].sum())
-            if left < 0.6 * best:
+            if left < 0.6 * best and plain(trial) <= ceiling:
                 choice, best, result = "english", left, trial
-        if choice is None:
+        if choice is None or best > 0.3 * before:
+            # A half matching repair brings in something else, such as another
+            # edition's lettering. What stands there now is the smaller evil.
             continue
+        if (bad[y : y + h, x : x + w] & own).sum() < 30:
+            # Joining a cut line only ever extends ink which is there. A separate
+            # speck is a fragment of something the page leaves out.
+            m_, parts, box, _ = cv2.connectedComponentsWithStats((result < 170).astype("uint8"))
+            old = np.bincount(parts[(o < 170) | ~spot], minlength=m_)
+            lone = (old == 0) & (box[:, 4] < 60)
+            lone[0] = False
+            speck = qa.grow(lone[parts], 2) & spot
+            result = np.where(speck, o, result)
         image[sl] = np.where(spot, np.rint(result).clip(0, 255), image[sl]).astype("uint8")
         if choice == "english":
             view = image[sl]
