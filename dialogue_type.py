@@ -99,7 +99,7 @@ def recover_emphasis(engine, text, guide, out, sample, height, allowed, owned, p
         return None
     _, info, _, check = result
     if (info["score"] > prior["score"] and clear_margin(search, info)
-            and abs(1-check["weight"]) + .04 < 1-metrics["weight"]):
+            and abs(1-check["weight"]) + .025 < 1-metrics["weight"]):
         return result
     return None
 

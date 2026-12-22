@@ -906,6 +906,7 @@ class Typesetter:
                 import block_type
                 block_type.recover(self, ref, image, lines, records, allowed, owned)
                 block_type.finish_marks(self, ref, image, lines, records, allowed, owned)
+                block_type.even_weight(self, ref, image, lines, records, allowed, owned)
         balance_scan_edges(ref, image, records, pending, allowed, owned)
         if self.search:
             from dialogue_type import restore_overlaps

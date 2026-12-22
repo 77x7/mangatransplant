@@ -18,7 +18,7 @@ from dialogue_type import horizontal
 from vector_type import cosine, partial_word
 
 PAD = 24
-FIT_TEXT = re.compile(r"[A-Za-z0-9 .,'!?():;\"-]+")
+FIT_TEXT = re.compile(r"[A-Za-z0-9 .,'!?():;\"/*-]+")
 
 
 def clean_text(text):
@@ -416,6 +416,17 @@ def fit_words(line, p, target, slack=1.0, elastic=False):
         q = refine(word, target, (x, y, *p[2:7]), p[7], room * slack)
         if q is None:
             return
+        first = agreement(word.draw(q[:7], target.shape), target, q[7])
+        if first < 0.9:
+            # Over a long line small errors add up, and a word can start on its
+            # neighbour. Look for it a little to both sides.
+            for step in np.array([-1.2, -0.8, -0.4, 0.4, 0.8, 1.2]) * height:
+                other = refine(word, target, (x + step, y, *p[2:7]), p[7], room * slack)
+                if other is None:
+                    continue
+                score = agreement(word.draw(other[:7], target.shape), target, other[7])
+                if score > first + 0.02:
+                    first, q = score, other
         word, q, shifts = fit_letters(word, q, target, height, elastic)
         cover = word.draw(q[:7], target.shape, shifts, scale=4)
         result.append((word, q, shifts, agreement(cover, target, q[7]), cover))
@@ -639,9 +650,45 @@ def garbled(text):
     return bool(re.search(r"[A-Z]{2,}[a-z]+", text))
 
 
+def joined_fragments(lines):
+    """Whole captions from overlapping OCR tiles, each of which cut the line off."""
+    result = list(lines)
+    for a in lines:
+        for b in lines:
+            (x, y, u, v), (c, d, e, f) = a[1], b[1]
+            if not (x < c and u < e and c < u and abs(y - d) < 0.4 * a[3] and 0.7 < a[3] / b[3] < 1.4):
+                continue
+            left, right = clean_text(a[0]), clean_text(b[0])
+            # The second read starts inside a word and repeats the end of the first.
+            sizes = [n for n in range(8, min(len(left), len(right)) + 1) if left.endswith(right[:n])]
+            if not sizes or len(right) == max(sizes):
+                continue
+            box = (min(x, c), min(y, d), max(u, e), max(v, f))
+            pa, pb = np.asarray(a[2], float) + (x, y), np.asarray(b[2], float) + (c, d)
+            top = lambda p, side: p[np.argsort(p[:, 0])][side]
+            ends = [top(pa, slice(None, 2)), top(pb, slice(2, None))]
+            q = [e[np.argsort(e[:, 1])] for e in ends]
+            poly = np.array([q[0][0], q[1][0], q[1][1], q[0][1]]) - box[:2]
+            result.append((left + right[max(sizes):], box, poly.astype("int32"), a[3]))
+    return result
+
+
+def quoted(group):
+    """Add the opening mark OCR missed when the block visibly ends a quotation."""
+    texts = [r for row in group for r in row["readings"]]
+    if not any(t.rstrip().endswith('"') and t.count('"') == 1 for t in texts):
+        return
+    first = min(group, key=lambda row: row["ink"][1])
+    if any(t.startswith('"') for t in first["readings"]):
+        return
+    plain = [t for t in first["readings"] if t.isalpha()]
+    first["readings"] = ['"' + t for t in sorted(plain, key=len)[:2]] + first["readings"]
+
+
 def blocks(lines, taken):
     """Collect unfitted OCR lines, merge duplicate readings, and group neighbours."""
     unique = []
+    lines = joined_fragments(lines)
     lines = [l for l in lines if not partial_word(l[0], l[1], lines)]
     for text, box, poly, h in sorted(
         lines, key=lambda l: (garbled(l[0]), -len(clean_text(l[0])), -len(l[0].split()))
@@ -699,6 +746,8 @@ def blocks(lines, taken):
             groups.append([row])
         else:
             home.append(row)
+    for g in groups:
+        quoted(g)
     return [g for g in groups if any(not taken(r) for r in g)]
 
 
@@ -1217,10 +1266,12 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                 trial = image[wide].copy()
                 zone = paint(trial, ref[wide], cover, allowed[wide], owned[wide])
                 if zone is None:
+                    row.setdefault("tried", []).append([fonts.styles[style], round(score, 3), "keyline"])
                     row["reason"] = "keyline"
                     continue
                 errors, metrics, sample = quality(ref[wide], trial, cover, item["poly"], item["h"])
                 if errors:
+                    row.setdefault("tried", []).append([fonts.styles[style], round(score, 3), errors, metrics])
                     row["reason"] = "block " + ", ".join(errors)
                     continue
                 clear_ghosts(ref[wide], trial, cover, item["poly"], allowed[wide], owned[wide])
@@ -1247,6 +1298,58 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                 if specks:
                     row["cleared"] = [(a + x, b + y, c, d) for a, b, c, d in specks]
                 break
+
+
+def even_weight(engine, ref, image, lines, records, allowed, owned):
+    """Set a line in the weight of the lines around it when the print agrees.
+
+    Soft scans make a short bold line look regular. Beside bold lines that shows.
+    """
+    fonts = engine.fonts
+    geometry = {(t, *box): (p, h) for t, box, p, h in lines}
+    good = [r for r in records if r.get("accepted") and r.get("family") == fonts.family and r.get("face")]
+    for row in good:
+        face = row["face"]
+        geo = geometry.get((row["text"], *row["box"]))
+        bold = "Bold" if face == "Regular" else "Bold " + face
+        if "Bold" in face or bold not in fonts.styles or not geo or not horizontal(geo[0]):
+            continue
+        poly, height = geo
+        x, y, u, v = row["box"]
+        near = [r for r in good if r is not row
+                and min(u, r["box"][2]) - max(x, r["box"][0]) > 0.4 * min(u - x, r["box"][2] - r["box"][0])
+                and abs((r["box"][1] + r["box"][3]) - (y + v)) / 2 < 2.6 * height]
+        if len({r["text"] for r in near}) < 2 or any(r["face"] != bold for r in near):
+            continue
+        guide = ref[y:v, x:u]
+        target = lettering_only(guide, poly)
+        ink = ink_box(guide, poly, height)
+        if ink is None:
+            continue
+        trials = []
+        for style in (fonts.styles.index(face), fonts.styles.index(bold)):
+            fit = fit_line(fonts, style, row.get("reading") or clean_text(row["text"]), guide, ink, target,
+                           poly_slope(poly), span=poly_span(poly))
+            words = fit and fit_words(fit[1], fit[2], target)
+            if not words:
+                break
+            cover = np.max([w[4] for w in words], axis=0)
+            dark = ((255 - guide.astype("f")) * qa.grow(cover > 0.3, 2)).sum() / max(1, (255 * cover).sum())
+            trials.append((min(w[3] for w in words), abs(float(dark) - 1), cover, words))
+        if len(trials) < 2 or trials[1][0] < max(0.95, trials[0][0] - 0.002) or trials[1][1] > trials[0][1]:
+            continue
+        score, _, cover, words = trials[1]
+        trial = image[y:v, x:u].copy()
+        trial[qa.grow(trial < 200, 1) & qa.grow(cover > 0.3, 3) & owned[y:v, x:u]] = 255
+        free = allowed[y:v, x:u] | owned[y:v, x:u]
+        zone = paint(trial, guide, cover, free, np.zeros_like(free))
+        if zone is None or quality(guide, trial, cover, poly, height)[0]:
+            continue
+        image[y:v, x:u] = trial
+        owned[y:v, x:u] |= zone
+        row.update(face=bold, score=round(score, 5), glyphs=" ".join(w[0].text for w in words),
+                   metrics=quality(guide, trial, cover, poly, height)[1])
+        row.setdefault("search", {})["decision"] = "even weight"
 
 
 def finish_marks(engine, ref, image, lines, records, allowed, owned):
