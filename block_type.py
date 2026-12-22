@@ -417,10 +417,10 @@ def fit_words(line, p, target, slack=1.0, elastic=False):
         if q is None:
             return
         first = agreement(word.draw(q[:7], target.shape), target, q[7])
-        if first < 0.9:
-            # Over a long line small errors add up, and a word can start on its
-            # neighbour. Look for it a little to both sides.
-            for step in np.array([-1.2, -0.8, -0.4, 0.4, 0.8, 1.2]) * height:
+        if first < 0.93:
+            # Over a long line small errors add up. Three pixels off, a stem already
+            # locks onto its neighbour and stays there. Start a little to both sides.
+            for step in np.array([-0.24, -0.12, 0.12, 0.24]) * height:
                 other = refine(word, target, (x + step, y, *p[2:7]), p[7], room * slack)
                 if other is None:
                     continue
@@ -429,6 +429,9 @@ def fit_words(line, p, target, slack=1.0, elastic=False):
                     first, q = score, other
         word, q, shifts = fit_letters(word, q, target, height, elastic)
         cover = word.draw(q[:7], target.shape, shifts, scale=4)
+        if result and ((cover > 0.5) & (result[-1][4] > 0.5)).sum() > 0.04 * (cover > 0.5).sum():
+            # Two words can never share ink. One of them is in the wrong place.
+            return
         result.append((word, q, shifts, agreement(cover, target, q[7]), cover))
     return result
 
@@ -689,7 +692,14 @@ def blocks(lines, taken):
     """Collect unfitted OCR lines, merge duplicate readings, and group neighbours."""
     unique = []
     lines = joined_fragments(lines)
-    lines = [l for l in lines if not partial_word(l[0], l[1], lines)]
+    # A longer reading only overrules a shorter one if it is made of words. Strokes
+    # of art beside a word can read as further letters, DO as ADOL.
+    sound = [l for l in lines if not (
+        l[0].isalpha() and len(l[0]) < 12 and l[0].lower() not in vocabulary()
+        and any(o[0].lower() in vocabulary() and o[0].lower() in l[0].lower() and len(o[0]) >= 2
+                and abs(o[1][1] - l[1][1]) < l[3] and l[1][0] <= o[1][0] and o[1][2] <= l[1][2]
+                for o in lines if o is not l))]
+    lines = [l for l in sound if not partial_word(l[0], l[1], sound)]
     for text, box, poly, h in sorted(
         lines, key=lambda l: (garbled(l[0]), -len(clean_text(l[0])), -len(l[0].split()))
     ):
@@ -947,7 +957,10 @@ def clear_ghosts(guide, out, cover, poly, allowed, fixed):
     """
     line = np.zeros_like(guide)
     cv2.fillConvexPoly(line, np.asarray(poly, "int32"), 1)
-    near = qa.grow(cover > 0.3, 5) & (line > 0)
+    # The OCR box can cut off the tips of tall letters. Beyond it, only their
+    # faint remains count. Darker marks may belong to another line.
+    beyond = qa.grow(line > 0, 4) & (line == 0)
+    near = qa.grow(cover > 0.3, 5) & ((line > 0) | beyond)
     clean = ~qa.grow(cover > 0.02, 1)
     paper = near & clean
     if paper.sum() < 40 or (guide[qa.grow(cover > 0.3, 7) & ~qa.grow(cover > 0.3, 3)] > 215).mean() < 0.85:
@@ -958,6 +971,8 @@ def clear_ghosts(guide, out, cover, poly, allowed, fixed):
     for k in range(1, n):
         # A stroke of the drawing continues beyond the lettering.
         if inside[k] >= 0.9 * stats[k, 4] and max(stats[k, 2:4]) < 0.5 * height:
+            if beyond[labels == k].any() and out[labels == k].min() < 150:
+                continue
             spot = (labels == k) & allowed & ~fixed
             out[spot] = 255
 
