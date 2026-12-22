@@ -65,6 +65,17 @@ def find(source, guide, en_words):
     if not english:
         return None, None
     logo = max(english, key=lambda r: r[4].sum())
+    # A last letter over dark art looks shared. It still fits the row exactly.
+    x, y, u, v, ink = logo
+    tall = v - y
+    for _ in range(3):
+        for k in range(1, n):
+            a, b, w, h = stats[k][:4]
+            if (b >= y - 0.08 * tall and b + h <= v + 0.08 * tall and h > 0.4 * tall and w < 1.4 * tall
+                    and stats[k, 4] >= 120 and max(a - u, x - a - w) < 0.25 * tall):
+                ink = ink | (labels == k)
+                x, u = min(x, a), max(u, a + w)
+    logo = (int(x), y, int(u), v, ink)
     # Whole strokes count when part of them stands where English is light. The glow
     # around a logo keeps its strokes apart even from dark art.
     only = heavy & (cv2.GaussianBlur(guide, (0, 0), 2) > 110)

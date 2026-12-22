@@ -9587,8 +9587,9 @@ def main(argv=None):
                 counted = (proof.flags & 5) == 1
                 mended, info["mended"] = page_audit.mend(
                     src, proof.ref, gray, registered_prints(), hard, counted, blocks, zone,
-                    match_caption_print)
-                mended |= page_audit.mend_type(src, proof.ref, gray, hard, counted, zone)
+                    match_caption_print, text_src=text_src, effects=effect_lines[k])
+                standing, required = page_audit.lines_zone(proof.ref, gray, dialogue_lines)
+                mended |= page_audit.mend_type(src, proof.ref, gray, hard, counted, standing)
                 cleaned = page_audit.faint_traces(src, gray)
                 cleaned |= page_audit.beyond_english(gray, text_src, (proof.flags & 1) == 1)
                 proof.reopened |= mended | cleaned
@@ -9623,7 +9624,8 @@ def main(argv=None):
                 x, y, u, v = part["box"]
                 proof.mark_reference_art(np.s_[y:v, x:u])
             if k in effect_lines:
-                left = page_audit.issues(src, proof.ref, gray, hard, counted, blocks, letters=zone)
+                left = page_audit.issues(src, proof.ref, gray, hard, counted, blocks, letters=required,
+                                         text_src=text_src, effects=effect_lines[k])
                 info["page_audit"] = left[:20]
             edits = gray != visual_qa.gray(res)
             res[edits] = gray[edits, None]

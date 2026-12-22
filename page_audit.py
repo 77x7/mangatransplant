@@ -6,6 +6,8 @@ ours may differ from English only where it is an untouched piece of the source's
 such as a redrawn sound effect.
 """
 
+import re
+
 import cv2
 import numpy as np
 
@@ -26,7 +28,7 @@ def excess(art, guide):
     return np.maximum(0, low - a) - np.maximum(0, a - high)
 
 
-def dropped_strokes(source, guide, image):
+def dropped_strokes(source, guide, image, text_src=None, effects=()):
     """English ink the source edition left out as a whole, such as Japanese effects it redrew.
 
     Damage takes a piece out of a stroke. The rest of the stroke still stands on our page.
@@ -36,7 +38,47 @@ def dropped_strokes(source, guide, image):
     present = np.bincount(labels[here], minlength=n) / np.maximum(1, stats[:, 4])
     gone = (present < 0.45) & (stats[:, 4] >= 60)
     gone[0] = False
-    return qa.grow(gone[labels], 6)
+    mask = qa.grow(gone[labels], 6)
+    if text_src is not None:
+        # The source page is clean here and shows no such ink. It was never ours to lose.
+        mask |= (excess(source, guide) < -TOLERANCE) & ~qa.grow(text_src, 4)
+        # Brush strokes beside a redrawn effect belong to the Japanese one, even where
+        # they run into dark art.
+        near = np.zeros_like(mask)
+        for _, cx, cy, w, h, *_ in effects:
+            reach = max(w, h)
+            near[max(0, int(cy - reach)) : int(cy + reach), max(0, int(cx - reach)) : int(cx + reach)] = True
+        missing = (guide < 110) & ~qa.grow(image < 150, 1)
+        thick = cv2.distanceTransform(missing.astype("uint8"), cv2.DIST_L2, 5) > 3.5
+        mask |= qa.grow(thick & near, 14)
+    return mask
+
+
+def lines_zone(guide, image, lines):
+    """(damaged, required): lettering of lines which stand on our page, and all real dialogue.
+
+    A lone word which is no dictionary word is a sound label. The page may leave it out.
+    """
+    from block_type import vocabulary
+    from print_mosaic import lettering_zone
+
+    damaged, required = np.zeros(guide.shape, bool), np.zeros(guide.shape, bool)
+    ours, page = soft(image, 1.5), soft(guide, 1.5)
+    for line in lines:
+        zone = lettering_zone(guide, [line])
+        ink = zone & (guide < 90)
+        if not ink.any():
+            continue
+        words = re.findall(r"[A-Za-z]+", line[0])
+        label = len(words) == 1 and words[0].lower() not in vocabulary()
+        # Compare shapes. Screen dots and dark art would pass as ink.
+        a, b = ours[zone] - ours[zone].mean(), page[zone] - page[zone].mean()
+        present = float((a * b).sum() / (np.sqrt((a * a).sum() * (b * b).sum()) + 1e-3))
+        if present >= (0.85 if label else 0.5):
+            damaged |= zone
+        if words and not label:
+            required |= zone
+    return damaged, required
 
 
 def scope(source, image, keep, valid, blocks):
@@ -45,11 +87,12 @@ def scope(source, image, keep, valid, blocks):
     return valid & ~keep & (changed | blocks)
 
 
-def issues(source, guide, image, keep, valid, blocks, least=30, letters=None):
+def issues(source, guide, image, keep, valid, blocks, least=30, letters=None,
+           text_src=None, effects=()):
     """Every disagreeing spot, strongest first."""
     diff = excess(image, guide)
     area = scope(source, image, keep, valid, blocks)
-    dropped = dropped_strokes(source, guide, image)
+    dropped = dropped_strokes(source, guide, image, text_src, effects)
     if letters is not None:
         # A missing English letter is always a defect.
         dropped &= ~letters
@@ -126,17 +169,18 @@ def borrow(image, guide, soft_area, real, limit=11, reach=110):
     return done
 
 
-def mend(source, guide, image, prints, keep, valid, blocks, zone, fit, allowed=None):
+def mend(source, guide, image, prints, keep, valid, blocks, zone, fit, allowed=None,
+         text_src=None, effects=()):
     """Repair every disagreeing spot. Returns the mask and one record per spot."""
     from print_mosaic import levels
 
     used = np.zeros(image.shape, bool)
     records = []
-    found = issues(source, guide, image, keep, valid, blocks)
+    found = issues(source, guide, image, keep, valid, blocks, text_src=text_src, effects=effects)
     if not found:
         return used, records
     diff = excess(image, guide)
-    dropped = dropped_strokes(source, guide, image)
+    dropped = dropped_strokes(source, guide, image, text_src, effects)
     diff = np.where((diff < 0) & dropped, 0, np.abs(diff))
     area = scope(source, image, keep, valid, blocks)
     bad = (diff > TOLERANCE) & area
