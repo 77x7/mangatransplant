@@ -63,7 +63,82 @@ def tidy_lines(lines, guide=None):
         return any(o[0] == line[0] and line[3] > 1.5 * o[3] and x - 20 < o[1][0] < u
                    and y - 20 < o[1][1] < v for o in result)
 
-    return [line for line in result if not oversized(line)]
+    result = [line for line in result if not oversized(line)]
+    if guide is not None:
+        result = [leading_marks(guide, line) or line for line in result]
+    return result
+
+
+def leading_marks(guide, line):
+    """An opening quote or dots printed before a line which OCR left out, or None.
+
+    Without them in the line, later art repairs erase the marks as specks.
+    """
+    text, (x, y, u, v), poly, h = line
+    if not text[:1].isalpha() or not text.upper() == text or not 12 <= h <= 60:
+        return None
+    q = np.asarray(poly, "f") + (x, y)
+    q = q[np.argsort(q[:, 0])]
+    left, top, base = q[:2, 0].min(), q[:2, 1].min(), q[:2, 1].max()
+    if q[2:, 0].max() - left < 1.5 * h or abs(
+            q[:2, 1].mean() - q[2:, 1].mean()) > min(0.5 * h, 0.12 * (q[2:, 0].max() - left)):
+        return None
+    a, b = max(0, int(left - 2.4 * h)), max(0, int(top - 0.3 * h))
+    crop = guide[b : int(base + 0.4 * h), a : int(left + 0.6 * h)]
+    n, labels, stats, centers = cv2.connectedComponentsWithStats((crop < 140).astype("uint8"))
+    # The first letter gives the exact height and start of the row.
+    letters = [k for k in range(1, n) if stats[k, 3] > 0.5 * h and stats[k, 0] + a > left - 0.4 * h
+               and centers[k][1] + b > top and stats[k, 3] < 1.2 * h]
+    if not letters:
+        return None
+    first = min(letters, key=lambda k: stats[k, 0])
+    lx, ly, _, lh = stats[first][:4]
+    marks = []
+    for k in range(1, n):
+        mx, my, mw, mh, area = stats[k]
+        if k == first or area < 5 or mx + mw > lx + 2 or max(mw, mh) > 0.8 * lh or mx == 0:
+            continue
+        own = labels == k
+        ring = qa.grow(own, 3) & ~qa.grow(own, 1) & (labels == 0)
+        if not ring.any() or (crop[ring] > 185).mean() < 0.7:
+            continue
+        low, high = my + mh > ly + 0.75 * lh, my + mh < ly + 0.62 * lh
+        # Neighbouring dots can run together in a soft scan.
+        if low and mh < 0.36 * lh and mw < 0.8 * lh and abs(my + mh - ly - lh) < 0.25 * lh:
+            marks.append((mx, "dot", k))
+        elif high and max(mw, mh) < 0.5 * lh and mh > 0.16 * lh and my > ly - 0.35 * lh:
+            marks.append((mx, "quote", k))
+    dots = sorted((m for m in marks if m[1] == "dot"), reverse=True)
+    quotes = [m for m in marks if m[1] == "quote"]
+    run, edge = [], lx
+    for m in dots:
+        if edge - m[0] < 0.75 * lh:
+            run.append(m)
+            edge = m[0]
+    count = sum(1 + (stats[k, 2] > 1.5 * stats[k, 3]) for *_, k in run)
+    tall = [stats[k, 3] for *_, k in run]
+    # Speed lines and handwriting also leave short marks here. An ellipsis has at
+    # least two separate parts of one height.
+    alike = len(run) >= 2 and max(tall) <= 1.5 * min(tall) and max(stats[k, 2] for *_, k in run) < 0.6 * lh
+    run = run if count == 3 and alike else []
+    edge = run[-1][0] if run else lx
+    quotes = [m for m in quotes if -0.75 * lh < m[0] - edge < 0.3 * lh and m[0] < lx - 2]
+    if not run:
+        # Grass and hair look like a quotation mark too often to guess without dots.
+        return None
+    prefix = ('"' if len(quotes) in (1, 2) else "") + "..."
+    used = [m[2] for m in run] + ([m[2] for m in quotes] if prefix[0] == '"' else [])
+    start = a + min(stats[k, 0] for k in used) - 4
+    rise = b + min(stats[k, 1] for k in used) - 3
+    nx, ny = max(0, int(start - 0.4 * h)), max(0, min(y, int(rise - 0.2 * h)))
+    p = q.copy()
+    p[0, 0] = p[1, 0] = start
+    top_left = 0 if p[0, 1] < p[1, 1] else 1
+    p[top_left, 1] = min(p[top_left, 1], rise)
+    right = p[2:][np.argsort(p[2:, 1])]
+    ends = p[:2][np.argsort(p[:2, 1])]
+    ring = np.array([ends[0], right[0], right[1], ends[1]]) - (nx, ny)
+    return prefix + text, (min(x, nx), ny, u, v), np.rint(ring - (min(x, nx) - nx, 0)).astype("int32"), h
 
 
 def label_box(label, shape, margin):
