@@ -277,6 +277,8 @@ def beyond_english(image, text_src, valid):
     small = (np.maximum(stats[:, 2], stats[:, 3]) <= 30) & (np.minimum(stats[:, 2], stats[:, 3]) <= 5)
     small &= inside > 0.8 * stats[:, 4]
     small[0] = False
-    speck = qa.grow(small[labels], 1) & area
+    # A dot screen consists of such marks. Scraps stand on almost empty paper.
+    ink = cv2.blur((image < 200).astype("f"), (41, 41), borderType=cv2.BORDER_REPLICATE)
+    speck = qa.grow(small[labels] & (ink < 0.08), 1) & area
     image[speck] = 255
     return speck
