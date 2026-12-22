@@ -409,7 +409,8 @@ def unread(guide, lines, reader=None):
                 poly[1:3, 0] = end - box[0] + m
                 box = (*box[:2], min(guide.shape[1], end + pad), box[3])
                 text += "." * len(dots) if text and text[-1].isalpha() else ""
-            found.append((text, box, poly, float(t + 2 * m)))
+            # Plain numbers only. The box is saved in the JSON report.
+            found.append((text, tuple(map(int, box)), poly, float(t + 2 * m)))
 
     def part_of_row(row):
         # Half a row must never be set alone. Its rest would stay soft beside it.
