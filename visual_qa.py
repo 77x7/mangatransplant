@@ -101,6 +101,16 @@ def lettering(ref, out, sample, height):
         dx, dy = [cv2.Sobel(img, cv2.CV_32F, i, 1-i) for i in (0, 1)]
         return float(cv2.magnitude(dx, dy)[near].mean())
     sharpness = strength(out) / max(1., strength(ref))
+    # Whole-line weight can hide a single glyph flattened to grey. Look
+    # for a contiguous loss of contrast across both ink and its paper.
+    kernel = np.ones((7, 7), np.uint8)
+    flat = (out > 70) & (out < 190) & grow(ink, 2)
+    flat &= cv2.morphologyEx(out, cv2.MORPH_GRADIENT, kernel) < 85
+    flat &= cv2.morphologyEx(ref, cv2.MORPH_GRADIENT, kernel) > 180
+    local_loss = 0
+    if flat.sum() >= 8:
+        _, _, stats, _ = cv2.connectedComponentsWithStats(flat.astype(np.uint8))
+        local_loss = int(stats[1:, cv2.CC_STAT_AREA].max())
     merged = joined(ref, out, ink)
     closed = lost_counters(ink, out)
     # Outline coverage just outside the antialiasing band. Use a second, outer
@@ -112,11 +122,12 @@ def lettering(ref, out, sample, height):
     missing_white = float((out[white] < 155).mean()) if white.sum() >= 32 else 0.
     excess_white = float((out[dark] > 225).mean()) if dark.sum() >= 50 else 0.
     extra = int(stray_ink(ref, out, ink, height).sum())
-    metrics = dict(glyph_components=len(ids), merged=merged, missing=missing, closed=closed,
+    metrics = dict(local_contrast_loss=local_loss, glyph_components=len(ids), merged=merged, missing=missing, closed=closed,
                    stray_ink=extra,
                    weight=round(weight, 3), sharpness=round(sharpness, 3),
                    outline_loss=round(missing_white, 3), outline_gain=round(excess_white, 3))
     failures = [name for name, bad in (
+        ('local_contrast_loss', local_loss >= 8),
         ('merged', merged), ('missing_ink', missing), ('closed_counter', closed),
         ('stray_ink', extra),
         ('stroke_weight', not .78 <= weight <= 1.24), ('blur', sharpness < .68),
@@ -137,6 +148,19 @@ def read_matches(expected, box, reads):
     candidates = [normalize(r['text']) for r in sorted(nearby, key=lambda r: r['x'])]
     return target in ''.join(candidates) or any(
         difflib.SequenceMatcher(None, target, text).ratio() >= .88 for text in candidates)
+
+
+def shared_glyph_art(text, source, reference, output):
+    """An unchanged isolated shape supported by both editions, e.g. a button."""
+    if not re.fullmatch('[B-HJ-Z]', text.strip()) or not np.array_equal(source, output):
+        return False
+    if not .72 < source.shape[1]/len(source) < 1.4:
+        return False
+    for a, b in ((source, reference), (reference, source)):
+        dark = a < 120
+        if not .04 < dark.mean() < .28 or grow(b < 160, 2)[dark].mean() < .98:
+            return False
+    return True
 
 
 def edge_art(text, box, source, out, height):
@@ -318,6 +342,30 @@ class Reference:
         self.ref = np.full(shape, 255, np.uint8)
         self.flags = np.zeros(shape, np.uint8)
         self.lines = []
+        # Final OCR residue repair can discover source text after compositing.
+        # Keep those exact boxes editable for the later artwork check without
+        # broadening the normal page mask.
+        self.late_editable = []
+        # Specks of art below a retyped apostrophe, each removed on purpose.
+        self.cleared = []
+
+    def without_specks(self, sample, x, y):
+        """Do not count a removed speck as a missing letter. Real glyphs are larger."""
+        if sample is None or not self.cleared:
+            return sample
+        _, labels, ids, area = sample
+        keep = []
+        for k in ids:
+            a, b, w, h = cv2.boundingRect((labels == k).astype(np.uint8))
+            if not any(abs(a+x-l) <= 1 and abs(b+y-t) <= 1 and abs(w-c) <= 1 and abs(h-d) <= 1
+                       for l, t, c, d in self.cleared):
+                keep.append(k)
+        keep = np.asarray(keep, dtype=ids.dtype)
+        return np.isin(labels, keep), labels, keep, area
+
+    def allow_boxes(self, boxes):
+        """Mark exact post-composite residue boxes as editable for verification."""
+        self.late_editable.extend(tuple(map(int, b)) for b in boxes)
 
     def add(self, original, valid, lines, scale, protected=None, excluded=None):
         use = valid > 0
@@ -332,6 +380,17 @@ class Reference:
             if item is not None:
                 self.lines.append((text, *item))
 
+    def mark_reference_art(self, mask):
+        """Do not replace corroborated print with a blurred paper estimate."""
+        self.flags[mask] |= 16
+
+    def preserve_typesetting(self, records):
+        """Keep signed crops immutable during cleanup and repair, but audit their ink."""
+        for row in records:
+            if row["accepted"]:
+                x, y, u, v = row["box"]
+                self.flags[y:v, x:u] |= 16 | 32
+
     def freeze(self, mask):
         self.flags[mask > 0] |= 8
         self.ref, self.flags = [cv2.imencode('.png', a, [cv2.IMWRITE_PNG_COMPRESSION, 1])[1]
@@ -343,6 +402,12 @@ class Reference:
         valid = flags & 1 != 0
         protected = flags & 6 != 0
         editable = flags & 8 != 0
+        for x0, y0, x1, y1 in self.late_editable:
+            x0, x1 = max(0, x0), min(editable.shape[1], x1)
+            y0, y1 = max(0, y0), min(editable.shape[0], y1)
+            if x1 > x0 and y1 > y0:
+                sl = np.s_[y0:y1, x0:x1]
+                editable[sl] |= valid[sl] & ~protected[sl]
         for x, y, x1, y1 in fills:
             protected[y:y1, x:x1] = True
             editable[y:y1, x:x1] = True
@@ -350,7 +415,7 @@ class Reference:
         if source.shape != ref.shape or out.shape != ref.shape:
             raise ValueError("visual verification dimensions differ")
         lines, repairs, failures = [], [], []
-        haze = paper_haze(source, out, ref, editable & valid & ~protected)
+        haze = paper_haze(source, out, ref, editable & valid & ~protected & (flags & 16 == 0))
         if haze.any():
             # Use only the aligned donor. Reintroducing the source here can
             # restore the very letters the fill was supposed to remove.
@@ -368,10 +433,13 @@ class Reference:
             if not 9 <= height <= 95 or protected[sl].mean() > .35:
                 record['skipped'] = 'display or protected'
                 continue
+            if shared_glyph_art(text, source[sl], ref[sl], out[sl]):
+                record['skipped'] = 'unchanged shared drawing'
+                continue
             if edge_art(text, box, source, out, height):
                 record['skipped'] = 'edge artwork'
                 continue
-            sample = glyphs(ref[sl], poly, height)
+            sample = self.without_specks(glyphs(ref[sl], poly, height), x, y)
             if sample is None:
                 record['skipped'] = 'no isolated dark type'
                 continue
@@ -395,6 +463,9 @@ class Reference:
                 if (extra & (~editable[sl] | ~valid[sl] | protected[sl])).any():
                     continue
                 take |= grow(extra, 2) & (ref[sl] > 215) & editable[sl] & valid[sl] & ~protected[sl]
+            # Adjacent OCR boxes often overlap. Even rim cleanup can invalidate
+            # another line's digest. Exclude it from writes only, never from QA.
+            take &= (flags[sl] & 32) == 0
             for mode in ('mild', 'original'):
                 candidate = out[sl].copy()
                 raw = ref[sl][take]
@@ -411,7 +482,7 @@ class Reference:
                 continue
             x, y, x1, y1 = box
             sl = np.s_[y:y1, x:x1]
-            sample = glyphs(ref[sl], poly, height)
+            sample = self.without_specks(glyphs(ref[sl], poly, height), x, y)
             bad, record['metrics'] = lettering(ref[sl], out[sl], sample, height)
             if bad:
                 failures.append(dict(box=box, checks=bad, text=record['text']))
@@ -428,3 +499,156 @@ def compare_reads(report, reads):
         if not read_matches(line['text'], line['box'], reads):
             warnings.append(dict(text=line['text'], box=line['box']))
     report['ocr_disagreements'] = warnings
+
+
+def same_balloon(source, output, region):
+    """Check that an edit lies inside the same enclosed paper shape in both prints."""
+    def enclosure(page):
+        _, ids, stats, _ = cv2.connectedComponentsWithStats((page > 200).astype(np.uint8))
+        local = ids[region]
+        counts = np.bincount(local.ravel(), minlength=len(stats))
+        counts[0] = 0
+        i = counts.argmax()
+        x, y, w, h, area = stats[i]
+        # An edit that includes a balloon's outline may be as wide as
+        # the balloon. In that case require the *entire* enclosed paper
+        # shape to match closely in both editions.
+        compact = counts[i] >= .52*local.size and area >= .7*local.size and area >= .62*w*h
+        if ((not compact and (counts[i] < .60*local.size or area < 2*local.size)) or area < .55*w*h
+                or x <= 0 or y <= 0 or x+w >= page.shape[1] or y+h >= page.shape[0]):
+            return None
+        return ids == i
+
+    a = enclosure(source)
+    if a is None:
+        return False
+    b = enclosure(output)
+    if b is None:
+        return False
+    compact = min(a.sum(), b.sum()) < 2*a[region].size
+    if compact:
+        # Ignore small holes made by letters, but never a missing rim.
+        def filled(m):
+            boundary = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+            return cv2.drawContours(np.zeros_like(m, np.uint8), boundary, -1, 1, cv2.FILLED) > 0
+        a, b = filled(a), filled(b)
+        return (a & b).sum() > .95*(a | b).sum()
+    return (a & b).sum() > .60*(a | b).sum()
+
+
+def displaced_annotations(source, guide, output):
+    """Audit isolated additions beside retained lettering without OCR or detector boxes.
+
+    Use the thickness of *unchanged* source strokes. An edit with substantial
+    erased ink on white paper is more likely a translated speech balloon.
+    """
+    delta = cv2.absdiff(output, source)
+    active = cv2.dilate((delta > 42).astype(np.uint8), np.ones((13, 13), np.uint8))
+    _, labels, boxes, _ = cv2.connectedComponentsWithStats(active)
+    issues = []
+    scale = len(source) / 2100
+    for i, row in enumerate(boxes[1:], 1):
+        x, y, w, h, count = map(int, row)
+        if not (55*scale < w < 150*scale and 33*scale < h < 110*scale
+                and w > h*.96 and count > .37*w*h):
+            continue
+        sl = np.s_[y:y+h, x:x+w]
+        region = labels[sl] == i
+        if (source[sl][region] < 40).mean() > .85 or (delta[sl][region] > 45).mean() < .13:
+            continue
+        if (source[sl] > 240).mean() > .68 and ((source[sl] < 80) & (output[sl] > 190)).mean() > .025:
+            continue
+        pad = round(285*scale)
+        left, top = max(0, x-pad), max(0, y-pad)
+        zone = np.s_[top:y+h+pad, left:x+w+pad]
+        kept = (source[zone] < 96) & (guide[zone] > 165) & (delta[zone] < 5)
+        distance = cv2.distanceTransform(kept.astype(np.uint8), cv2.DIST_L2, 3)
+        distance[:10] = distance[-10:] = distance[:, :10] = distance[:, -10:] = 0
+        distance[max(y-top-15, 0):y-top+h+15, max(x-left-15, 0):x-left+w+15] = 0
+        heavy = distance > 2.3*scale
+        if heavy.sum() < 100*scale**2:
+            continue
+        _, parts, stats, _ = cv2.connectedComponentsWithStats(grow(heavy, 12).astype(np.uint8))
+        hits = np.bincount(parts[heavy], minlength=len(stats))
+        j = np.argmax(hits)
+        a, b = stats[j, 2:4]
+        if hits[j] >= 70*scale**2 and 56*scale < min(a, b) and max(a, b) < 275*scale:
+            # A nearby heavy effect can sit beside dialogue. Require the
+            # enclosing balloon itself to survive in both editions before
+            # excluding a translated line from this duplicate check.
+            local = np.s_[y-top:y+h-top, x-left:x+w-left]
+            if same_balloon(source[zone], output[zone], local):
+                continue
+            issues.append(dict(checks=['possible displaced duplicate'], box=[x, y, x+w, y+h]))
+    return issues
+
+
+def texture_losses(source, guide, output, letters):
+    """Find washed-out, midtone patches clear of the English lettering."""
+    def avg(a):
+        return cv2.blur(a.astype(np.float32), (15, 15))
+
+    def energy(a):
+        return avg(cv2.absdiff(a, cv2.GaussianBlur(a, (0, 0), 1.2)))
+
+    detail = energy(output)
+    tone = avg(guide)
+    faded = (avg(cv2.absdiff(source, output)) > 28) & (avg((output > 40) & (output < 240)) > .30)
+    faded &= (detail < 24) & (energy(source) > detail*1.45) & (avg(output) > 90)
+    faded &= (tone < 239) & (tone > 50)
+    for x, y, u, v in letters:
+        faded[max(0, y-4):v+4, max(0, x-4):u+4] = False
+    _, groups, stats, _ = cv2.connectedComponentsWithStats(
+        cv2.dilate(faded.astype(np.uint8), np.ones((13, 13), np.uint8)))
+    counts = np.bincount(groups[faded], minlength=len(stats))
+    return [(*map(int, stats[i, :4]), int(counts[i]))
+            for i in np.flatnonzero(counts > 350*(len(source)/2100)**2)]
+
+
+def confirmed_print(guide, output, box, prints):
+    """Whether a raw registered edition independently shows the detail in this box."""
+    def fine(a):
+        a = a.astype(np.float32)
+        # Coarser bands also match art resynthesized from the soft English scan.
+        return cv2.GaussianBlur(a, (0, 0), .4) - cv2.GaussianBlur(a, (0, 0), 1.1)
+
+    def soft(a):
+        return cv2.blur(a.astype(np.float32), (15, 15))
+
+    x, y, u, v = box
+    size, reach = 28, 3
+    detail, donors = fine(output), [(fine(d), d, valid) for d, valid in prints]
+    good = total = 0
+    for b in range(max(reach, y), min(v, len(output) - reach) - size + 1, size):
+        for a in range(max(reach, x), min(u, output.shape[1] - reach) - size + 1, size):
+            cell = np.s_[b:b+size, a:a+size]
+            patch = detail[cell]
+            if patch.std() < 1.5:
+                # Bare paper is fine only where the English page is bare as well.
+                if guide[cell].min() < 225:
+                    total += 1
+                continue
+            total += 1
+            wide = np.s_[b-reach:b+size+reach, a-reach:a+size+reach]
+            for d, raw, valid in donors:
+                if (valid[wide].all() and cv2.matchTemplate(d[wide], patch, cv2.TM_CCOEFF_NORMED).max() > .67
+                        and abs(soft(raw[wide]) - soft(guide[wide])).mean() < 26):
+                    good += 1
+                    break
+    return total >= 4 and good >= .75 * total
+
+
+def audit_print(source, guide, output, letters, prints=None):
+    """Read-only final inspection. Never trust the compositor's edit or keep masks.
+
+    A removed caption makes the source look more detailed than the art behind it.
+    prints() loads the raw registered editions, to tell real art from a washed-out fill.
+    """
+    issues = displaced_annotations(source, guide, output)
+    warnings = []
+    for x, y, w, h, pixels in texture_losses(source, guide, output, letters):
+        item = dict(checks=['lost background detail'], box=[x, y, x+w, y+h], pixels=pixels)
+        if prints is not None and confirmed_print(guide, output, item['box'], prints()):
+            continue
+        (issues if pixels >= 1200*(len(source)/2100)**2 else warnings).append(item)
+    return issues, warnings

@@ -1429,7 +1429,7 @@ def _extend_screen_support(src, ring, labels, parts, anchor, fitted):
     return agrees[labels]
 
 
-def phase_screens(tg, eg, target, avoid, blank=False):
+def phase_screens(tg, eg, target, avoid, blank=False, *, radius=56):
     """Fit a local dot cell and tonal gradient. For blank paper, use English tone only in the ring."""
     dbg = os.environ.get("MT_LOCKDBG")
     out = tg.copy()
@@ -1439,7 +1439,7 @@ def phase_screens(tg, eg, target, avoid, blank=False):
     for c, (x, y, w, h, _) in enumerate(stats[1:], 1):
         if w > 384 or h > 384:
             continue
-        pad = 64
+        pad = radius + 8
         y0, x0 = max(0, y-pad), max(0, x-pad)
         sl = np.s_[y0:y+h+pad, x0:x+w+pad]
         wanted = target[sl] & (groups[sl] == c)
@@ -1452,7 +1452,7 @@ def phase_screens(tg, eg, target, avoid, blank=False):
         clean = cv2.erode((~avoid[sl]).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
         # Both editions must show a plausible midtone. Keep the far side of nearby rock or
         # ink edges out of the calibration ring and let the English guide locate the edges.
-        ring = clean & (gap <= 56) & (srcl > 100) & (srcl < 245) & (en > 100) & (en < 250)
+        ring = clean & (gap <= radius) & (srcl > 100) & (srcl < 245) & (en > 100) & (en < 250)
         ring &= np.abs(cv2.Laplacian(srcl, cv2.CV_32F)) < 4
         if ring.sum() < 1500:
             if dbg:
@@ -1526,7 +1526,10 @@ def fill_patches(th, tg, eg, hole, forbid, lat=None, allow=None, occluded=None):
     bad = forbid | hole
     if allow is not None:
         bad = bad | ~allow
-    bad = bad.astype(np.float32)
+    # Donor exclusions never change while the hole is filled. Calculate
+    # admissible top-left corners once, before either template search.
+    blocked = cv2.dilate(bad.astype(np.uint8), np.ones((SY_PATCH, SY_PATCH), np.uint8),
+                         anchor=(0, 0)) != 0
     om = lattice_offsets(np.asarray(lat[0]), np.asarray(lat[1]), SY_SEARCH + SY_PATCH, SY_LOCK_TOL) \
         if lat is not None else None
     known = ~hole if occluded is None else ~(hole | occluded)
@@ -1544,19 +1547,19 @@ def fill_patches(th, tg, eg, hole, forbid, lat=None, allow=None, occluded=None):
                     continue
                 sy0, sy1 = max(0, by - R), min(H, by + P + R)
                 sx0, sx1 = max(0, bx - R), min(W, bx + P + R)
+                eligible = ~blocked[sy0:sy1-P+1, sx0:sx1-P+1]
+                if om is not None:
+                    oy0, ox0 = sy0 - by + R + P, sx0 - bx + R + P
+                    eligible &= om[oy0:oy0 + eligible.shape[0], ox0:ox0 + eligible.shape[1]]
+                if not eligible.any():
+                    continue
                 kn = known[win].astype(np.float32)
                 ho = hole[win].astype(np.float32)
                 cost = np.zeros((sy1 - sy0 - P + 1, sx1 - sx0 - P + 1), np.float32)
                 if kn.sum() >= 8:
                     cost += cv2.matchTemplate(tk[sy0:sy1, sx0:sx1], cur[win], cv2.TM_SQDIFF, mask=kn) / kn.sum()
                 cost += SY_GUIDE * cv2.matchTemplate(tl[sy0:sy1, sx0:sx1], gl[win], cv2.TM_SQDIFF, mask=ho) / max(ho.sum(), 1)
-                # candidates touching any lettering or hole are not clean source print
-                bsum = cv2.boxFilter(bad[sy0:sy1, sx0:sx1], -1, (P, P), normalize=False, anchor=(0, 0))
-                cost[bsum[:cost.shape[0], :cost.shape[1]] > 0] = np.inf
-                if om is not None:
-                    # candidate (cy, cx) sits at offset (sy0 + cy - by, sx0 + cx - bx) from the square
-                    oy0, ox0 = sy0 - by + R + P, sx0 - bx + R + P
-                    cost[~om[oy0:oy0 + cost.shape[0], ox0:ox0 + cost.shape[1]]] = np.inf
+                cost[~eligible] = np.inf
                 if not np.isfinite(cost).any():
                     continue
                 cy, cx = np.unravel_index(int(np.argmin(cost)), cost.shape)
@@ -3419,8 +3422,28 @@ def restyle_screen_text(out, tg, eg, en_c, hole, flat_letter, glow, screen, near
 
 # Words a Latin source edition may print alone outside a bubble that are dialogue, not a sound effect
 _COMMON = set("""NAO NÃO SIM O A OS AS E É UM UMA QUE EU ELE ELA ELES NOS NÓS VOCE VOCÊ TU DE DO DA EM NO NA
-OI AH OH EH HEIN QUÊ QUE O QUÊ POR PORQUE COMO ONDE QUEM QUANDO ISSO ISTO AQUI ALI LÁ JÁ MAS SE LOKI
+OI AH OH EH HEIN QUÊ QUE O QUÊ POR PORQUE COMO ONDE QUEM QUANDO ISSO ISTO AQUI ALI LÁ JÁ MAS SE AGORA LOKI
 LE LA LES DU DES ET EST OUI NON QUOI EL LOS LAS SÍ NO QUÉ Y YA""".split())
+
+# A source label that has a different English line at the same spot is usually a
+# translated shout or narration when the English side uses ordinary sentence
+# vocabulary. Effect words such as CLANG, FWOOH and CHING remain eligible for
+# the retained-effect path.
+_COMMON_EN_DIALOGUE = set("""A AN AND ARE BE BEEN BUT CAN CANNOT COULD DID DO DOES
+DON'T FOR GET GOT HAVE HE HER HIM HIS I I'LL I'M I'VE IF IN IS IT JUST LET ME MY
+NO NOT OF OH ON ONLY OR OUR OUT PLEASE SO THAT THE THEIR THEM THERE THESE THINK
+THIS TO TOO UP US WAS WE WERE WHAT WHEN WHERE WHICH WHO WHY WILL WITH YOU YOUR
+MOVE STAY STOP WAIT KNOW NEED MUST SHOULD MASTER NOW SORRY THANKS PLEASE""".split())
+
+
+def _likely_english_dialogue(text):
+    """Whether an aligned English OCR line supplies sentence evidence."""
+    if _kana_misread(text):
+        return False
+    words = re.findall(r"[A-Z]+(?:['’][A-Z]+)?", text.upper())
+    if len(words) >= 2 and not _repeated_sfx(text) and " " in _label_tok(text):
+        return True
+    return bool(words) and words[0] in _COMMON_EN_DIALOGUE
 
 
 def keep_source_sfx(title=None, lang=None):
@@ -3648,8 +3671,9 @@ def _en_lone(en_words):
                       and 0.5 * w["h"] < abs((o["y"] + o["h"] / 2) - (w["y"] + w["h"] / 2)) < 2.6 * w["h"]
                       and min(o["x"] + o["w"], w["x"] + w["w"]) - max(o["x"], w["x"]) > 0.3 * min(o["w"], w["w"])
                       for o in ws)
-        if tok and " " not in tok and len(tok) >= 3 and tok.upper() not in _COMMON and not stacked \
-                and not re.search(r"[.,?;:-]\s*$", w["text"]):
+        if (tok and " " not in tok and len(tok) >= 3 and not stacked
+                and tok.upper() not in _COMMON | _COMMON_EN_DIALOGUE
+                and not re.search(r"\d|[.,?;:-]\s*$", w["text"])):
             out.append(w)
     return out
 
@@ -3834,7 +3858,7 @@ def _overlapping_speech(lines, flags, boxes, para, matched, surround):
             continue
         # A lone sound (THUD!, COUGH, SIGH...) is still a label. Short replies
         # can be a complete balloon even with only an exclamation mark.
-        reply = tokens[0] in {"HEY", "WAIT", "YES", "STOP", "WHAT", "WHY", "RIGHT", "OKAY"}
+        reply = tokens[0] in {"HEY", "WAIT", "YES", "STOP", "WHAT", "WHY", "RIGHT", "OKAY", "SORRY", "THANKS"}
         if len(tokens) == 1 and not reply and not re.search(r"[?,]|(?<!\.)\.\s*$", text):
             continue
         spoken.append((x, y, w, h, tokens, reply))
@@ -3947,6 +3971,104 @@ def _translated_speech(lines, flags, paper_labels, english, labels, shapes):
     return translated
 
 
+# Short eating sounds often straddle a balloon rim. Require the matching
+# English sound nearby, since a dictionary hit alone is not ownership.
+_PT_SOUNDS = {"nhac": {"nom", "chomp", "munch"}, "glup": {"ulp", "gulp", "glug"},
+              "gole": {"gulp", "glug"}, "croc": {"crunch", "crack"},
+              "paf": {"pat", "pow", "wham"}, "vup": {"fwp", "swish", "whoosh"}}
+
+
+def paired_sounds(lines, boxes):
+    for line in lines or ():
+        token = norm_text(line["text"])
+        if token not in _PT_SOUNDS or not line["text"].isupper() or line["text"].endswith(("?", ".")):
+            continue
+        w, h = line["w"], line["h"]
+        cx, cy = line["x"]+w/2, line["y"]+h/2
+        for x, y, a, b, label in boxes or ():
+            if (norm_text(label) in _PT_SOUNDS[token] and not label.endswith("?")
+                    and .25*h < b < 1.6*h and abs(cx-x) < .9*max(w,a) and abs(cy-y) < 2.15*h):
+                yield line, (x, y, a, b, label)
+
+
+def restore_sound_rims(out, source, guide, lines, boxes):
+    """Keep the balloon perimeter around a repeated translated sound.
+
+    English may put the second occurrence on a different side of the
+    balloon. Preserve the central reply, including its first and last glyph.
+    """
+    pairs = list(paired_sounds(lines, boxes))
+    count = 0
+    for line, (_, _, _, _, label) in pairs:
+        h, w = line['h'], line['w']
+        cx, cy = line['x']+w/2, line['y']+h/2
+        if not any(norm_text(other[4]) == norm_text(label) and
+                   h < np.hypot(other[0]-cx, other[1]-cy) < 5*h for other in boxes):
+            continue
+        for x, y, a, b, reply in boxes:
+            if not (re.fullmatch(r"[A-Z]{3,9}[.!]", reply) and .5*h < b < 1.6*h
+                    and .65*a < abs(x-cx) < 1.25*a and abs(y-cy) < 2*h):
+                continue
+            if not any(abs(t['x']+t['w']/2-x) < .2*a and abs(t['y']+t['h']/2-y) < .6*b
+                       and len(norm_text(t['text'])) >= 3 and norm_text(t['text']) != norm_text(line['text'])
+                       for t in lines):
+                continue
+            # A single reply only. A neighbouring line or second balloon
+            # in the restoration area makes ownership ambiguous.
+            left, right = max(0, round(cx-w)), round(cx+w)
+            top, bottom = max(0, round(cy-2.5*h)), round(cy+2.7*h)
+            if any(left < u < right and top < v < bottom and
+                   norm_text(t) not in norm_text(reply+label) and
+                   not any(norm_text(name) == norm_text(label) and abs(u-p) < .3*width
+                           and abs(v-q) < .4*height for p,q,width,height,name in boxes)
+                   for u,v,_,_,t in boxes):
+                continue
+            sl = np.s_[top:bottom,left:right]
+            yy, xx = np.ogrid[top:top+len(out[sl]),left:left+out[sl].shape[1]]
+            inside = (np.abs(xx-x) <= .55*a) & (np.abs(yy-y) <= .66*b)
+            # Never restore a source word or its trailing dots inside the
+            # translated balloon. Only touch the rim on the label side.
+            rim = (np.abs(xx-x) > .58*a) | (np.abs(yy-y) > 1.15*b)
+            rim &= (np.abs(xx-x) > .42*a) | ((np.abs(xx-x) > .31*a) & (yy > y+1.15*b))
+            out[sl][rim] = source[sl][rim]
+            # A retained label's margin can suppress one edge of the reply.
+            paper = (source[sl][...,0] > 225) & inside
+            ink = (guide[sl][...,0] < 165) & (out[sl][...,0] > 175) & paper
+            repair = (cv2.dilate(ink.astype(np.uint8), np.ones((3,3),np.uint8)) > 0) & paper
+            out[sl][repair] = guide[sl][repair]
+            count += 1
+            break
+    return count
+
+
+def caption_consensus(lines, flags, paragraphs):
+    """Reject a fused single-word effect read outvoted by co-located prose."""
+    candidates = [(ln, effect, para) for ln, (effect, _), para in zip(lines, flags, paragraphs)]
+    for i, (line, effect, _) in enumerate(candidates):
+        token = line["tok"]
+        if (not effect or line["multi"] or len(token) < 5 or _only_name(token)
+                or _repeated_sfx(token) or abs(line["angle"]) > 12):
+            continue
+        x, y = line["rect"][0]
+        votes = {}
+        competing = 0
+        for other, is_effect, para in candidates:
+            u, v = other["rect"][0]
+            if (abs(u-x) > .12 * line["w"] or abs(v-y) > .15 * line["h"]
+                    or abs(line["angle"] - other["angle"]) > 6
+                    or not .8 * line["w"] <= other["w"] <= 1.2 * line["w"]
+                    or not .8 * line["h"] <= other["h"] <= 1.2 * line["h"]):
+                continue
+            if is_effect:
+                competing += 1
+            elif para and other["multi"] and not _repeated_sfx(other["text"]):
+                phrase = other["tok"].upper()
+                if _same_word(token, phrase):
+                    votes.setdefault(phrase, set()).add((other["x"], other["y"], other["w"], other["h"]))
+        if any(len(boxes) >= 2 and len(boxes) > competing for boxes in votes.values()):
+            yield i
+
+
 def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, kana_boxes=(),
              en_boxes=None, en_src=None, want_speech=False, want_source_balloon=False,
              want_repeated_labels=False, want_caption=False, want_paired=False):
@@ -3999,7 +4121,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, k
     for b in src_words:
         tok = re.sub(r"[^A-Za-zÀ-ÿ ]", "", b["text"]).strip()
         rect = ((b["x"] + b["w"] / 2, b["y"] + b["h"] / 2), (b["w"], b["h"]), float(np.degrees(b.get("r", 0))))
-        lines.append(dict(rect=rect, tok=tok, text=b["text"], multi=len(tok.split()) > 1, x=b["x"], y=b["y"], w=b["w"], h=b["h"],
+        lines.append(dict(rect=rect, angle=rect[2], tok=tok, text=b["text"], multi=len(tok.split()) > 1, x=b["x"], y=b["y"], w=b["w"], h=b["h"],
                           # a sentence's punctuation ("MIMOSA."): dialogue, whatever its size
                           # (and a question or a quote anywhere: "HÃ...?!!", an attack's name
                           # called out in quotes, "ESCUDO"; no effect asks or quotes)
@@ -4323,12 +4445,12 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, k
         cx, cy = ln["rect"][0]
         hl = min(ln["w"], ln["h"])
         for ex, ey, eh, et in en_lines or ():
-            if np.hypot(ex-cx, ey-cy) > 5.0 * max(hl, eh):
+            if np.hypot(ex-cx, ey-cy) > 4.5 * min(hl, eh):
                 continue
             target_token = norm_text(et)
             if target_token and (target_token == source_token or _same_word(target_token, source_token)):
                 continue
-            if len(et.split()) >= 2 or re.search(r"[.!?…]", et) or len(et) >= 3:
+            if _likely_english_dialogue(et):
                 flags[i] = (False, flags[i][1])
                 break
     # a cry cut off by a dash on the art, out of any bubble or sentence and spelt as a cry ("VAH-" and
@@ -4492,8 +4614,58 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, k
     translated = _translated_speech(lines, flags, paper_labels, en_lines, plab, pst)
     translated |= _overlapping_speech(lines, flags, en_boxes, para, matched, surround)
     translated |= _prose_fragments(lines, flags, para)
+    # Short connectives often end a translated caption several lines
+    # below the shorter English text. Use the source paragraph itself.
+    translated.update(i for i, ln in enumerate(lines)
+                      if para[i] and ln["tok"].upper() in _COMMON
+                      and len(ln["tok"]) >= 3 and min(ln["w"], ln["h"]) <= tall)
+
+    # A stylized Portuguese shout can look like a standalone SFX to the source
+    # classifier. When the aligned English edition puts ordinary sentence text
+    # at the same location, classify the source line as dialogue before the
+    # retained-effect masks are built. This catches reflowed lines such as
+    # ``PENSE...!!``/``THINK!`` and ``MEXA-SE!!``/``MOVE!!`` while leaving
+    # genuine labels such as CLANG/FWOOH untouched.
+    for i, ln in enumerate(lines):
+        if not flags[i][0] or i in translated or not en_lines:
+            continue
+        cx, cy = ln["rect"][0]
+        source_token = norm_text(ln["text"])
+        height = min(ln["w"], ln["h"])
+        # A large effect can lie within several line heights of an unrelated
+        # speech bubble. Require actual overlap unless the source itself has
+        # dialogue punctuation, a common connective or multiple words.
+        prose_hint = (ln["tok"].upper() in _COMMON or ln["multi"] or
+                      bool(re.search(r"[!?…-]|\.{2,}", ln["text"])))
+        candidates = []
+        for ex, ey, ew, eh, et in en_boxes or ():
+            if not prose_hint and (abs(ex-cx) >= .42*(ln["w"] + ew)
+                                   or abs(ey-cy) >= .42*(ln["h"] + eh)):
+                continue
+            if np.hypot(ex - cx, ey - cy) > 4.5 * min(height, eh):
+                continue
+            target = norm_text(et)
+            if not target or target == source_token or _same_word(target, source_token):
+                continue
+            if _likely_english_dialogue(et):
+                candidates.append((np.hypot(ex - cx, ey - cy), eh, et))
+        if candidates:
+            translated.add(i)
+            if os.environ.get("MT_DBG"):
+                print("aligned dialogue:", repr(ln["text"]), "->", repr(min(candidates)[2]), flush=True)
     translated.update(i for i, ln in enumerate(lines) if flags[i][0]
                       and _ordinary_print(ln, H, en_boxes))
+    # An apology or other one-word reply can occupy two lines in the
+    # translation. Include the short line directly above the phrase, even
+    # if OCR read its final capital I as a lower-case l.
+    for ex, ey, ew, eh, reply in en_boxes or ():
+        if norm_text(reply) not in {"sorry", "thanks", "please"}:
+            continue
+        for i, ln in enumerate(lines):
+            cx, cy = ln["rect"][0]
+            if (abs(cx-ex) < .55*(ew+ln["w"]) and abs(cy-ey) < 1.4*eh
+                    and .55*eh < ln["h"] < 1.6*eh and len(ln["tok"]) >= 2):
+                translated.add(i)
     for i in translated:
         flags[i] = (False, flags[i][1])
         dialogue[i] = True
@@ -4675,6 +4847,33 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, k
                     and abs(ln["x"] - other["x"]) < 0.6 * ln["h"]):
                 flags[i] = (False, flags[i][1])
                 break
+    # Independent tile crops can fuse a whole phrase into one invented
+    # sound. Keep explicitly paired and repeated displays authoritative.
+    for i in caption_consensus(lines, flags, para):
+        if i not in matched:
+            flags[i] = (False, flags[i][1])
+    confirmed_displays = []
+    # Repeated, oversized display lettering is sometimes split into
+    # inconsistent single-word reads by adjacent tiles. Require an English
+    # pair with the same repeated sound at both ends of this exact span.
+    for ln in lines:
+        if not _repeated_sfx(ln["text"]) or ln["h"] < .025*H or ln["w"] < 3*ln["h"]:
+            continue
+        x, y = ln["rect"][0]
+        w, h = ln["w"], ln["h"]
+        sides = [set(), set()]
+        for u, v, a, b, t in en_boxes or ():
+            if .15*w < abs(u-x) < .65*w and abs(v-y) < 1.2*h and _pt_label(t) and not _likely_english_dialogue(t):
+                sides[int(u>x)].add(norm_text(t))
+        if not sides[0].intersection(sides[1]):
+            continue
+        for i, other in enumerate(lines):
+            u, v = other["rect"][0]
+            if (abs(u-x)+other["w"]/2 < .57*w and abs(v-y) < .35*h and
+                    .65*h < other["h"] < 1.4*h and not other["stop"]
+                    and (not other["multi"] or _repeated_sfx(other["text"]))):
+                flags[i] = (True, max(4, flags[i][1]))
+                confirmed_displays.append(other)
     for ln, p, (sfx, g) in zip(lines, para, flags):
         # dialogue only claims its own box (a small margin): an effect drawn right beside a
         # paragraph keeps its full margin
@@ -4691,7 +4890,25 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, k
             cv2.fillPoly(caption, [poly], 1)
         if sfx:
             cv2.fillPoly(core, [cv2.boxPoints(ln["rect"]).astype(np.int32)], 1)
+            # A horizontal extension cannot replace the original tilted box.
+            original = ((ln["x"]+ln["w"]/2, ln["y"]+ln["h"]/2), (ln["w"],ln["h"]), ln["angle"])
+            if original != ln["rect"]:
+                for dst in (keep, core):
+                    cv2.fillPoly(dst, [cv2.boxPoints(original).astype(np.int32)], 1)
             repeated_labels.update(ln["repeats"])
+    for line in confirmed_displays:
+        rect = ((line["x"]+line["w"]/2, line["y"]+line["h"]/2), (line["w"],line["h"]), line["angle"])
+        poly = cv2.boxPoints(rect).astype(np.int32)
+        for dst in (keep, core):
+            cv2.fillPoly(dst, [poly], 1)
+        cv2.fillPoly(text, [poly], 0)
+    for line, _ in paired_sounds(src_words, en_boxes):
+        w, h = line["w"], line["h"]
+        rect = ((line["x"]+w/2, line["y"]+h/2), (w+6, h+6), float(np.degrees(line.get("r", 0))))
+        poly = cv2.boxPoints(rect).astype(np.int32)
+        cv2.fillPoly(core, [poly], 1)
+        cv2.fillPoly(keep, [poly], 1)
+        cv2.fillPoly(text, [poly], 0)
     speech &= 1 - keep
     text |= speech
     return result()
@@ -4711,7 +4928,7 @@ def _text_model(name="mangajanai"):
         import torch
     except ImportError:
         return None
-    return SuperRes(path, cpu=True)
+    return SuperRes(path)
 
 
 def _sample_print(en, Wf, shifts, x, y, w, h, name):
@@ -4802,7 +5019,14 @@ def render_letter_edges(guide, raw, paste, rects, scale, en, Wf, shifts):
             continue
         sample = None
         if en is not None and os.environ.get("MT_SMALL_PRINT", "1") != "0":
-            sample = _sample_print(en, Wf, shifts, x, y, w, h, "animevideov3")
+            # Anime upscalers turn stipple behind an effect into a grey blob.
+            # Use the crop model only when the pixels outside the confirmed
+            # glyphs are genuinely flat, such as a speech balloon. Text over
+            # screentone keeps the aligned native English pixels instead.
+            context = raw[sl][~use]
+            flat = float(np.mean((context > 225) | (context < 40))) if context.size else 0.0
+            if flat >= SR_FLAT:
+                sample = _sample_print(en, Wf, shifts, x, y, w, h, "animevideov3")
         if sample is None:
             smooth = original
         else:
@@ -4823,6 +5047,143 @@ def render_letter_edges(guide, raw, paste, rects, scale, en, Wf, shifts):
         guide[sl][take] = smooth[take, None]
         owned[sl][take] = True
     return owned
+
+
+def clipped_notice(source, en, affine, words, source_words):
+    """Fit a clipped stack of small print between corresponding vertical rules."""
+    if not source_words or not words or abs(affine[1, 0]) > .003:
+        return None
+    H, W = source.shape
+    rows = en_src_boxes([words], [affine])
+    small = [(x,y,w,h) for x,y,w,h,t in rows if len(norm_text(t)) >= 5
+             and w < .006*H*len(norm_text(t)) and abs(y) < .04*H]
+    for cx, cy, width, height in small:
+        if cy >= .35*height or cy < -height or not .007*H < height < .018*H:
+            continue
+        group = [(x,y,w,h) for x,y,w,h in small if abs(x-cx) < 1.25*width]
+        if len({round(y/height) for _,y,_,_ in group}) < 3:
+            continue
+        reach = round(max(y+.5*h for x,y,w,h in group) + height*2.5)
+        if reach < 4*height:
+            continue
+        columns = np.flatnonzero((source[:reach] < 140).mean(axis=0) > .77)
+        left = columns[columns < cx-.52*width]
+        right = columns[columns > cx+.52*width]
+        if not len(left) or not len(right):
+            continue
+        x0, x1 = int(left[-1])+3, int(right[0])-3
+        if not 1.2*width < x1-x0 < 2.7*width:
+            continue
+        if len({norm_text(b['text']) for b in source_words if x0 <= b['x'] <= x1
+                and b['y'] < reach and len(norm_text(b['text'])) >= 5}) < 3:
+            continue
+        u, v = [round(affine[0,0]*x + affine[0,2]) for x in (x0,x1)]
+        bottom = round(affine[1,1]*reach+affine[1,2])
+        if u < 5 or v+5 >= en.shape[1] or bottom >= len(en):
+            continue
+        g = en[:bottom,:,0]
+        if any((g[:,a-3:a+4] < 160).mean(axis=0).max() < .75 for a in (u,v)):
+            continue
+        # Start just below the printed top rule and finish on shared
+        # white paper, so neither cuts a line of type or touches the frame.
+        start = np.flatnonzero((g[:round(affine[1,2]),u:v] < 160).mean(axis=1) > .8)
+        if not len(start):
+            continue
+        top = int(start[-1])+2
+        for end in range(round(reach-1.9*height), reach):
+            last = round(affine[1,1]*end+affine[1,2])
+            if last >= bottom or not affine[1,1] < (last-top)/end < 1.2*affine[1,1]:
+                continue
+            if (source[end-1:end+1,x0:x1] < 180).mean() < .015 and (g[last-1:last+1,u:v] < 180).mean() < .015:
+                return (x0, x1, end), (u, v, top, last)
+    return None
+
+
+def repeat_notice(en, bounds, words, editions, size):
+    """Find a larger printing of the same notice using text anchors and pixel agreement."""
+    u, r, top, last = bounds
+    def center(b):
+        return b["x"]+b["w"]/2, b["y"]+b["h"]/2
+    def anchors(rows):
+        return {norm_text(b["text"]): b for b in rows if len(norm_text(b["text"])) >= 5}
+
+    local = anchors(b for b in words if u <= center(b)[0] < r and top <= center(b)[1] < last)
+    low = en[top:last, u:r, 0]
+    h, w = low.shape
+    for path, rows in editions:
+        other = anchors(rows)
+        keys = sorted(local.keys() & other.keys())
+        if len(keys) < 3:
+            continue
+        xy = np.float32([center(local[t]) for t in keys]) - [u, top]
+        ref = np.float32([center(other[t]) for t in keys])
+        scale = np.median([other[t]["w"]/local[t]["w"] for t in keys])
+        if not 1.45 <= scale <= 4 or np.ptp(xy[:, 1]) < .35*h:
+            continue
+        origin = np.median(ref-scale*xy, axis=0)
+        if np.max(np.abs(ref-scale*xy-origin)) > .08*scale*h:
+            continue
+        gray = read(path)[:, :, 0].copy()
+        warp = np.float32([[scale, 0, origin[0]], [0, scale, origin[1]]])
+        try:
+            score, warp = cv2.findTransformECC(low.copy(), gray, warp, cv2.MOTION_AFFINE,
+                                               (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 40, 1e-5),
+                                               None, 3)
+        except cv2.error:
+            continue
+        if score < .88 or np.max(np.abs(warp[:, :2]/scale - np.eye(2))) > .09:
+            continue
+        corners = np.float32([[0,0],[w,0],[0,h],[w,h]]) @ warp[:, :2].T + warp[:, 2]
+        if (corners < 1).any() or (corners >= np.array(gray.shape[::-1])-1).any():
+            continue
+        # Check individual blocks, especially fine print below the header.
+        mat = warp.copy()
+        mat[:, :2] *= np.float32([w/size[0], h/size[1]])
+        mat[:, 2] += (mat[:, :2].sum(1)-warp[:, :2].sum(1))*.5
+        high = cv2.warpAffine(gray, mat, size, flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP)
+        small = cv2.resize(high, (w,h), interpolation=cv2.INTER_AREA)
+        a, b = [cv2.GaussianBlur(z, (3,3), .65) for z in (low, small)]
+        checks = []
+        for yy in np.array_split(np.arange(h), 3):
+            for xx in np.array_split(np.arange(w), 2):
+                sl = np.ix_(yy, xx)
+                if a[sl].std() > 15 or b[sl].std() > 15:
+                    checks.append(cv2.matchTemplate(a[sl], b[sl], cv2.TM_CCOEFF_NORMED)[0,0])
+        if len(checks) >= 4 and min(checks) >= .94:
+            # Use the larger independent OCR reading only when the same
+            # row occupies the same position and has matching dimensions.
+            readings = {}
+            for b in words:
+                xy = np.array(center(b)) - [u, top]
+                if not (0 <= xy[0] < w and 0 <= xy[1] < h):
+                    continue
+                pos = warp[:, :2] @ xy + warp[:, 2]
+                matches = {p['text'] for p in rows
+                           if np.linalg.norm(pos-center(p)) < .4*scale*b['h']
+                           and .85*scale*b['w'] < p['w'] < 1.15*scale*b['w']
+                           and .72*scale*b['h'] < p['h'] < 1.28*scale*b['h']
+                           and norm_text(p['text'])[:4] == norm_text(b['text'])[:4]}
+                if len(matches) == 1:
+                    readings[id(b)] = matches.pop()
+            return cv2.cvtColor(high, cv2.COLOR_GRAY2BGR), readings
+    return None
+
+
+def document_labels(words, affine, shape):
+    """Narrow lines in a dense group of diagram labels, in output coordinates."""
+    rows = [(w, b) for w, b in zip(words, en_src_boxes([words], [affine]))
+            if len(norm_text(b[4])) >= 4 and b[2] < .006 * shape[0] * len(norm_text(b[4]))]
+    if len({norm_text(b[4]) for w, b in rows}) < 3:
+        return None
+    mask = np.zeros(shape, np.uint8)
+    for word, (x, y, w, h, text) in zip(words, en_src_boxes([words], [affine])):
+        if len(norm_text(text)) < 4 or w > .009 * shape[0] * len(norm_text(text)):
+            continue
+        if not any(abs(x-u) < .6*(w+a) and abs(y-v) < 4*max(b,h) for _,(u,v,a,b,_) in rows):
+            continue
+        rect = ((x, y), (w + .5*h, 1.5*h), float(np.degrees(word.get("r", 0))))
+        cv2.fillConvexPoly(mask, cv2.boxPoints(rect).astype(np.int32), 1)
+    return mask > 0
 
 
 def angled_lettering(en_words, Wf, src_words, shape):
@@ -4908,7 +5269,7 @@ def extend_cut_lines(guide, valid, region):
 
 
 def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeated_labels=(), page=None,
-                  paired=(), displaced=None):
+                  paired=(), displaced=None, label_only=None):
     """keep plus the English page's own small sound-effect labels next to a kept effect: the
     English edition leaves the Japanese effect in the art and letters its translation beside it,
     which would print the effect twice. en_words: Lens lines in EN px; Wf maps source px to EN px.
@@ -5042,6 +5403,7 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
                 print("para over kept", [w["text"] for w in ws_])
             continue
         en_para |= m_
+    drawn_out = set()
     for w in en_words:
         tok = _label_tok(w["text"])
         cx, cy = inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])
@@ -5079,8 +5441,19 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
                         for b in (src_words or []))
             if held or piece:
                 stop = None
+        # Drawn-out labels with an ellipsis can sit above a much larger
+        # tilted redraw. Keep punctuation on ordinary spoken words.
+        if (stop and w["text"].endswith("...") and re.search(r"([A-Z])\1", tok)
+                and not _likely_english_dialogue(w["text"]) and any(
+                    abs(b.get("r", 0)) > .25 and b["h"] > 2*w["h"]*sc
+                    and abs(b["x"] + b["w"]/2-cx) < b["w"]/2
+                    and abs(b["y"] + b["h"]/2-cy) < 1.6*b["h"]
+                    and keep[int(b["y"]+b["h"]/2), int(b["x"]+b["w"]/2)]
+                    for b in src_words or () if 0 <= b["x"] + b["w"]/2 < W and 0 <= b["y"] + b["h"]/2 < H)):
+            drawn_out.add(id(w))
+            stop = None
         if id(w) not in source_owner and not forced and \
-                (not tok or (" " in tok and not label_ish(w)) or tok.upper() in _COMMON or stop):
+                (not tok or (" " in tok and not label_ish(w)) or tok.upper() in _COMMON | _COMMON_EN_DIALOGUE or stop):
             if tok:  # English dialogue: whatever touches it is pasted as usual
                 dia.append(w)
                 cv2.fillPoly(en_text, [cv2.boxPoints(((cx, cy), (w["w"] * sc, w["h"] * sc),
@@ -5129,8 +5502,11 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
     if not cands:
         return keep, en_text > 0, erase > 0, en_para > 0, erased_words
     n, lab = cv2.connectedComponents(keep.astype(np.uint8))
-    d = np.array([[cv2.distanceTransform((lab != c).astype(np.uint8), cv2.DIST_L2, 5)[int(cy), int(cx)]
-                   for c in range(1, n)] for cx, cy, _ in cands]).reshape(len(cands), n - 1)
+    # Each component's distance map serves every label on the page.
+    xs, ys = np.asarray([(int(x), int(y)) for x, y, _ in cands]).T
+    d = np.empty((len(cands), n - 1), np.float32)
+    for c in range(1, n):
+        d[:, c-1] = cv2.distanceTransform((lab != c).astype(np.uint8), cv2.DIST_L2, 5)[ys, xs]
     take = set()
     # right next to an effect (labels measured 0-69 px from theirs)
     for i, (cx, cy, ws) in enumerate(cands):
@@ -5233,6 +5609,8 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
         ring &= ~(lab_ > 0) & ~talk_ & ~(en_para > 0)
         out[ring] = 1
         en_para |= lab_
+        if label_only is not None:
+            label_only.update(id(w) for w in ws)
         if os.environ.get("MT_DBG"):
             print("label only", repr(ws[0]["text"]), int(cx), int(cy), "ring", int(ring.sum()))
     def relocated_line(b):
@@ -5267,8 +5645,17 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
         # A matching line identifies the source text under the label as already translated
         # ("GONG" lands on the Portuguese credit by the kept "BLOM").
         nearest = int(d[i].argmin())
-        relocated = (d[i, nearest] < reach and nearest + 1 in lettered_components
-                     and any(relocated_line(b) for b in on))
+        # A repetition over a caption is still a label when two other
+        # distinct occurrences of that sound have also been paired.
+        repeats = []
+        for j in sorted(take):
+            u, v, group = cands[j]
+            if (_label_tok(group[0]["text"]) == _label_tok(ws[0]["text"])
+                    and all(np.hypot(u-a, v-b) > ws[0]["h"] * sc for a, b in repeats)):
+                repeats.append((u, v))
+        relocated = (len(repeats) >= 3 or any(id(w) in drawn_out for w in ws) or
+                     (d[i, nearest] < reach and nearest + 1 in lettered_components
+                      and any(relocated_line(b) for b in on)))
         # A name in a dialogue balloon can be spelled identically in both
         # editions. Its punctuation belongs to the English speaker.
         if not relocated and any(norm_text(b["text"]) == norm_text(w["text"])
@@ -5307,7 +5694,10 @@ def en_sfx_labels(keep, text, en_words, Wf, core=None, src_words=None, *, repeat
             # a label lettered over the source's own dialogue (a credit line): the source text
             # there still goes, so the label's ink is erased from the English guide instead
             if text[int(cy), int(cx)]:
-                cv2.fillPoly(displaced if relocated and displaced is not None else erase, box, 1)
+                if len(repeats) >= 3 and displaced is not None:
+                    cv2.fillPoly(displaced, box, 2)
+                else:
+                    cv2.fillPoly(displaced if relocated and displaced is not None else erase, box, 1)
             else:
                 cv2.fillPoly(out, box, 1)
             erased_words.add(id(w))
@@ -5685,7 +6075,171 @@ def _drawn_labels(words):
                 yield w
 
 
-def unread_sfx(mask, th, en, Wf, en_words, text, source_balloon):
+def crossing_strokes(guide, displaced, caption, english_text, core):
+    """Isolate donor strokes beside a repeated effect crossing a reflowed caption.
+
+    Keep large connected line art, other words and non-white backgrounds.
+    Removing the strokes before blending prevents the inpainter from
+    smearing a severed kana across the space vacated by the caption.
+    """
+    seed = (displaced == 2) & caption
+    if not seed.any():
+        return None
+    span = max(8, round(.03 * len(guide)))
+    near = cv2.distanceTransform((~seed).astype(np.uint8), cv2.DIST_L2, 5) < span
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((guide < 155).astype(np.uint8))
+    hit = np.bincount(labels[near & caption], minlength=n)
+    prose = np.bincount(labels[english_text], minlength=n)
+    take = ((hit > 15) & (prose == 0) & (stats[:, 2] < 1.5*span) & (stats[:, 3] < 1.5*span))
+    take[0] = False
+    strokes = cv2.dilate(take[labels].astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    paper = cv2.blur((guide > 235).astype(np.float32), (span, span)) > .57
+    return strokes & paper & ~english_text & ~core
+
+
+def repeated_redraws(words, affine, source, guide, text):
+    """Locate repeated donor labels beside redrawn ink the source OCR missed.
+
+    Require independent local ink evidence at each occurrence. Ignore duplicate
+    OCR tiles, preserve nearby sentences and never claim other panels by name.
+    """
+    groups = {}
+    boxes = en_src_boxes([words], [affine])
+    for word, (x, y, w, h, label) in zip(words, boxes):
+        token = norm_text(label)
+        if (not re.fullmatch(r"[A-Z]{3,8}[.!]*", label) or _likely_english_dialogue(label)
+                or token.upper() in _COMMON or not 0 <= x < text.shape[1] or not 0 <= y < len(text)):
+            continue
+        rows = groups.setdefault(token, [])
+        if not any(np.hypot(x-u,y-v) < max(h,b) for u,v,a,b in rows):
+            rows.append((x,y,w,h))
+    mask = np.zeros_like(text)
+    erased = set()
+    for token, rows in groups.items():
+        if len(rows) < 3:
+            continue
+        for x,y,w,h in rows:
+            # On a full-bleed drawing the editions can label opposite
+            # sides of very large shared strokes. Only search farther if
+            # there is no caption and the label repeats across the artwork.
+            wide = len(rows) >= 4 and not text[max(0, int(y-3*h)):int(y+3*h),
+                                               max(0, int(x-w)):int(x+w)].any()
+            radius = round(max((3.5 if wide else 1.5)*w, 4*h))
+            # A detached kana stroke can extend beyond the search area.
+            # Use the wider window only after the inner region proves a redraw.
+            reach = radius + round(2*h)
+            x0, y0 = max(0, int(x)-reach), max(0, int(y)-reach)
+            sl = np.s_[y0:int(y)+reach, x0:int(x)+reach]
+            local = text[sl].copy()
+            for u,v,a,b,label in boxes:
+                if norm_text(label) in token or len(norm_text(label)) < 2 or (_kana_misread(label) and b > a):
+                    continue
+                if abs(x-u) < reach+a and abs(y-v) < reach+b:
+                    cv2.rectangle(local.view(np.uint8), (int(u-.62*a-x0),int(v-.9*b-y0)),
+                                  (int(u+.62*a-x0),int(v+.9*b-y0)), 1, -1)
+            # A donor label printed on bare paper is never evidence of a redraw.
+            # Look for thick strokes that exist only in the source edition.
+            if wide and np.count_nonzero((source[sl] < 60) & (guide[sl] < 60)) < 5*w*h:
+                radius = round(max(1.5*w, 4*h))
+            ink = (source[sl] < 90) & (guide[sl] > 170) & ~local
+            # A band of untouched paper or solid black under an English
+            # annotation is not a redraw. Require local print, too.
+            if wide:
+                centre = source[max(0, int(y-h)):int(y+h), max(0, int(x-.6*w)):int(x+.6*w)]
+                if centre.size and ((centre < 40).mean() > .98 or (centre > 225).mean() > .98):
+                    radius = round(max(1.5*w, 4*h))
+            ink = cv2.morphologyEx(ink.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3,3), np.uint8))
+            yy, xx = np.ogrid[y0:y0+ink.shape[0], x0:x0+ink.shape[1]]
+            ink[(abs(xx-x) > radius) | (abs(yy-y) > radius)] = 0
+            if np.count_nonzero(ink) < max(220, .24*w*h):
+                continue
+            # Cover only the observed strokes, their outline, and the donor
+            # label. Do not claim the entire search window around a repeat.
+            distance = cv2.distanceTransform(1-ink, cv2.DIST_L2, 5)
+            kana = (source[sl] > 190) & (guide[sl] < 75) & (distance < 3.6*h) & ~local
+            kana = cv2.morphologyEx(kana.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+            owned = (distance <= 1.5*h) | (cv2.distanceTransform(1-kana, cv2.DIST_L2, 5) <= .5*h)
+            # A slanted donor label can extend beyond its unrotated box.
+            extent = max(h, .55*w) if wide else h
+            cv2.rectangle(owned.view(np.uint8), (int(x-.75*w-x0), int(y-extent-y0)),
+                          (int(x+.75*w-x0), int(y+extent-y0)), 1, -1)
+            mask[sl] |= owned & ~local
+            for word,(u,v,a,b,label) in zip(words, boxes):
+                if norm_text(label) in token and abs(u-x) < .55*w and abs(v-y) < .7*h:
+                    erased.add(id(word))
+    return mask, erased
+
+
+def isolated_dark_labels(out, source, guide, words, affine, text, full):
+    """Keep complete donor labels on solid black when the source has no ink.
+
+    A mask boundary through white type can cut the outline in half. Only
+    restore an isolated outlined label surrounded entirely by black source
+    paper. Never replace adjacent line art or a source caption.
+    """
+    restored = set()
+    for word, (x, y, w, h, label) in zip(words, en_src_boxes([words], [affine])):
+        if not re.fullmatch(r"[A-Z]{3,8}", label) or _likely_english_dialogue(label):
+            continue
+        if w < 1.6*h or not 8 < h < .025*len(out):
+            continue
+        rect = ((x, y), (w + .8*h, 1.85*h), float(np.degrees(word.get("r", 0))))
+        poly = cv2.boxPoints(rect).astype(np.int32)
+        left, top, width, height = cv2.boundingRect(poly)
+        if left < 0 or top < 0 or left+width > out.shape[1] or top+height > len(out):
+            continue
+        sl = np.s_[top:top+height, left:left+width]
+        inside = np.zeros((height, width), np.uint8)
+        cv2.fillConvexPoly(inside, poly - np.array([left, top], np.int32), 1)
+        use = inside > 0
+        dark = cv2.cvtColor(source[sl], cv2.COLOR_BGR2GRAY) < 45
+        if text[sl][use].any() or dark[use].mean() < .85:
+            continue
+        donor = cv2.cvtColor(guide[sl], cv2.COLOR_BGR2GRAY)
+        if not .1 < (donor[use] > 170).mean() < .65:
+            continue
+        # A tilted label can graze the panel border. Reject connected
+        # white shapes that run beyond the label, such as that border.
+        n, components, stats, _ = cv2.connectedComponentsWithStats((donor > 90).astype(np.uint8))
+        hit = np.bincount(components[use & dark], minlength=n)
+        isolated = hit > .8 * stats[:, cv2.CC_STAT_AREA]
+        isolated[0] = False
+        if not isolated.any():
+            continue
+        strokes = cv2.dilate(isolated[components].astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        use &= dark
+        out[sl][use] = source[sl][use]
+        out[sl][use & strokes] = guide[sl][use & strokes]
+        full[sl][use] = 255
+        restored.add(id(word))
+    return restored
+
+
+def label_fragments(words, labels):
+    """Pair an OCR tile's clipped letter with an overlapping full label."""
+    fragments = {}
+    for part in words:
+        token = norm_text(part["text"])
+        if not 1 <= len(token) <= 2 or token in {"i", "a"}:
+            continue
+        x = part["x"] + part["w"]/2
+        y = part["y"] + part["h"]/2
+        for label in labels:
+            full = norm_text(label["text"])
+            if len(full) < 3 or not (full.startswith(token) or full.endswith(token)
+                                     or _kana_misread(part["text"])):
+                continue
+            if part["w"] > .75*label["w"] or part["h"] > 1.6*label["h"]:
+                continue
+            rect = ((label["x"]+label["w"]/2, label["y"]+label["h"]/2),
+                    (label["w"], label["h"]), float(np.degrees(label.get("r", 0))))
+            if cv2.pointPolygonTest(cv2.boxPoints(rect), (float(x), float(y)), True) >= -.12*label["h"]:
+                fragments[id(part)] = id(label)
+                break
+    return fragments
+
+
+def unread_sfx(mask, th, en, Wf, en_words, text, source_balloon, erased=None):
     """The source's own sound effect that Lens did not read (a diagonal "CRRRR" over the English
     page's Japanese ギギ, OP 1197 p3): a lettering-mask component with no English line and no
     source line in it, where the source prints ink the English page lacks, stays as printed; so
@@ -5710,7 +6264,10 @@ def unread_sfx(mask, th, en, Wf, en_words, text, source_balloon):
                                   w["y"] + w["h"] / 2 - o["y"] - o["h"] / 2) < w["h"] for o in lone)]
     labels = [(w, *(inv @ np.array([w["x"] + w["w"] / 2, w["y"] + w["h"] / 2, 1.0])), w["h"] * sc)
               for w in lone]
+    fragments = label_fragments(en_words or (), lone)
     for w in en_words or []:
+        if id(w) in fragments:
+            continue
         q = cv2.transform(np.float32([[[w["x"], w["y"]], [w["x"] + w["w"], w["y"]], [w["x"] + w["w"], w["y"] + w["h"]],
                                        [w["x"], w["y"] + w["h"]]]]), inv)[0]
         if not any(w is l_ for l_ in lone):
@@ -5792,7 +6349,7 @@ def unread_sfx(mask, th, en, Wf, en_words, text, source_balloon):
     close = cv2.dilate(drop.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
     out[hit_ & strokes & close & (text == 0)] = 0
     # the English label beside it, its whole box
-    zone = cv2.dilate(drop.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (121, 121))) > 0
+    distance = cv2.distanceTransform((~drop).astype(np.uint8), cv2.DIST_L2, 5)
     # The editions can label opposite ends of the same drawn effect (KLANG above CLANG).
     # Reach farther from outlined glyphs only to an isolated part with no source ink.
     far = cv2.distanceTransform((~(mine & outlined)[lab]).astype(np.uint8), cv2.DIST_L2, 5) \
@@ -5804,13 +6361,18 @@ def unread_sfx(mask, th, en, Wf, en_words, text, source_balloon):
                     and hit_s[part] == 0 and max(st[part, 2:4]) < 6 * height)
         if detached:
             out[lab == part] = 0
-        if zone[cy, cx] or detached:
+        if distance[cy, cx] <= 60 or detached:
+            if erased is not None:
+                erased.add(id(w))
+                erased.update(part for part, parent in fragments.items() if parent == id(w))
             g = 0.5 * height
             box = cv2.boxPoints(((float(x), float(y)), (w["w"] * sc + 2 * g, height + 2 * g),
                                  float(np.degrees(w.get("r", 0))))).astype(np.int32)
             lb = np.zeros((H, W), np.uint8)
             cv2.fillPoly(lb, [box], 1)
-            out[(lb > 0) & (text == 0)] = 0
+            owned = (lb > 0) & (text == 0) & ~dialogue
+            exterior |= owned
+            out[owned] = 0
     if os.environ.get("MT_DBG"):
         print("unread sfx:", int(mine.sum()), "part(s) kept as printed", flush=True)
         if logo is not None:
@@ -6396,7 +6958,7 @@ def clear_caption_ellipsis(out, gray, english, valid, lines, caption, core):
 
 def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None, words=None,
                     sr_everywhere=False, tone=True, curve=True, src_words=None, exclude=None, rebuild=True,
-                    donors=None, sfx_masks=None, proof=None, keep_sfx=None, suppressed=None):
+                    donors=None, sfx_masks=None, proof=None, keep_sfx=None, suppressed=None, notice_sources=(), master_pass=None):
     """Composite the English lettering onto an already level-fixed Thai page.
 
     en_items: (en, en_sr, Wf, Ws, S, a) per English page, refined by main; en_sr is None without --sr.
@@ -6432,6 +6994,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             en_boxes=en_src_boxes(words, affines), en_src=sfx_en, want_paired=True,
             want_speech=True, want_source_balloon=True, want_repeated_labels=True, want_caption=True)
         source_art = np.zeros_like(source_balloon)
+        label_only = set()
+        donor_labels = []
         # These page-wide masks are shared by both halves of a spread.
         source_balloon = source_balloon.copy()
         speech = speech.copy()
@@ -6451,6 +7015,9 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             en_words = words[j] if words else None
             angled, printed = angled_lettering(en_words, Wf, src_words, (H, Wd))
             if printed:
+                # A slanted sentence can include a read extending into a
+                # neighbouring effect balloon. Never reopen its printed core.
+                angled &= ~sfx_c
                 source_balloon &= ~angled
                 source_art &= ~angled
                 speech |= angled
@@ -6458,9 +7025,17 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             k_j, t_j, e_j, p_j, erased_words = en_sfx_labels(
                 sfx_k, sfx_t, [w for w in en_words or [] if id(w) not in printed], Wf,
                 sfx_c, src_words, repeated_labels=repeated_labels,
-                page=th_gray, paired=sfx_paired, displaced=displaced)
-            if suppressed is not None:
-                suppressed.extend(en_src_boxes([[w for w in en_words or [] if id(w) in erased_words]], [Wf]))
+                page=th_gray, paired=sfx_paired, displaced=displaced, label_only=label_only)
+            if en_words and src_words:
+                aligned_boxes = en_src_boxes([en_words], [Wf])
+                sounds = {box for _, box in paired_sounds(src_words, aligned_boxes)}
+                for word, box in zip(en_words, aligned_boxes):
+                    if box not in sounds:
+                        continue
+                    x, y, w, h, _ = box
+                    region = np.s_[max(0,int(y-.72*h)):int(y+.72*h),max(0,int(x-.61*w)):int(x+.61*w)]
+                    e_j[region] |= ~sfx_t[region]
+                    erased_words.add(id(word))
             mask, jp = drop_sfx(mask, k_j, sfx_t | t_j, t_j, p_j, en_line_mask(en_words, Wf, (H, Wd)))
             # Build the English line mask from the reads still eligible for paste ("GONG" is erased).
             en_ln = sfx_english_line_mask([w for w in en_words or [] if id(w) not in erased_words], Wf, k_j)
@@ -6476,7 +7051,16 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             # paste. Clear its mask as well as its guide, otherwise the donor's white edge
             # can bleed back over the restored source line.
             mask[e_j] = 0
-            mask, unread_exterior = unread_sfx(mask, th, en, Wf, en_words, sfx_t, source_balloon)
+            mask, unread_exterior = unread_sfx(mask, th, en, Wf, en_words, sfx_t, source_balloon, erased_words)
+            if en_words:
+                guide = cv2.warpAffine(cv2.cvtColor(en, cv2.COLOR_BGR2GRAY), Wf, (Wd,H),
+                                       flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=255)
+                redraw, repeated = repeated_redraws(en_words, Wf, th_gray, guide, sfx_t)
+                erased_words |= repeated
+                unread_exterior |= redraw
+                mask[redraw] = 0
+            if suppressed is not None:
+                donor_labels.append(([w for w in en_words or [] if id(w) in erased_words], Wf))
             source_art |= unread_exterior
             mask = unlettered_effect(mask, th, en, Wf, en_words, sfx_t)
             mask, gone = matched_en_lines(mask, sfx_k, src_words, en_words, Wf)
@@ -6531,6 +7115,13 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         if proof is not None:
             # Before levels, sharpening, SR selection and edge reconstruction.
             original = cv2.cvtColor(en_l if en_l is not None else en_w, cv2.COLOR_BGR2GRAY)
+        if sfx_k is not None and displaced.any():
+            crossing = crossing_strokes(cv2.cvtColor(en_w, cv2.COLOR_BGR2GRAY), displaced,
+                                        sfx_caption, en_ln, sfx_c)
+            if crossing is not None:
+                en_w[crossing] = 255
+                if en_l is not None:
+                    en_l[crossing] = 255
         # whole English glyphs: the mask comes from where the editions differ and Lens's lines, so
         # a letter of a line Lens missed that runs past the source's lettering is cut at its edge
         # ("HA HA" in a bubble, OP 1197 p3). A glyph mostly inside the mask goes in whole
@@ -6576,6 +7167,9 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         # A block the page border cuts (the English page is the wider scan) is slid in whole: its
         # lettering is re-warped at the slide, so the letters land whole and the hole's rebuild
         # fills the strip they leave behind (Spy x Family 144 p10's monologue).
+        # Edge placement moves the output boxes. Matching another printing
+        # and measuring reframed type both require the native coordinates.
+        native_words = {id(b): b.copy() for b in words[j]} if sfx_k is not None and words and words[j] else {}
         for nx, ny, quads, others, idx in edge_blocks(words[j] if words else None, Wf, (Wd, H)):
             Wfs = Wf.copy()
             Wfs[:, 2] -= nx * Wfs[:, 0] + ny * Wfs[:, 1]
@@ -6801,6 +7395,22 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                                                 word_boxes_small(reads, Ws, field), S,
                                                 en if en_sr is None else None, Wf, shifts)
             alpha[letter_opaque] = 1
+        if master_pass and proof is not None and words and words[j]:
+            import caption_layers
+            import visual_qa
+            refs, records = master_pass
+            blocked = v == 0
+            if sfx_k is not None:
+                blocked |= kept | source_art | angled | e_j | gone | source_balloon | sfx_c
+            boxes = [visual_qa.line_box(rect, S, original.shape)
+                     for rect in word_boxes_small(reads, Ws, field)]
+            clean, used, record = caption_layers.master(
+                visual_qa.gray(th), original, en_c, alpha[...,0], [b for b in boxes if b],
+                blocked, refs, sys.modules[__name__], hole if compose == "synth" else None)
+            out[used] = clean[used,None]
+            alpha[used] = 0
+            proof.mark_reference_art(used)
+            records.append(record)
         out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
         # A kept source label can overlap a donor label that was removed from the
         # English guide. Restore the source pixels in that narrow overlap so the
@@ -6854,14 +7464,58 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
                                              en_ln, v > 0, protected)
                 restore_resized_balloon_paper(out, source, th_gray, g_, punctuation_guide, mask,
                                              sfx_t, en_ln, v > 0, protected)
+        notice = None
+        notice_reads = {}
+        if sfx_k is not None and en_words:
+            # Tiny handwritten labels on screened documents lose strokes to
+            # inpainting. Keep their native antialiasing through the final blend.
+            native = document_labels(en_words, Wf, (H, Wd))
+            if native is not None:
+                native &= (v > 0) & ~(sfx_c | e_j | source_balloon | source_art)
+                small_print = (en_l if en_l is not None else en_w).copy()
+                upscale_small_print(small_print, en, Wf, shifts, native)
+                out[native] = small_print[native]
+                mask[native] = 255
+                notice = clipped_notice(th_gray, en, Wf, en_words, src_words)
+                if notice:
+                    (x0, x1, end), (u, r, top, last) = notice
+                    sl = np.s_[:end, x0:x1]
+                    if not v[sl].all() or (sfx_c | e_j | source_balloon | source_art)[sl].any():
+                        notice = None
+                    else:
+                        size = (x1-x0, end)
+                        raw = cv2.resize(en[top:last,u:r], size, interpolation=cv2.INTER_CUBIC)
+                        repeat = repeat_notice(en, notice[1], native_words.values(), notice_sources, size)
+                        if repeat is not None:
+                            out[sl], readings = repeat
+                            notice_reads = {key: readings[id(b)] for key,b in native_words.items()
+                                            if id(b) in readings}
+                        elif en_sr is None:
+                            out[sl] = raw
+                        else:
+                            f = en_sr.shape[1]/en.shape[1]
+                            hi = en_sr[round(top*f):round(last*f),round(u*f):round(r*f)]
+                            out[sl] = cv2.resize(hi, size, interpolation=cv2.INTER_AREA)
+                        mask[sl] = 255
+                        if proof is not None:
+                            original[sl] = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
         if excluded:
             out[omitted] = source[omitted]
             mask[omitted] = 0
         if proof is not None:
             eligible_words = [w for w in (words[j] or []) if sfx_k is None or id(w) not in erased_words] if words else []
             rects = word_boxes_small(eligible_words, Ws, field)
+            if notice:
+                # Compare the reframed lettering to the raw donor with the
+                # same geometry, independently of the upscaler.
+                sx, sy = (r-u)/(x1-x0), (last-top)/end
+                local = np.array([[sx/S, 0, u-sx*x0], [0, sy/S, top]], dtype=np.float64)
+                for idx, word in enumerate(eligible_words):
+                    word = native_words[id(word)]
+                    if u <= word["x"]+word["w"]/2 < r and word["y"]+word["h"]/2 < last:
+                        rects[idx] = word_boxes_small([word], local)[0]
             keep = (kept | source_art | source_balloon | e_j | gone) if sfx_k is not None else None
-            proof.add(original, v, zip((w["text"] for w in eligible_words), rects),
+            proof.add(original, v, zip((notice_reads.get(id(w), w["text"]) for w in eligible_words), rects),
                       S, keep, omitted if excluded else None)
         full = np.maximum(full, mask)
     if sfx_k is not None:
@@ -6872,6 +7526,14 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         rim = cv2.dilate(sfx_c.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
         protected = source_balloon | source_art | (rim & sfx_k & ~(speech | sfx_t))
         out[protected] = th[protected]
+        restored = set()
+        if words and label_only:
+            for ws, (_, _, affine, *_) in zip(words, en_items):
+                labels = [w for w in ws or () if id(w) in label_only]
+                if labels:
+                    restored |= isolated_dark_labels(out, th, en_all, labels, affine, sfx_t | sfx_c, full)
+        for erased, affine in donor_labels:
+            suppressed.extend(en_src_boxes([[w for w in erased if id(w) not in restored]], [affine]))
         clear_caption_ellipsis(out, th_gray, en_all, en_valid, src_words, sfx_caption, sfx_c)
     if debug is not None:
         dbg = th.copy()
@@ -7441,7 +8103,40 @@ def _fill_plate(res, tg, box, ok, ring, wsl, feather=4):
     return let, rerr, order
 
 
-def fill_portuguese_end(res, source, segs, english, valid):
+def plaque_ink(page, line):
+    """Isolate light type enclosed by continuous black paper on all sides."""
+    x, y, w, h = (int(round(line[k])) for k in ("x", "y", "w", "h"))
+    if min(w, h) <= 0:
+        return None
+    pad = max(4, round(h*.30))
+    x0, y0 = max(0,x-pad), max(0,y-pad)
+    x1, y1 = min(page.shape[1], x+w+pad), min(len(page), y+h+pad)
+    if x0 >= x1 or y0 >= y1:
+        return None
+    patch = cv2.cvtColor(page[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    rows = np.flatnonzero(np.max(patch, axis=1) < 55)
+    cols = np.flatnonzero(np.max(patch, axis=0) < 55)
+    if not len(rows) or not len(cols):
+        return None
+    a,b = int(cols[0]),int(cols[-1])+1
+    c,d = int(rows[0]),int(rows[-1])+1
+    if b-a < w or d-c < h:
+        return None
+    ink = patch[c:d,a:b]
+    if not .07 < (ink > 155).mean() < .65:
+        return None
+    return (x0+a, y0+c, x0+b, y0+d), ink
+
+
+def english_footer(page, lines):
+    for line in sorted(lines, key=lambda b: -b["w"]):
+        if line["y"] > .82*len(page) and re.fullmatch(r"\s*to be continued[.!…\s]*", line["text"], re.I):
+            found = plaque_ink(page, line)
+            if found is not None:
+                return found[1]
+
+
+def fill_portuguese_end(res, source, segs, english, valid, footer_print=None):
     """Use aligned art only when the English end strip is elsewhere.
 
     Excluded English plates are invalid in the alignment mask. A partial
@@ -7453,6 +8148,26 @@ def fill_portuguese_end(res, source, segs, english, valid):
     if not footer:
         return []
     boxes = []
+    if footer_print is not None and all(b["text"].strip().lower().startswith("continua") for b in footer):
+        for line in footer:
+            found = plaque_ink(source, line)
+            if found is None:
+                return None
+            (x0,y0,x1,y1), patch = found
+            scale = min((x1-x0)/footer_print.shape[1], (y1-y0)/footer_print.shape[0])
+            letters = cv2.resize(footer_print, None, fx=scale, fy=scale, interpolation=cv2.INTER_LANCZOS4)
+            dy, dx = (np.array(patch.shape) - letters.shape)//2
+            patch[:] = 0
+            patch[dy:dy+len(letters), dx:dx+letters.shape[1]] = letters
+            boxes.append(((x0,y0,x1,y1), patch))
+        # Undo any ordinary text removal inside the plaque before replacing
+        # only its typeset interior. Its bevel and the surrounding art stay put.
+        for x, y, w, h in end_plate(source, footer, pattern):
+            sl = np.s_[max(0,y):y+h, max(0,x):x+w]
+            res[sl] = source[sl]
+        for (x0,y0,x1,y1), patch in boxes:
+            res[y0:y1,x0:x1] = patch[...,None]
+        return [box for box,_ in boxes]
     for x, y, w, h in end_plate(source, footer, pattern):
         x0, x1 = max(0, x), min(width, x+w)
         y0, y1 = max(0, y), min(height, y+h)
@@ -7482,6 +8197,40 @@ def fill_portuguese_end(res, source, segs, english, valid):
     for (x0, y0, x1, y1), patch in boxes:
         res[y0:y1, x0:x1] = patch
     return [box for box, _ in boxes]
+
+
+def clear_paper_footer(res, source, lines):
+    """Remove a complete end notice only in an isolated, unprinted bottom margin."""
+    height, width = source.shape[:2]
+    boxes = []
+    for line in lines:
+        if not re.fullmatch(r"\s*(?:[àa]\s+suivre|continuará|continua|bersambung)[.!…\s]*",
+                            line["text"], re.I):
+            continue
+        x, y, w, h = (round(line[key]) for key in ("x", "y", "w", "h"))
+        if (y < .93*height or not .008*height <= h <= .035*height or
+                not 2*h < w < .4*width or abs(line.get("r", 0)) > .06):
+            continue
+        pad = max(8, round(.3*h))
+        box = x-pad, y-pad, x+w+pad, y+h+pad
+        a, b, u, v = box
+        if a < 0 or b < 0 or u > width or v > height:
+            continue
+        margin = source[b:v, a:u]
+        ring = np.ones(margin.shape[:2], bool)
+        edge = pad//2
+        ring[edge:-edge, edge:-edge] = False
+        if margin[ring].min() < 238 or np.median(margin[ring]) < 253:
+            continue
+        if not .015 < (margin < 128).mean() < .3:
+            continue
+        if not any(abs(a-x0) < edge and abs(b-y0) < edge for x0, y0, _, _ in boxes):
+            boxes.append(box)
+    if len(boxes) != 1:
+        return []
+    a, b, u, v = boxes[0]
+    res[b:v, a:u] = 255
+    return boxes
 
 
 def fill_src_end(res, src_g, segs, donors):
@@ -7620,15 +8369,47 @@ def tiny_detection(seg, min_box=TINY_BOX):
     return len(THAI.findall(seg["text"])) == 1 and seg["w"] < min_box and seg["h"] < min_box
 
 
-def source_effect_lines(lines, core, dialogue):
+def source_effect_lines(lines, core, dialogue, english=()):
     """Record the rotated ink boxes of kept labels, excluding speech and keep margins."""
     labels = []
     height, width = core.shape
+    # Lens frequently returns a short suffix as a second read of a longer
+    # dialogue line (``SAMA...`` inside ``AKEMURA-SAMA...``). Such a suffix is
+    # not an independent retained effect, even when the two boxes are slightly
+    # offset by overlapping tiles.
+    normalized = [(line, re.sub(r"[^A-Z]", "", norm_text(line["text"]).upper())) for line in lines]
+
+    def suffix_of_other(line, token):
+        if len(token) < 3:
+            return False
+        x, y, w, h = (float(line[key]) for key in ("x", "y", "w", "h"))
+        cx, cy = x + w / 2, y + h / 2
+        for other, other_token in normalized:
+            if other is line or len(other_token) <= len(token) or not other_token.endswith(token):
+                continue
+            ox, oy, ow, oh = (float(other[key]) for key in ("x", "y", "w", "h"))
+            if (abs(cx - (ox + ow / 2)) <= .6 * ow and
+                    abs(cy - (oy + oh / 2)) <= .6 * oh and
+                    .6 * oh < h < 1.6 * oh):
+                return True
+        return False
+
     for line in lines:
         token = norm_text(line["text"])
         if len(token) < 3 or token.upper() in _COMMON or _ordinary_print(line, height, ()):
             continue
-        if len(re.findall(r"[^\W_]+", line["text"])) != 1 and not _repeated_sfx(line["text"]):
+        if suffix_of_other(line, re.sub(r"[^A-Z]", "", token.upper())):
+            continue
+        hyphenated = (abs(line.get("r", 0)) > .2 and
+                      re.fullmatch(r"[A-Z]{2,}-[A-Z]{2,}[.!]*", line["text"]))
+        # Mixed-case fragments over large Japanese brushwork are often
+        # read in both editions. Require a co-located independent read.
+        drawing = (len(token) == 3 and _kana_misread(line["text"]) and line["h"] > .035*height
+                   and any(len(norm_text(t)) == 2 and token.startswith(norm_text(t))
+                           and abs(x-line["x"]-line["w"]/2) < .25*line["w"]
+                           and abs(y-line["y"]-line["h"]/2) < .3*line["h"]
+                           and .65*line["h"] < h < 1.4*line["h"] for x,y,w,h,t in english))
+        if not (drawing or hyphenated or _repeated_sfx(line["text"]) or len(re.findall(r"[^\W_]+", line["text"])) == 1):
             continue
         x, y, w, h = (float(line[key]) for key in ("x", "y", "w", "h"))
         if min(w, h) <= 0:
@@ -7650,8 +8431,12 @@ def source_effect_lines(lines, core, dialogue):
         if overlap.any():
             radius = max(1, round(.1 * min(w, h)))
             inner = cv2.erode(mask, np.ones((2*radius+1, 2*radius+1), np.uint8), borderValue=0)
-            if overlap.sum() > .035 * inside.sum() or inner[overlap].any():
+            # A tall effect can touch a caption on its outer rim. Only
+            # count the actual effect outside that caption as protected.
+            tall = h > .65*w and h > .02*height
+            if overlap.sum() > (.12 if tall else .035) * inside.sum() or inner[overlap].any():
                 continue
+            inside &= ~overlap
         labels.append((token, cx, cy, w, h, sl, inside))
     return labels
 
@@ -7661,9 +8446,114 @@ def printed_effect(hit, labels, source, output):
     read = norm_text(hit["text"])
     x, y, width, height = (hit[k] for k in ("x", "y", "w", "h"))
     for token, cx, cy, w, h, sl, inside in labels:
+        # A tightly cropped tilted label can pick up punctuation from
+        # the art. Require multiple local reads with identical source ink.
+        if (token == read and len(read) >= 4 and inside.mean() < .8
+                and abs(x+width/2-cx) < .18*w and abs(y+height/2-cy) < .3*h
+                and .72*w <= width <= 1.25*w and .6*h <= height <= 1.3*h):
+            nearby = [(r,m) for name,a,b,_,_,r,m in labels
+                      if name == token and abs(a-cx) < .1*w and abs(b-cy) < .15*h]
+            if len(nearby) >= 2 and all(np.array_equal(source[r][m], output[r][m]) for r,m in nearby):
+                return True
+        # A second tile can misread the first letter of a repeated
+        # display word. Require independent matching source boxes here,
+        # another occurrence elsewhere, and unchanged print throughout.
+        if (len(token) >= 5 and len(read) == len(token) and token[1:] == read[1:]
+                and h > .022*len(source) and abs(x+width/2-cx) < .12*w
+                and abs(y+height/2-cy) < .18*h and abs(width-w) < .25*w
+                and abs(height-h) < .3*h):
+            copies = [(a,b,region,ink) for name,a,b,_,_,region,ink in labels if name == token]
+            local = [(region,ink) for a,b,region,ink in copies if abs(a-cx)<.1*w and abs(b-cy)<.15*h]
+            if (len(local) >= 2 and any(np.hypot(a-cx,b-cy)>w for a,b,_,_ in copies)
+                    and all(np.array_equal(source[r][m], output[r][m]) for r,m in local)):
+                return True
+            # A tall redraw may occur only once. Two different source
+            # footprints must agree, including the entire final OCR box.
+            if (h > .75*w and len({(r[0].start, r[1].start) for r,_ in local}) >= 2
+                    and abs(width-w) < .1*w and abs(height-h) < .1*h
+                    and abs(x+width/2-cx) < .05*w and abs(y+height/2-cy) < .06*h):
+                area = np.s_[max(0,int(y)):int(y+height), max(0,int(x)):int(x+width)]
+                if (source[area].size and np.array_equal(source[area], output[area])
+                        and all(np.array_equal(source[r][m], output[r][m]) for r,m in local)):
+                    return True
+        # A tile may read one half of a repeated effect, or join a
+        # single adjacent brush stroke to an oversized display word.
+        half = (len(read) >= 3 and token == read*2 and .32*w <= width <= .64*w
+                and .48*h <= height <= 1.2*h and .12*w <= abs(x+width/2-cx) <= .38*w
+                and abs(y+height/2-cy) < .56*h)
+        joined = (len(token) >= 4 and h >= .05*len(source) and w > .1*len(source)
+                  and re.fullmatch("[A-Z]+", hit["text"]) and read[1:] == token
+                  and 1.15*w < width < 1.75*w and abs(x+width-cx-w/2) < .08*w
+                  and abs(y-cy+h/2) < .15*h and abs(height-h) < .18*h)
+        if half or joined:
+            area = np.s_[max(0,int(y)):int(y+height), max(0,int(x)):int(x+width)]
+            if (source[area].size and np.array_equal(source[area], output[area])
+                    and np.array_equal(source[sl][inside], output[sl][inside])):
+                return True
+        # A tilted hyphenated effect can be split at the hyphen, with
+        # the suffix read on the perpendicular axis. Require an intact
+        # classified effect and a read wholly local to its printed footprint.
+        if (hit["text"].startswith("-") and 4 <= len(read) < len(token)
+                and token.endswith(read) and len(read) >= .55*len(token)
+                and abs(width-h) <= .15*h and .5*w <= height <= w
+                and abs(x+width/2-cx) <= .25*w and abs(y+height/2-cy) <= .25*h):
+            area = np.s_[max(0, int(y)):max(0, int(y+height)),
+                         max(0, int(x)):max(0, int(x+width))]
+            if (source[area].size and np.array_equal(source[area], output[area])
+                    and np.array_equal(source[sl][inside], output[sl][inside])):
+                return True
+        # A leading OCR hash may be the adjacent Japanese stroke. Require
+        # full pixel identity of both the expanded read and the source glyphs.
+        if (hit["text"].startswith("#") and read == token and len(token) >= 3
+                and w <= width <= 1.7*w and h <= height <= 2.1*h
+                and abs(x+width-cx-w/2) <= .18*w and abs(y-cy+h/2) < .35*h):
+            area = np.s_[max(0,int(y)):int(y+height), max(0,int(x)):int(x+width)]
+            if source[area].size and np.array_equal(source[area], output[area]) and np.array_equal(
+                    source[sl][inside], output[sl][inside]):
+                return True
+        # OCR sometimes rotates the same steep three-letter read by
+        # a quarter turn. Its centre and full printed footprint must agree.
+        if (token == read and abs(x+width/2-cx) < .12*w and abs(y+height/2-cy) < .12*h
+                and abs(width-h) < .2*h and abs(height-w) < .2*w
+                and np.array_equal(source[sl][inside], output[sl][inside])):
+            return True
         if abs(y + height/2 - cy) > .17*h or abs(height-h) > .25*h:
             continue
-        if len(token) >= 4 and token.isalpha() and re.fullmatch(rf"(?:\d{token}|{token}\d)", read):
+        # Two apparent digits can be one cropped brushstroke. Require a
+        # single connected contour spanning the prefix, an independent
+        # instance of the sound and the same intact expanded read as below.
+        brush = False
+        if (len(token) >= 5 and token.isalpha() and re.fullmatch(rf"\d\d{token}", read)
+                and h > .03*len(source) and 1.2*w < width <= 1.45*w and x >= 0 and y >= 0
+                and any(name == token and np.hypot(a-cx, b-cy) > w for name,a,b,*_ in labels)):
+            prefix = source[int(y):int(y+height), int(x):round(cx-w/2)]
+            if prefix.size and prefix.shape[1] >= .2*w:
+                ink = cv2.cvtColor(prefix, cv2.COLOR_BGR2GRAY) if prefix.ndim == 3 else prefix
+                stats = cv2.connectedComponentsWithStats((ink < 140).astype(np.uint8))[2][1:]
+                brush = any(a == b == 0 and c == ink.shape[1] and d == ink.shape[0]
+                            and .06 < count/ink.size < .4 for a,b,c,d,count in stats)
+                if not brush:
+                    # A cropped outline can look like several pen strokes
+                    # when the connecting corner lies just outside the tile.
+                    # Require a single component in the full print crossing
+                    # all four crop edges and identical pixels on that path.
+                    pad = max(2,round(.09*h))
+                    left,top = max(0,int(x)-pad),max(0,int(y)-pad)
+                    region = np.s_[top:int(y+height)+pad,left:round(cx-w/2)+pad]
+                    expanded = source[region]
+                    plane = cv2.cvtColor(expanded,cv2.COLOR_BGR2GRAY) if expanded.ndim==3 else expanded
+                    _,components = cv2.connectedComponents((plane<140).astype(np.uint8))
+                    dy,dx = int(y)-top,int(x)-left
+                    crop = components[dy:dy+ink.shape[0],dx:dx+ink.shape[1]]
+                    spanning = set(crop[0]) & set(crop[-1]) & set(crop[:,0]) & set(crop[:,-1])
+                    for idx in spanning - {0}:
+                        path = components == idx
+                        fraction = (crop==idx).mean()
+                        if (.06<fraction<.4 and path.sum()>(crop==idx).sum()
+                                and np.array_equal(expanded[path],output[region][path])):
+                            brush = True
+                            break
+        if brush or (len(token) >= 4 and token.isalpha() and re.fullmatch(rf"(?:\d{token}|{token}\d)", read)):
             # An adjacent drawn stroke can be read as a digit. Require
             # the opposite edge to line up and the *entire* read to be intact.
             edge = x + width - cx - w/2 if read[0].isdigit() else x - cx + w/2
@@ -7675,11 +8565,72 @@ def printed_effect(hit, labels, source, output):
             # A repeated sound may lose its last letter before an ellipsis.
             truncated = (len(token) >= 8 and token == token[:len(token)//2] * 2
                          and read == token[:-1] and hit["text"].endswith("..."))
-            if ((token != read and not truncated) or abs(x + width/2 - cx) > .17*w or abs(width-w) > .25*w):
+            # A tilted display word may get one interior letter misread.
+            # Insist on the same footprint, endpoints and exact source pixels.
+            jitter = (len(token) >= 5 and len(token) == len(read) and token.isalpha() and read.isalpha()
+                      and token[0] == read[0] and token[-1] == read[-1]
+                      and sum(a != b for a, b in zip(token, read)) == 1
+                      and inside.mean() < .85 and abs(x + width/2 - cx) < .05*w
+                      and abs(y + height/2 - cy) < .05*h and abs(width-w) < .1*w and abs(height-h) < .1*h)
+            if ((token != read and not truncated and not jitter) or abs(x + width/2 - cx) > .17*w or abs(width-w) > .25*w):
                 continue
         if np.array_equal(source[sl][inside], output[sl][inside]):
             return True
     return False
+
+
+def retained_reads(hits, labels, source, output):
+    """Match an effect once across OCR tiles that disagree on its orientation.
+
+    One read must pass the full label check. Another tile may draw a
+    narrower box around the same letters, but it must have the same text
+    and centre, with identical pixels throughout its own box. Never chain
+    matches through other partial reads.
+    """
+    exact = [hit for hit in hits if printed_effect(hit, labels, source, output)]
+    matched = {id(hit) for hit in exact}
+    for hit in hits:
+        if id(hit) in matched:
+            continue
+        x, y, w, h = (hit[k] for k in ("x", "y", "w", "h"))
+        # A single OCR tile can fuse the pair and confuse the last
+        # letters. Require exact, independently verified reads at BOTH
+        # ends of the oversized display and an intact source group.
+        token = norm_text(hit["text"])
+        if (h > .025*len(source) and w > 3*h and len(token) >= 6
+                and token == token[:len(token)//2]*2):
+            parts = [a for a in exact if .28*w < a["w"] < .6*w
+                     and abs(a["y"]+a["h"]/2-y-h/2) < .3*h and .6*h < a["h"] < 1.4*h]
+            left = [norm_text(a["text"]) for a in parts if abs(a["x"]-x) < .1*w]
+            right = [norm_text(a["text"]) for a in parts if abs(a["x"]+a["w"]-x-w) < .1*w]
+            if (token[:len(token)//2] in left+right and
+                    any(len(a+b) == len(token) and sum(u != v for u,v in zip(a+b, token)) <= 1
+                        for a in left for b in right) and
+                    any(len(name) == len(token) and abs(cx-x-w/2) < .07*w and abs(cy-y-h/2) < .2*h
+                        and abs(width-w) < .1*w and abs(height-h) < .25*h
+                        and np.array_equal(source[sl][inside], output[sl][inside])
+                        for name,cx,cy,width,height,sl,inside in labels)):
+                matched.add(id(hit))
+                continue
+        for other in exact:
+            if norm_text(hit["text"]) != norm_text(other["text"]):
+                continue
+            u, v, a, b = (other[k] for k in ("x", "y", "w", "h"))
+            # A tighter reread may omit the top or bottom of slanted
+            # ink. Accept only a contained copy of the exact same token,
+            # with no changed pixel anywhere in the larger rectangle.
+            contained = (len(token) >= 4 and u <= x and v <= y and x+w <= u+a and y+h <= v+b
+                         and w >= .8*a and h >= .65*b and w*h >= .55*a*b
+                         and np.array_equal(source[int(v):int(v+b),int(u):int(u+a)],
+                                            output[int(v):int(v+b),int(u):int(u+a)]))
+            if not contained and (abs(x+w/2-u-a/2) > .1*min(w, a) or abs(y+h/2-v-b/2) > .1*min(h, b)
+                                  or not .55*a*b <= w*h <= 1.45*a*b):
+                continue
+            sl = np.s_[max(0, int(y)):max(0, int(y+h)), max(0, int(x)):max(0, int(x+w))]
+            if source[sl].size and np.array_equal(source[sl], output[sl]):
+                matched.add(id(hit))
+                break
+    return matched
 
 
 def uncertain_small_print(page, height, *, strict=False):
@@ -7752,12 +8703,14 @@ def verify_pages(files, min_box=TINY_BOX, latin=None, results=None, reads=None):
         return None, 0
     remaining, ignored = [], 0
     for f, boxes in residue.items():
-        img = cv2.imread(f) if latin is not None and results else None
+        img = cv2.imread(f) if boxes and latin is not None and results else None
+        if img is not None:
+            aligned, valid = map(_unpack_img, results[files[f]])
         for b in boxes:
             if latin is None and tiny_detection(b, min_box):
                 ignored += 1
                 continue
-            if img is not None and shared_art(img, *map(_unpack_img, results[files[f]]), b):
+            if img is not None and shared_art(img, aligned, valid, b):
                 ignored += 1
                 continue
             remaining.append({"page": files[f], "text": b["text"], "x": int(b["x"]),
@@ -7766,10 +8719,15 @@ def verify_pages(files, min_box=TINY_BOX, latin=None, results=None, reads=None):
     return remaining, ignored
 
 
-def patch_residue(out, en_all, en_valid, boxes, pad=8):
+def patch_residue(out, en_all, en_valid, boxes, pad=8, *, labels=()):
     for b in boxes:
         x0, y0 = max(0, int(b["x"]) - pad), max(0, int(b["y"]) - pad)
         x1, y1 = int(b["x"] + b["w"]) + pad, int(b["y"] + b["h"]) + pad
+        if any(sl[0].start < y1 and sl[0].stop > y0 and sl[1].start < x1 and sl[1].stop > x0
+               and ink[max(0,y0-sl[0].start):y1-sl[0].start, max(0,x0-sl[1].start):x1-sl[1].start].any()
+               for *_,sl,ink in labels):
+            # Leave the conflict visible for final OCR and fail closed.
+            continue
         sel = en_valid[y0:y1, x0:x1] > 0
         out[y0:y1, x0:x1][sel] = en_all[y0:y1, x0:x1][sel]
 
@@ -7841,14 +8799,159 @@ def verified_source_replacements(report, english, sources, *, inserts=()):
     return mapped
 
 
-def finish_verification(out, plan, en_pages, sources, reports, remaining):
-    """Expand rejected spreads back to their originals before archiving, in reading order."""
-    final, pages = [], []
+def common_title(english, source, en_path, src_path, gain):
+    """Recognise an isolated, identically worded title in a shared printed frame."""
+    def frame(image):
+        if is_coloured_page(image):
+            return None
+        a = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        H, W = a.shape
+        x, y, w, h = cv2.boundingRect((a < 80).astype(np.uint8))
+        if not (.25*W < w < .85*W and .045*H < h < .15*H and 2.5 < w/h < 7
+                and (y+h < .3*H or y > .7*H)):
+            return None
+        outside = a.copy()
+        outside[max(y-3, 0):y+h+3, max(x-3, 0):x+w+3] = 255
+        if np.any(outside < 150) or (outside < 200).mean() > .005:
+            return None
+        stamp = cv2.resize(a[y:y+h, x:x+w], (256, 72), interpolation=cv2.INTER_AREA)
+        rim = np.ones(stamp.shape, bool)
+        rim[15:-15, 12:-12] = False
+        border = cv2.GaussianBlur(stamp, (0, 0), 1.5)[rim]
+        if border.std() < 25:
+            return None
+        return np.array([x/W, y/H, w/W, h/H]), border, (x, y, w, h)
+
+    left, right = frame(english), frame(source)
+    if not left or not right or min(np.divide(source.shape[:2], english.shape[:2])) < gain:
+        return None
+    if np.max(np.abs(left[0]-right[0])) > .04:
+        return None
+    correlation = float(np.corrcoef(left[1], right[1])[0, 1])
+    if not correlation >= .88:
+        return None
+    reads = EnglishWords([en_path, src_path], scale=1, script=re.compile(r"\S")).result() or {}
+    def title(path, bounds):
+        x, y, w, h = bounds
+        tokens = []
+        for read in reads.get(path, []):
+            text = read['text']
+            if not re.fullmatch(r'[a-zA-Z -]+', text):
+                return None
+            if (abs(read['y'] + read['h']/2 - y - h/2) > .15*h
+                    or not x <= read['x'] + read['w']/2 <= x+w):
+                return None
+            tokens.append((norm_text(text), read['w']))
+        if not tokens:
+            return None
+        full, width = max(tokens, key=lambda pair: len(pair[0]))
+        if len(full) >= 7 and width > .7*w and all(t and t in full for t, _ in tokens):
+            return full
+        return None
+
+    text = title(en_path, left[2])
+    if text and text == title(src_path, right[2]):
+        return dict(text=text, frame_correlation=round(correlation, 4))
+    return None
+
+
+def isolated_logo(image):
+    """A single mark near the foot of an otherwise empty sheet."""
+    if is_coloured_page(image):
+        return None
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    H, W = gray.shape
+    x, y, w, h = cv2.boundingRect((gray < 100).astype(np.uint8))
+    if not (.3*W < w < .8*W and .04*H < h < .13*H and y > .78*H
+            and 3 < w/h < 9 and min(x, W-x-w, H-y-h) > 12):
+        return None
+    margin = gray.copy()
+    margin[y-10:y+h+10, x-10:x+w+10] = 255
+    if margin.min() < 235 or np.mean(margin) < 253:
+        return None
+    return x, y, w, h
+
+
+def alternate_logo(english, sources, i, j, folders, gain):
+    """Use native Latin print in a bounded single-page gap, never translated prose."""
+    en, base = read(english[i]), read(sources[j])
+    left, right = isolated_logo(en), isolated_logo(base)
+    if not left or not right:
+        return None
+
+    def word(lines, bounds):
+        x, y, w, h = bounds
+        found = set()
+        for line in lines:
+            t = line['text'].strip()
+            if (not re.fullmatch('[A-Z]{3,}', t) or abs(line['y']+line['h']/2-y-h/2) > .15*h
+                    or not x <= line['x']+line['w']/2 <= x+w):
+                return None
+            found.add(t)
+        longest = max(found, key=len, default='')
+        if len(longest) >= 9 and all(t in longest for t in found) and any(
+                l['text'].strip() == longest and .9*w < l['w'] < 1.1*w for l in lines):
+            return longest
+        return None
+
+    for folder in folders:
+        pages = list_pages(folder)
+        if not 0 < j < len(pages)-1:
+            continue
+        donor = read(pages[j])
+        rect = isolated_logo(donor)
+        if not rect or min(np.divide(donor.shape[:2], en.shape[:2])) < gain:
+            continue
+        x, y, w, h = rect
+        if w < gain*left[2] or h < gain*left[3]:
+            continue
+        if any(match(Feat(read(english[i+d])), Feat(read(pages[j+d])))[1] < 100 for d in (-1, 1)):
+            continue
+        reads = EnglishWords([english[i], pages[j]], scale=1, script=re.compile(r"\S")).result() or {}
+        token = word(reads.get(english[i], []), left)
+        if not token or token != word(reads.get(pages[j], []), rect):
+            continue
+        # Transfer only the intact logo and its antialiased rim, at native scale.
+        canvas = np.full_like(base, 255)
+        H, W = base.shape[:2]
+        u = round((x+w/2)*W/donor.shape[1] - w/2)
+        v = round((y+h/2)*H/donor.shape[0] - h/2)
+        if min(u, v, W-u-w, H-v-h) < 10:
+            continue
+        canvas[v-10:v+h+10, u-10:u+w+10] = donor[y-10:y+h+10, x-10:x+w+10]
+        return canvas, dict(text=token, donor=str(pages[j]), sha256=hashlib.sha256(canvas).hexdigest())
+    return None
+
+
+def title_candidate(pairs, i):
+    """Only a single unaccounted page bounded by strong registrations."""
+    if not 0 < i < len(pairs)-1:
+        return None
+    _, prev, a, n = pairs[i-1]
+    _, following, b, m = pairs[i+1]
+    if (type(prev) is int and type(following) is int and following == prev+2
+            and a is not None and b is not None and min(n, m) >= 100):
+        return prev+1
+    return None
+
+
+def finish_verification(out, plan, en_pages, sources, reports, remaining, *, strict=False):
+    """Keep failed strict composites for review without inserting fallback pages."""
+    final, pages, held = [], [], []
     for k, (indices, src, reason) in enumerate(plan):
         info = reports.get(k, {})
         info.update(english=indices, source=src, first_output=len(final), reason=reason)
         pages.append(info)
-        if info.get("failures"):
+        if strict and src is None and reason == "colour" and not is_coloured_page(read(en_pages[indices[0]])):
+            # A coloured foreign page or the other leaf of a spread can
+            # trigger a copy even when this English leaf is grayscale.
+            info["reason"] = reason = "grayscale colour mismatch"
+        if strict and (info.get("failures") or (src is None and reason != "colour")):
+            held.append(k)
+            info["reason"] = reason or "held hybrid"
+            info["review_file"] = f"held/{k:03d}.png"
+            final.append((indices, src, info["reason"]))
+        elif info.get("failures"):
             info["reason"] = "visual fallback"
             final.extend(([i], None, "visual fallback") for i in indices)
         else:
@@ -7870,24 +8973,64 @@ def finish_verification(out, plan, en_pages, sources, reports, remaining):
     errors = []
     if [i for ids, _, _ in final for i in ids] != list(range(len(en_pages))):
         errors.append("English page order or coverage")
+    by_output = {p["first_output"]: p for p in pages}
     for k, (indices, src, _) in enumerate(final):
         img = read(out / f"{k:03d}.png")
+        # Spreads can expand into multiple copies before this page.
+        # Check the bytes actually printed after repairs and reordering.
+        page = by_output.get(k, {})
+        accepted = [r for r in page.get("comic_vision", {}).get("vector_type", [])
+                    if r["accepted"]]
+        outlines = [part for key in ("outlined_extensions", "outlined_titles")
+                    for part in page.get("comic_vision", {}).get(key, [])]
+        if (accepted or outlines) and src is not None:
+            import visual_qa
+            printed = visual_qa.gray(img)
+            for part in outlines:
+                x, y, u, v = part["box"]
+                part["intact"] = hashlib.sha256(printed[y:v, x:u].tobytes()).hexdigest() == part["digest"]
+                if not part["intact"]:
+                    errors.append(f"page {k}: altered outlined caption at {part['box']}")
+                    page.setdefault("failures", []).append(
+                        dict(checks=["altered outlined caption"], box=part["box"]))
+            for line in accepted:
+                import vector_type
+                line["intact"] = vector_type.line_digest(printed, line) == line["digest"]
+                if not line["intact"]:
+                    errors.append(f"page {k}: altered vector lettering at {line['box']}")
+                    page.setdefault("failures", []).append(
+                        dict(checks=["altered vector lettering"], box=line["box"]))
+            if strict and k not in held and page.get("failures"):
+                held.append(k)
+                page.update(reason="held hybrid", review_file=f"held/{k:03d}.png")
+                final[k] = (indices, src, page["reason"])
         if src is None:
             if not np.array_equal(img, read(en_pages[indices[0]])):
                 errors.append(f"page {k}: English copy differs")
+        elif page.get("alternate_logo") and hashlib.sha256(img).hexdigest() != page["alternate_logo"]["sha256"]:
+            errors.append(f"page {k}: alternate logo pixels differ")
+        elif page.get("shared_title") and not np.array_equal(img, read(sources[src])):
+            errors.append(f"page {k}: shared title pixels differ")
         elif img.shape != read(sources[src]).shape:
             errors.append(f"page {k}: source dimensions differ")
     if remaining is not None:
         remaining = [dict(r, page=pages[r["page"]]["first_output"]) for r in remaining
-                     if not pages[r["page"]].get("failures")]
-    passed = remaining == [] and not errors
+                     if strict or not pages[r["page"]].get("failures")]
+    if held:
+        (out / "held").mkdir(exist_ok=True)
+        for k in held:
+            (out / f"{k:03d}.png").replace(out / pages[k]["review_file"])
+            print(f"page {k:03d}: withheld for review ({pages[k]['reason']})")
+    passed = remaining == [] and not errors and not held
     report = dict(verified=passed, pages=pages, remaining=remaining, integrity_errors=errors)
+    if held:
+        report["held_pages"] = held
     path = out / "verification.json"
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     tmp.replace(path)
     print(f"visual: {sum(len(p.get('repairs', [])) for p in pages)} line repairs, "
-          f"{sum(p['reason'] == 'visual fallback' for p in pages)} rejected hybrids, "
+          f"{len(held) + sum(p['reason'] == 'visual fallback' for p in pages)} rejected pages, "
           f"{sum(len(p.get('ocr_disagreements', [])) for p in pages)} OCR disagreements, report {path}")
     for error in errors:
         print(f"verify: {error}")
@@ -7903,6 +9046,15 @@ def main(argv=None):
     ap.add_argument("--debug", action="store_true", help="also write mask overlays")
     ap.add_argument("--keep-sfx", action="store_true", default=keep_source_sfx(),
                     help="retain identified source sound effects and suppress their English counterparts")
+    ap.add_argument("--vector-fonts", type=Path, metavar="FILE",
+                    help="fit verified dialogue using a local TTF, OTF, Wild Words ZIP or Meanwhile ZIP")
+    ap.add_argument("--font-inventory", type=Path, metavar="JSON",
+                    help="compare local inventory faces per line against the --vector-fonts baseline")
+    ap.add_argument("--type-series", help="lettering profile name, inferred from English page names by default")
+    ap.add_argument("--type-model", type=Path, metavar="FILE",
+                    help="trained font face and blur estimator")
+    ap.add_argument("--comic-vision", type=Path, metavar="WEIGHTS",
+                    help="local RT-DETRv2 comic model for verified Portuguese SFX runs")
     ap.add_argument("--src-lang", default="th",
                     help="language of the high-res source edition (default: th). Any other value is "
                          "treated as Latin script (fr, es...): leftover source text is then found by "
@@ -7913,6 +9065,8 @@ def main(argv=None):
     ap.add_argument("--no-lens", action="store_true", help="skip the Google Lens leftover-Thai check")
     ap.add_argument("--verify", action="store_true",
                     help="check lettering, artwork, OCR and page integrity and write verification.json")
+    ap.add_argument("--strict-chapter", action="store_true",
+                    help="require verification and withhold non-colour fallback pages")
     ap.add_argument("--black", type=int, metavar="N", help="Thai black point for the levels fix (default: measured)")
     ap.add_argument("--min-gain", type=float, default=1.25,
                     help="skip the transplant when Thai is less than this many times the English resolution")
@@ -7943,6 +9097,17 @@ def main(argv=None):
                          f".pth/.safetensors path; weights download to {MODEL_DIR} on first use. "
                          f"Needs spandrel (+ torch for a GPU)")
     a = ap.parse_args(argv)
+    if a.strict_chapter:
+        a.verify = True
+    if a.font_inventory and not a.vector_fonts:
+        ap.error("--font-inventory requires --vector-fonts")
+    if a.type_model and not a.vector_fonts:
+        ap.error("--type-model requires --vector-fonts")
+    if a.vector_fonts and not a.comic_vision:
+        ap.error("--vector-fonts requires --comic-vision")
+    if a.comic_vision and (not a.verify or not a.keep_sfx or a.src_lang != "pt"
+                           or a.replace_english or a.no_rebuild):
+        ap.error("--comic-vision requires --verify --keep-sfx --src-lang pt and background reconstruction")
     if a.replace_english:
         a.src_lang = "en"
     if a.verify:
@@ -7972,16 +9137,42 @@ def main(argv=None):
     # English defines the reading order. A complete grayscale spread occupies one
     # slot. Copies always get one slot per English original, even on a spread.
     plan = list(output_plan(pairs, en_feats, th_feats, a.min_gain))
+    strict = a.strict_chapter or (a.keep_sfx and a.src_lang == "pt")
     if out in (Path(a.en_dir).resolve(), Path(a.th_dir).resolve()):
         sys.exit("output directory must be separate from the input chapters")
     if any(int(p.stem) >= len(plan) for p in out.glob("*.png") if p.stem.isdecimal()):
         sys.exit("stale numbered pages in output directory, use a fresh directory")
     inputs = {}
     source_index = {}
+    shared_titles = {}
     for k, (indices, src, reason) in enumerate(plan):
         if src is None:
             i, = indices
             dest = out / f"{k:03d}.png"
+            if strict and reason in ("unmatched", "sparse title") and not a.keep_sfx and not a.replace_english:
+                candidate = title_candidate(pairs, i)
+                if candidate is not None:
+                    title = common_title(en_feats[i].img, th_feats[candidate].img,
+                                         en_pages[i], th_pages[candidate], a.min_gain)
+                    if title:
+                        copy_english(th_pages[candidate], dest, th_feats[candidate].img)
+                        plan[k] = (indices, candidate, None)
+                        shared_titles[k] = dict(shared_title=title, lines=[], failures=[])
+                        print(f"page {k:03d}: matching framed title, source pixels preserved")
+                        continue
+            if (strict and reason in ("unmatched", "sparse title") and a.keep_sfx and a.comic_vision
+                    and a.donor and not a.no_rebuild and (candidate := title_candidate(pairs, i)) is not None):
+                logo = alternate_logo(en_pages, th_pages, i, candidate, a.donor, a.min_gain)
+                if logo:
+                    canvas, record = logo
+                    gray = visual_qa.gray(canvas)
+                    issues, warnings = visual_qa.audit_print(gray, gray, gray, [])
+                    write_page(dest, canvas)
+                    plan[k] = (indices, candidate, None)
+                    shared_titles[k] = dict(alternate_logo=record, lines=[], failures=issues,
+                                            comic_vision=dict(warnings=warnings))
+                    print(f"page {k:03d}: verified native title from {record['donor']}")
+                    continue
             copy_english(en_pages[i], dest, en_feats[i].img)
             print(f"page {k:03d}: copied English {i:03d} ({reason})")
             continue
@@ -7989,7 +9180,7 @@ def main(argv=None):
         inputs[k] = [(i, en_feats[i].img, pairs[i][2]) for i in indices]
     if not inputs:
         if a.verify:
-            plan, _, passed = finish_verification(out, plan, en_pages, th_pages, {}, [])
+            plan, _, passed = finish_verification(out, plan, en_pages, th_pages, shared_titles, [], strict=strict)
             if not passed:
                 return None
         print(f"wrote {len(plan)} pages to {out}")
@@ -8005,6 +9196,18 @@ def main(argv=None):
 
     sr = SuperRes(a.sr) if a.sr else None
     donors = Donors(a.donor) if a.donor and not a.no_rebuild else None
+    detector = None
+    vision_data = {}
+    typesetter = None
+    if a.vector_fonts:
+        import vector_type
+        series = a.type_series or vector_type.infer_series(en_pages[0])
+        typesetter = vector_type.Typesetter(a.vector_fonts, a.type_model, series=series,
+                                            inventory=a.font_inventory)
+    if a.comic_vision:
+        import comic_vision
+        detector = comic_vision.Detector(a.comic_vision, a.comic_vision.parent / "vision-cache")
+        print(f"comic vision: {detector.device} {detector.dtype}")
     if donors:
         print(f"donor editions: {len(a.donor)} ({', '.join(str(len(e)) for e in donors.eds)} pages)")
 
@@ -8014,8 +9217,10 @@ def main(argv=None):
     footer_masks = {}
     footer_effects = {}
     badge_conflicts = set()
-    sfx_pages = {}  # page -> sound effects kept from the source (MT_KEEP_SFX)
+    sfx_heights = {}
     effect_lines = {}
+    import reverse_effect
+    effect_probes = {}
     suppressed = {}
     end_fill = {}  # page -> source end-plate rects filled from a donor
     unresolved_end = set()
@@ -8119,15 +9324,20 @@ def main(argv=None):
             words = {i: found.get(en_pages[i], []) for i in used}
             print(f"lens words: {sum(len(v) for v in words.values())} English line(s) on {len(used)} page(s)")
     plates = {}
+    footer_print = None
     last = len(en_pages) - 1
     if words and last in words:
         plate_rx = SAME_LANGUAGE_END_PLATE if a.replace_english else END_PLATE
         plates[last] = end_plate(inputs[len(plan) - 1][-1][1], words[last], plate_rx)
+        if a.keep_sfx and a.src_lang == "pt":
+            footer_print = english_footer(inputs[len(plan) - 1][-1][1], words[last])
         words[last] = without_end_plate(words[last], plate_rx)
         if plates[last]:
             print(f"end plate: {len(plates[last])} on English page {last:03d}, left out")
 
     del inputs
+    notice_sources = ([(en_pages[i], [b.copy() for b in rows]) for i, rows in sorted(words.items())]
+                      if words and detector else ())
     src_found = (src_lines.result() or {}) if src_lines is not None else {}
     if src_lines is not None:
         print(f"lens source lines: {sum(len(v) for v in src_found.values())} on {len(src_found)} page(s)")
@@ -8171,21 +9381,40 @@ def main(argv=None):
                 en_boxes=en_src_boxes(page_words, affines), en_src=en_sfx, want_source_balloon=True,
                 kana_boxes=en_src_boxes(kana, affines), want_speech=True, want_repeated_labels=True,
                 want_caption=True, want_paired=True)
-            keep, text_src, core, _, source_balloon, *_rest = sfx_masks
-            if a.verify and latin_src and not a.replace_english:
+            keep_src, text_src, core = sfx_masks[:3]
+            # A small emblem inside a translated notice can look like
+            # a label. The matched rules and stacked rows establish that
+            # it belongs to the document before we classify retained ink.
+            if page_words:
+                for ws, (_, en, warp, *_) in zip(page_words, prep[k]):
+                    sign = clipped_notice(cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), en, warp, ws,
+                                          src_found[source_pages[k]])
+                    if sign:
+                        (left, right, end), _ = sign
+                        keep_src[:end,left:right] = core[:end,left:right] = False
+                        text_src[:end,left:right] = True
+            sfx_heights[k] = Hk
+            if latin_src and not a.replace_english:
                 suppressed[k] = []
-                effect_lines[k] = source_effect_lines(src_found[source_pages[k]], core, text_src)
-            # Source lines classified as translated speech are already handled by
-            # the lettering pass. Do not let the final Lens residue sweep repaint
-            # their original words after the composite.
-            sfx_pages[k] = keep | source_balloon | text_src
-            # (the source's title logo kept as printed is no leftover line: a soft English
-            # logo over it, Ichi 107 p0, and the logo's own romanization stays)
-            for i, en, Wf, *_ in prep[k]:
-                for _, printed in soft_logo_boxes(cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), en, Wf,
-                                                  words[i] if words else None, text_src):
-                    sfx_pages[k] = sfx_pages[k] | printed
-        dn = donors.for_page(cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), source_index[k]) if donors else None
+                effect_lines[k] = source_effect_lines(src_found[source_pages[k]], core, text_src,
+                                                      en_src_boxes(page_words, affines))
+        master_records = []
+        reference_cache = None
+        registration_masks = []
+
+        def references():
+            nonlocal reference_cache
+            if reference_cache is None:
+                import caption_layers
+                editions = donors.for_page(visual_qa.gray(th_l), source_index[k]) if donors else []
+                registration_masks.extend(valid for _, valid in editions)
+                reference_cache = [caption_layers.unlettered(d, valid, detector.page(d))
+                                   for d, valid in editions]
+            return reference_cache
+
+        # Vision mode uses alternate prints only for confirmed texture losses.
+        # Unrestricted donor filling can introduce a second edition's lettering.
+        dn = donors.for_page(cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), source_index[k]) if donors and not detector else None
         proof = visual_qa.Reference(th_l.shape[:2]) if a.verify else None
         res, en_all, en_valid, full, lstats, sregions = transplant_page(
             th_l, items, dbg, local=not a.no_local_align,
@@ -8194,7 +9423,138 @@ def main(argv=None):
             sr_everywhere=regular, tone=regular and not a.no_tone, curve=not a.no_curve,
             src_words=None if a.no_words else src_found.get(source_pages[k]),
             exclude=[None if src_end else plates.get(i) for i, *_ in prep[k]], rebuild=not a.no_rebuild,
-            donors=dn, sfx_masks=sfx_masks, proof=proof, keep_sfx=a.keep_sfx, suppressed=suppressed.get(k))
+            donors=dn, sfx_masks=sfx_masks, proof=proof, keep_sfx=a.keep_sfx, suppressed=suppressed.get(k),
+            notice_sources=notice_sources, master_pass=(references, master_records) if detector else None)
+        if detector:
+            src = visual_qa.gray(th_l)
+            if sfx_masks is not None and words:
+                restore_sound_rims(res, th_l, cv2.cvtColor(en_sfx, cv2.COLOR_GRAY2BGR),
+                                   src_found[source_pages[k]], en_src_boxes(page_words, affines))
+            if sfx_masks is None:
+                en_sfx = proof.ref
+            gray = visual_qa.gray(res)
+            if sfx_masks is not None:
+                comic_vision.restore_effect_contours(gray, src, effect_lines.get(k, []),
+                                                     src_found[source_pages[k]], [line[1] for line in proof.lines])
+            detections = [detector.page(view) for view in (src, gray, en_sfx)]
+            protected = (proof.flags & 5) != 1
+            if sfx_masks is not None:
+                protected |= core
+            def enhanced_guide():
+                return np.minimum.reduce([
+                    visual_qa.gray(warp_lettering(en, up, warp, scale, src.shape[::-1]))
+                    for en, up, warp, _, scale, _ in items])
+            info = comic_vision.compose(src, en_sfx, gray, [line[1] for line in proof.lines],
+                                        protected, detections, references, sys.modules[__name__],
+                                        enhanced_guide if sr else None, proof=proof)
+            import caption_layers
+            info["master"] = master_records
+            info["recovered_type"] = caption_layers.finish_type(
+                gray, proof.ref, proof.lines, ((proof.flags & 7) == 1) & ~protected)
+            import print_recovery
+
+            def registered_prints():
+                return [(d, safe, valid) for (d, safe), valid in zip(references(), registration_masks)]
+
+            recovered, info["recovery"] = print_recovery.recover(
+                src, proof.ref, gray, proof.lines, ((proof.flags & 7) == 1) & ~protected,
+                registered_prints, sys.modules[__name__])
+            proof.mark_reference_art(recovered)
+            info["removed_annotations"].extend(comic_vision.edge_fragments(
+                src, en_sfx, gray, [line[1] for line in proof.lines], effect_lines.get(k, []),
+                suppressed.get(k, [])))
+            for pair in info["removed_annotations"]:
+                x, y, u, v = pair["box"]
+                # A later lettering repair must not paste the suppressed label back.
+                proof.flags[y:v, x:u] |= 2
+            if k in effect_lines:
+                import caption_layers
+                info["redraws"] = caption_layers.prefer_redraws(
+                    src, en_sfx, gray, effect_lines[k], suppressed[k], text_src | sfx_masks[3],
+                    [line[1] for line in proof.lines])
+            allowed = ((proof.flags & 7) == 1) & ~protected
+            for *_, sl, inside in effect_lines.get(k, []):
+                allowed[sl][inside] = False
+            for redraw in info.get("redraws", []):
+                if redraw["decision"] == "english":
+                    x, y, u, v = redraw["box"]
+                    allowed[y:v, x:u] = False
+            if k in effect_lines:
+                import print_details
+                import print_mosaic
+                bare = caption_layers.unlettered(src, np.ones_like(allowed), detections[0])[1]
+                restored, info["print_mosaic"] = print_mosaic.restore(
+                    src, proof.ref, gray, allowed, proof.lines, bare, registered_prints,
+                    match_caption_print)
+                proof.mark_reference_art(restored)
+                restored, info["print_details"] = print_details.exposed_print(
+                    src, proof.ref, gray, allowed & ~restored, proof.lines, src_found[source_pages[k]], sys.modules[__name__], registered_prints)
+                proof.mark_reference_art(restored)
+            info["outlined_extensions"] = caption_layers.outlined_extensions(
+                src, proof.ref, gray, proof.lines, allowed)
+            for part in info["outlined_extensions"]:
+                x, y, u, v = part["box"]
+                allowed[y:v, x:u] = False
+                proof.mark_reference_art(np.s_[y:v, x:u])
+            # Restore the frame before signing overlapping vector line crops.
+            # The SFX, redraw and recovered extension masks already apply here.
+            if donors:
+                frames = print_recovery.balloon_frames(
+                    src, proof.ref, gray, proof.lines, allowed, registered_prints)
+                proof.mark_reference_art(frames)
+                info["recovery"]["balloon_frames"] = int(frames.sum())
+            if k in effect_lines:
+                known = len(effect_lines[k])
+                info["reverse_effects"] = reverse_effect.restore(
+                    src, proof.ref, gray, proof.lines, src_found[source_pages[k]], text_src,
+                    effect_lines[k], suppressed[k], _likely_english_dialogue)
+                for *_, sl, inside in effect_lines[k][known:]:
+                    probe = reverse_effect.edge_probe(src[sl], proof.ref[sl], inside)
+                    effect_probes.setdefault(k, []).append((sl, probe))
+                    proof.flags[sl][inside] |= 2
+                    allowed[sl][inside] = False
+                import print_details
+                known = len(effect_lines[k])
+                info["vertical_redraws"] = print_details.vertical_redraws(
+                    src, proof.ref, gray, src_found[source_pages[k]], proof.lines, effect_lines[k])
+                for *_, sl, inside in effect_lines[k][known:]:
+                    proof.flags[sl][inside] |= 2
+                    allowed[sl][inside] = False
+            if typesetter is not None:
+                info["scan_contours"] = []
+                info["vector_type"] = typesetter.apply(
+                    proof.ref, gray, proof.lines, allowed, contours=info["scan_contours"])
+                fits = sum(row["accepted"] for row in info["vector_type"])
+                info["lettering_coverage"] = dict(attempts=len(info["vector_type"]), fits=fits,
+                                                  contours=len(info["scan_contours"]))
+                info["lettering_coverage"]["unresolved"] = [
+                    dict(text=r["text"], box=r["box"], reason=r.get("reason", "unconfirmed components"))
+                    for r in info["vector_type"]
+                    if not r["accepted"] or r.get("unfitted_components") != 0 or r.get("partial")
+                    or r.get("unconfirmed_characters")]
+                if not fits and len(info["vector_type"]) >= 10:
+                    info.setdefault("warnings", []).append(dict(check="no fitted lettering", attempts=len(info["vector_type"])))
+                proof.preserve_typesetting(info["vector_type"])
+                proof.cleared.extend(tuple(b) for r in info["vector_type"] for b in r.get("cleared", ()))
+                info["scan_captions"] = vector_type.scan_captions(
+                    proof.ref, gray, proof.lines, allowed, info["vector_type"])
+                for row in info["vector_type"] + info["scan_captions"]:
+                    if row.get("accepted", True) or "scan_edges" in row:
+                        x, y, u, v = row["box"]
+                        allowed[y:v, x:u] = False
+            info["outlined_titles"] = caption_layers.outlined_titles(
+                src, proof.ref, gray, proof.lines, allowed)
+            for part in info["outlined_titles"]:
+                x, y, u, v = part["box"]
+                proof.mark_reference_art(np.s_[y:v, x:u])
+            edits = gray != visual_qa.gray(res)
+            res[edits] = gray[edits, None]
+            # Grayscale conversion can change an apparently monochrome JPEG
+            # by one channel level. Keep the verified source bytes verbatim.
+            for token, *_, sl, inside in effect_lines.get(k, []):
+                if token == "reverse-drawing":
+                    res[sl][inside] = th_l[sl][inside]
+            vision_data[k] = (info, _pack_img(en_sfx))
         if a.replace_english and k == len(plan) - 1:
             badge = source_badge(cv2.cvtColor(th, cv2.COLOR_BGR2GRAY))
             if badge is not None:
@@ -8220,8 +9580,29 @@ def main(argv=None):
             end_fill[k] = fill_src_end(res, cv2.cvtColor(th_l, cv2.COLOR_BGR2GRAY), src_found[source_pages[k]], dn)
             if end_fill[k]:
                 print(f"source end plate: {len(end_fill[k])} on page {k:03d}, filled from another edition")
+            elif strict and not a.keep_sfx and not a.replace_english and plates.get(last):
+                end_fill[k] = clear_paper_footer(res, th_l, src_found[source_pages[k]])
             elif a.keep_sfx and a.src_lang == "pt":
-                filled = fill_portuguese_end(res, th_l, src_found[source_pages[k]], en_all, en_valid)
+                filled = None
+                if detector and donors:
+                    import print_details
+                    pattern = re.compile(r"^\s*continua[.!…\s]*$", re.I)
+                    footer = [w for w in src_found[source_pages[k]] if w["y"] > .82*len(src)
+                              and pattern.match(w["text"])]
+                    boxes = end_plate(th_l, footer, pattern)
+                    if len(boxes) == 1:
+                        x, y, w, h = map(int, boxes[0])
+                        box = (max(0,x), max(0,y), min(src.shape[1],x+w), min(len(src),y+h))
+                        x,y,u,v = box
+                        if not any(l < u and r > x and t < v and b > y for _,(l,t,r,b),_,_ in proof.lines):
+                            patch = print_details.clean_footer(src, box, registered_prints())
+                            if patch is not None:
+                                res[y:v,x:u] = patch[...,None]
+                                filled = [box]
+                                info["donor_footer"] = dict(box=box, digest=hashlib.sha256(patch.tobytes()).hexdigest())
+                if filled is None:
+                    filled = fill_portuguese_end(res, th_l, src_found[source_pages[k]], en_all,
+                                                 en_valid, footer_print)
                 if filled is None:
                     unresolved_end.add(k)
                 else:
@@ -8237,8 +9618,6 @@ def main(argv=None):
         del items, en_all, en_valid
         # the page's inputs are done with: only the English page indices are read later
         prep[k] = [(i, None, None, None, None, None) for i, *_ in prep[k]]
-        if k in sfx_pages:  # read later only at box centres
-            sfx_pages[k] = (np.packbits(sfx_pages[k], axis=1), sfx_pages[k].shape)
         write_page(out / f"{k:03d}.png", res)
         del source_images[k]
         if page_B > 0:
@@ -8278,33 +9657,52 @@ def main(argv=None):
         residue = lens_residue(list(files), latin)
         if latin is not None:
             for f in residue:
+                if not residue[f]:
+                    continue
                 img = cv2.imread(f)
                 res_k = tuple(map(_unpack_img, results[files[f]]))
                 residue[f] = [b for b in residue[f] if not shared_art(img, *res_k, b)]
         for f, boxes in residue.items():
             if files[f] in badges:
                 boxes = [b for b in boxes if not badge_contains(badges[files[f]], b)]
-            sk = sfx_pages.get(files[f])
-            if sk is not None:
-                bits, (sh, sw) = sk
-                at = lambda y, x: (bits[y, x >> 3] >> (7 - (x & 7))) & 1
-                boxes = [b for b in boxes if not at(min(int(b["y"] + b["h"] / 2), sh - 1),
-                                                    min(int(b["x"] + b["w"] / 2), sw - 1))]
+            # Do not exempt the broad source-effect mask here. It contains speech and
+            # other uncertain regions used during compositing. Only the later exact
+            # pixel/effect check may retain a source label. Letting a final OCR residue
+            # reach patch_residue is what repairs stylized Portuguese dialogue that the
+            # initial source OCR missed.
             ef = end_fill.get(files[f], [])
             boxes = [b for b in boxes if not any(x0 <= b["x"] + b["w"] / 2 < x1 and y0 <= b["y"] + b["h"] / 2 < y1
                                                  for x0, y0, x1, y1 in ef)]
+            # A retained Portuguese effect can be read again by the final OCR
+            # pass. Preserve it only when its exact source pixels are still
+            # intact and its box matches a classified effect label. This is a
+            # narrow ownership check, unlike the broad source-effect mask,
+            # so missed dialogue still reaches the donor patch.
+            labels = effect_lines.get(files[f], [])
+            if boxes and labels:
+                source = cv2.LUT(read(source_pages[files[f]]), levels_lut(page_black.get(files[f], B)))
+                retained = retained_reads(boxes, labels, source, read(f))
+                boxes = [b for b in boxes if id(b) not in retained]
             if boxes:
                 k = files[f]
                 print(f"page {k:03d}: patching {len(boxes)} leftover source line(s): "
                       + ", ".join(b["text"][:20] for b in boxes))
+                # This OCR pass runs after compositing and therefore can find
+                # source text that was absent from the original editable mask.
+                # Record the exact boxes before verification so removing that
+                # text is checked as lettering work, never mistaken for an art
+                # change that forces a held-page fallback.
+                if k in proofs:
+                    proofs[k].allow_boxes([(b["x"], b["y"], b["x"] + b["w"], b["y"] + b["h"])
+                                      for b in boxes])
                 img = cv2.imread(f)
-                patch_residue(img, *map(_unpack_img, results[k]), boxes)
+                patch_residue(img, *map(_unpack_img, results[k]), boxes, labels=labels)
                 if k in badges:
                     keep = footer_masks[k]
                     img[keep] = read(source_pages[k])[keep]
                 write_page(f, img)
         if a.verify:
-            reports, final_reads = {}, {}
+            reports, final_reads = dict(shared_titles), {}
             for f, k in files.items():
                 img = read(f)
                 raw_source = read(source_pages[k])
@@ -8315,6 +9713,29 @@ def main(argv=None):
                 inspect_source = raw_source if np.array_equal(img, raw_source) else source
                 reports[k] = proofs.pop(k).inspect(visual_qa.gray(inspect_source), img,
                                                    end_fill.get(k, []))
+                if k in vision_data:
+                    info, packed = vision_data.pop(k)
+                    issues, warnings = visual_qa.audit_print(
+                        visual_qa.gray(inspect_source), _unpack_img(packed), visual_qa.gray(img),
+                        [line["box"] for line in reports[k]["lines"]],
+                        (lambda s=raw_source, i=source_index[k]: donors.for_page(visual_qa.gray(s), i))
+                        if donors else None)
+                    import print_audit
+                    learned = print_audit.inspect(visual_qa.gray(inspect_source), visual_qa.gray(img),
+                                                  [line["box"] for line in reports[k]["lines"]], detector.device)
+                    reports[k]["comic_vision"] = dict(info, warnings=warnings + learned + info.get("warnings", []))
+                    reports[k]["failures"].extend(issues)
+                    if "donor_footer" in info:
+                        x,y,u,v = info["donor_footer"]["box"]
+                        if hashlib.sha256(visual_qa.gray(img[y:v,x:u]).tobytes()).hexdigest() != info["donor_footer"]["digest"]:
+                            reports[k]["failures"].append({"checks": ["damaged donor footer"]})
+                    for redraw in info.get("redraws", []):
+                        if redraw["decision"] == "english":
+                            x,y,u,v = redraw["box"]
+                            patch = visual_qa.gray(img[y:v,x:u])
+                            if hashlib.sha256(patch.tobytes()).hexdigest() != redraw["digest"]:
+                                reports[k]["failures"].append(dict(checks=["damaged English redraw"],
+                                                                  box=redraw["box"]))
                 if a.replace_english and not end_fill.get(k):
                     visual_qa.restore_source_screen(raw_source, img, reports[k],
                                                     src_found.get(source_pages[k], []))
@@ -8349,13 +9770,19 @@ def main(argv=None):
                         reports[k]["checked_effect_boxes"] = len(effect_lines[k])
                         reports[k]["suppressed_labels"] = sorted({s[-1] for s in suppressed[k]})
                         damage = damaged_effects(effect_lines[k], source, output)
+                        if k in effect_probes:
+                            clipped = reverse_effect.clipped_pixels(effect_probes[k], output)
+                            reports[k]["clipped_effect_pixels"] = clipped
+                            if clipped:
+                                reports[k]["failures"].append({"checks": ["clipped sound effect"], "pixels": clipped})
                         if damage:
                             reports[k]["failures"].append({"checks": ["damaged sound effect"], "labels": damage})
                         duplicates = duplicate_effects(suppressed[k], final_reads.get(f, []), source, output)
                         if duplicates:
                             reports[k]["failures"].append({"checks": ["duplicate sound effect"], "labels": duplicates})
+                        retained = retained_reads(hits, effect_lines[k], source, output)
                         for hit in hits:
-                            if printed_effect(hit, effect_lines[k], source, output):
+                            if id(hit) in retained:
                                 reports[k].setdefault("retained_effects", []).append(hit)
                                 remaining.remove(hit)
                 if a.replace_english and remaining:
@@ -8363,16 +9790,14 @@ def main(argv=None):
                 for f, reads in final_reads.items():
                     k = files[f]
                     visual_qa.compare_reads(reports[k], reads)
-                    if a.keep_sfx and a.src_lang == "pt" and k in sfx_pages:
-                        _, (height, _) = sfx_pages[k]
+                    if a.keep_sfx and a.src_lang == "pt" and k in sfx_heights:
+                        height = sfx_heights[k]
                         if uncertain_small_print(reports[k], height, strict=True):
                             reports[k]["failures"].append({"checks": ["unverified small print"]})
                 # A source line that survives the final residue pass means the donor
                 # lettering was not aligned well enough to make a safe hybrid.  Do
                 # not leave that page in the output with untranslated source text.
-                # Marking it as a normal verification failure lets finish_verification
-                # copy the complete English original and keeps the page-level decision
-                # visible in the report.
+                # The report retains the failed labels and their page indices.
                 if remaining:
                     by_page = {}
                     for item in remaining:
@@ -8382,7 +9807,8 @@ def main(argv=None):
                             "checks": ["unresolved source text"],
                             "labels": sorted(set(texts)),
                         })
-            plan, remaining, verified = finish_verification(out, plan, en_pages, th_pages, reports, remaining)
+            plan, remaining, verified = finish_verification(
+                out, plan, en_pages, th_pages, reports, remaining, strict=strict)
             if remaining is None:
                 print("verify: Lens pass failed, results unknown")
             else:
@@ -8393,6 +9819,9 @@ def main(argv=None):
                           f'{r["x"]},{r["y"]},{r["w"]},{r["h"]}')
                 print(f"verify: ignored {ignored} tiny detection(s)")
     print(f"wrote {len(plan)} pages to {out}")
+    if detector:
+        print(f"comic vision: {detector.inferred} views on {detector.device} in "
+              f"{detector.seconds:.2f}s, {detector.hits} cache hits")
     if sr:
         print(f"sr: {sr.name} on {'cuda' if sr.cuda else 'cpu'}: {sr_stats['time']:.1f}s of upscaling "
               f"for {sum(len(v) for v in prep.values())} pages, peak {sr_stats['peak'] / 2**20:.0f} MiB VRAM")

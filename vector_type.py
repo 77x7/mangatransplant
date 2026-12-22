@@ -1,0 +1,1269 @@
+"""Fit an existing English line to supplied font outlines. Never infer new dialogue."""
+
+import hashlib
+import json
+import re
+import zipfile
+from functools import lru_cache
+from io import BytesIO
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import ImageFont
+
+FACES = ("Roman", "Italic", "Bold Italic")
+SIZE = 96
+
+
+def normalize(text):
+    """Wild Words has a crossbar I for the pronoun and a narrow i inside words."""
+    s = text.translate(
+        str.maketrans(
+            {"’": "'", "‘": "'", "“": '"', "”": '"', "…": "...", "‑": "-", "‐": "-"}
+        )
+    )
+    # Hand-lettered digits can be indistinguishable from O, B and S.
+    if re.search("[a-z0-9]", s) or not re.fullmatch(r"[ -~]+", s):
+        return ""
+    return re.sub(r"(?<=[A-Z])I|I(?=[A-Z])", "i", s.strip())
+
+
+def partial_word(text, box, lines):
+    """A wider OCR observation can veto a fragment even if its own fit fails."""
+    x, y, u, v = box
+    token = text.strip().upper()
+    for other, (a, b, c, d), _, _ in lines:
+        if len(other) <= len(token) or c-a < u-x + 3:
+            continue
+        if min(c, u) - max(a, x) < .88 * (u-x):
+            continue
+        if min(v, d) - max(y, b) < .72 * (v-y):
+            continue
+        # Permit a complete word inside a phrase. Apostrophes are part
+        # of a word, and a cut through a second word also vetoes a phrase.
+        phrase = other.upper()
+        if token in phrase and not re.search(
+            r"(?<![A-Z0-9'’])" + re.escape(token) + r"(?![A-Z0-9'’])", phrase
+        ):
+            return True
+    return False
+
+
+def series_key(title):
+    return re.sub("[^a-z0-9]", "", title.casefold())
+
+
+def infer_series(path):
+    # mloader prefixes some filenames with a zero-based page number.
+    title = re.sub(r"^\d+\s*-\s*", "", Path(path).stem)
+    return title.split(" - ")[0]
+
+
+def form_text(text, alternate):
+    # normalize() has already separated the stand-alone I from internal i.
+    return "".join(ch.lower() if alternate and ch != "I" else ch for ch in text)
+
+
+def override_positions(text):
+    for i, ch in enumerate(text):
+        if (
+            ch.isalpha()
+            and ch.upper() != "I"
+            and (not i or text[i - 1].lower() != ch.lower())
+            and text[i + 1 : i + 2].lower() != ch.lower()
+        ):
+            yield i
+
+
+class Fonts:
+    def __init__(self, path):
+        from fontTools.ttLib import TTFont
+
+        path = Path(path)
+        self.alternates = path.suffix.lower() not in {".ttf", ".otf"}
+        if not self.alternates:
+            if path.stat().st_size > 4_000_000:
+                raise ValueError("Oversized font")
+            raw = [path.read_bytes()]
+            with TTFont(BytesIO(raw[0])) as font:
+                self.family = font["name"].getBestFamilyName()
+                self.styles = (font["name"].getBestSubFamilyName(),)
+        else:
+            with zipfile.ZipFile(path) as z:
+                raw = []
+                if "CCMeanwhile-Regular.ttf" in z.namelist():
+                    self.family = "CC Meanwhile"
+                    self.styles = ("Regular", "Italic", "Bold Italic")
+                    paths = [
+                        "CCMeanwhile-" + name.replace(" ", "") + ".ttf"
+                        for name in self.styles
+                    ]
+                else:
+                    self.family = "CC Wild Words"
+                    self.styles = FACES
+                    paths = [f"CC Wild Words {face}.ttf" for face in FACES]
+                for member in paths:
+                    info = z.getinfo(member)
+                    if info.file_size > 4_000_000:
+                        raise ValueError("Oversized font")
+                    raw.append(z.read(info))
+        self.face_hashes = [hashlib.sha256(data).hexdigest() for data in raw]
+        self.digest = hashlib.sha256(b"".join(raw)).hexdigest()
+        self.faces = [ImageFont.truetype(BytesIO(data), SIZE) for data in raw]
+        self.chars = []
+        self.plain = []
+        for data in raw:
+            with TTFont(BytesIO(data)) as font:
+                self.chars.append(set(map(chr, font.getBestCmap())))
+                self.plain.append(
+                    not any(k in font for k in ("GSUB", "GPOS", "kern", "morx", "kerx"))
+                )
+        self.glyph = lru_cache(maxsize=512)(self._glyph)
+
+    def _glyph(self, face, ch):
+        f = self.faces[face]
+        mask, (x, y) = f.getmask2(ch, mode="L", anchor="ls")
+        return (
+            np.asarray(mask, dtype=np.uint8).reshape(mask.size[::-1]),
+            x,
+            y,
+            f.getlength(ch),
+        )
+
+    def shaped(self, face, text, space=1.0):
+        """Shape complete runs with HarfBuzz. Never split a shaped word into letters."""
+        if not text.strip() or not set(text) <= self.chars[face]:
+            return None
+        font = self.faces[face]
+        if font.layout_engine != ImageFont.Layout.RAQM:
+            raise RuntimeError(
+                "OpenType lettering requires Pillow with libraqm support"
+            )
+        if space == 1.0:
+            mask = self.glyph(face, text)[0]
+            x, y, w, h = cv2.boundingRect(mask)
+            if not w or not h:
+                return None
+            tile = mask[y : y + h, x : x + w]
+            return tile, [(tile, 0, 0)]
+        # Only adjust word spaces, keeping kerning and substitutions inside each run.
+        return self._layout_runs(face, re.findall(r"[^ ]+| ", text), 0.0, space)
+
+    def layout(self, face, text, tracking=0.0, space=1.0):
+        if not set(text) <= self.chars[face]:
+            return None
+        return self._layout_runs(face, text, tracking, space)
+
+    def _layout_runs(self, face, text, tracking, space, *, apostrophe_gap=0):
+        pen = 0.0
+        chunks = []
+        for ch in text:
+            a, x, y, advance = self.glyph(face, ch)
+            if ch == "'":
+                pen += apostrophe_gap
+                advance += apostrophe_gap
+            if ch != " ":
+                chunks.append((a, round(pen + x), y))
+            pen += (advance * space if ch == " " else advance) + tracking
+        if not chunks:
+            return None
+        x0 = min(x for a, x, y in chunks)
+        y0 = min(y for a, x, y in chunks)
+        x1 = max(x + a.shape[1] for a, x, y in chunks)
+        y1 = max(y + a.shape[0] for a, x, y in chunks)
+        tile = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        for a, x, y in chunks:
+            dst = tile[y - y0 : y - y0 + len(a), x - x0 : x - x0 + a.shape[1]]
+            np.maximum(dst, a, out=dst)
+        x, y, w, h = cv2.boundingRect(tile)
+        return tile[y : y + h, x : x + w], [
+            (a, i - x0 - x, j - y0 - y) for a, i, j in chunks
+        ]
+
+
+def style_net():
+    from torch import nn
+
+    layers = []
+    for a, b in [(1, 16), (16, 32), (32, 48)]:
+        layers.extend(
+            [
+                nn.Conv2d(a, b, 3, padding=1),
+                nn.BatchNorm2d(b),
+                nn.SiLU(),
+                nn.MaxPool2d(2),
+            ]
+        )
+    return nn.Sequential(
+        *layers, nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(48, 4)
+    )
+
+
+def strip(a):
+    """Normalize cap height without stretching a short line."""
+    w = max(1, round(26 * a.shape[1] / len(a)))
+    b = cv2.resize(
+        a, (w, 26), interpolation=cv2.INTER_AREA if len(a) > 26 else cv2.INTER_LINEAR
+    )
+    out = np.zeros((32, 128), np.uint8)
+    start = max(0, (w - 128) // 2)
+    out[3:29, : min(w, 128)] = b[:, start : start + 128]
+    return out
+
+
+def cosine(a, b):
+    return float(np.sum(a * b) / max(1.0, np.sqrt(np.sum(a * a) * np.sum(b * b))))
+
+
+def render(layout, shape, box, offsets=None):
+    """Rasterize at four times the destination resolution, then integrate coverage."""
+    tile, glyphs = layout
+    x, y, w, h = box
+    sx, sy = w / tile.shape[1], h / len(tile)
+    scale = 4
+    canvas = np.zeros((shape[0] * scale, shape[1] * scale), np.uint8)
+    masks = []
+    for idx, (a, left, top) in enumerate(glyphs):
+        dx, dy = offsets[idx] if offsets is not None else (0, 0)
+        i, j = round((x + left * sx + dx) * scale), round((y + top * sy + dy) * scale)
+        iw, ih = (
+            max(1, round(a.shape[1] * sx * scale)),
+            max(1, round(len(a) * sy * scale)),
+        )
+        if i < 0 or j < 0 or j + ih > len(canvas) or i + iw > canvas.shape[1]:
+            return None, None
+        patch = cv2.resize(a, (iw, ih), interpolation=cv2.INTER_AREA)
+        target = canvas[j : j + ih, i : i + iw]
+        np.maximum(patch, target, out=target)
+        masks.append(
+            (
+                i // scale,
+                j // scale,
+                cv2.resize(
+                    patch,
+                    (max(1, round(iw / scale)), max(1, round(ih / scale))),
+                    interpolation=cv2.INTER_AREA,
+                ),
+            )
+        )
+    return cv2.resize(canvas, shape[::-1], interpolation=cv2.INTER_AREA), masks
+
+
+def align_clusters(layout, text, params, ref, sigma):
+    """Translate isolated ink in the shaped mask only when scan spacing warrants it."""
+    tile = layout[0]
+    chars = text.replace(" ", "")
+    if not re.fullmatch(r"[A-Za-z.,'-]+", chars):
+        return None
+
+    def components(mask):
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype("uint8"))
+        if n != len(chars) + 1:
+            return None
+        return labels, stats, np.argsort(stats[1:, 0]) + 1
+
+    src, dst = components(tile > 0), components(ref > 127)
+    if not src:
+        return None
+    x, y, w, h = params
+    sx, sy = w / tile.shape[1], h / len(tile)
+    chunks = []
+    shifts = []
+    large = cv2.resize(ref.astype("f"), None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    for pos, a in enumerate(src[2]):
+        u, v, c, r, _ = map(int, src[1][a])
+        dx = dy = 0.0
+        if dst:
+            b = dst[2][pos]
+            i, j, c2, r2, _ = map(int, dst[1][b])
+            if abs(c * sx - c2) > max(2, h * 0.18) or abs(r * sy - r2) > max(
+                2, h * 0.18
+            ):
+                return None
+            dx = float(i + c2 / 2 - x - (u + c / 2) * sx)
+            dy = float(j + r2 / 2 - y - (v + r / 2) * sy)
+            if abs(dx) > min(4, h * 0.16) or abs(dy) > min(2, h * 0.09):
+                return None
+        patch = np.where(
+            src[0][v : v + r, u : u + c] == a, tile[v : v + r, u : u + c], 0
+        )
+        # Refine bounded translations against the scan at subpixel precision.
+        sw, sh = max(1, round(3 * c * sx)), max(1, round(3 * r * sy))
+        xx, yy = round(3 * (x + u * sx + dx)), round(3 * (y + v * sy + dy))
+        q = cv2.resize(patch, (sw, sh), interpolation=cv2.INTER_AREA)
+        q = cv2.GaussianBlur(np.pad(q.astype("f"), 3), (0, 0), sigma * 3)
+        search = 3 if dst else min(9, round(h * 0.35))
+        border = 3 + search
+        if (
+            min(xx, yy) >= border
+            and yy + sh + border <= len(large)
+            and xx + sw + border <= large.shape[1]
+        ):
+            roi = large[yy - border : yy + sh + border, xx - border : xx + sw + border]
+            corr = cv2.matchTemplate(roi, q, cv2.TM_CCORR)
+            penalties = np.arange(-search, search + 1) ** 2
+            corr -= (
+                corr.max()
+                * 0.035
+                * (penalties[:, None] + penalties[None, :])
+                / max(1, search**2)
+            )
+            _, _, _, (px, py) = cv2.minMaxLoc(corr)
+            dx, dy = (
+                float((xx + px - search) / 3 - x - u * sx),
+                float((yy + py - search) / 3 - y - v * sy),
+            )
+        chunks.append((patch, u, v))
+        shifts.append((dx, dy))
+    # Keep repeated-letter ligatures rigid, even if the ink is disconnected.
+    pos = 0
+    for word in text.split(" "):
+        for match in re.finditer(r"([A-Za-z])\1+", word):
+            l, r = pos + match.start(), pos + match.end()
+            shifts[l:r] = [tuple(map(float, np.mean(shifts[l:r], axis=0)))] * (r - l)
+        pos += len(word)
+    a, _ = render((tile, chunks), ref.shape, params, shifts)
+    return a, shifts
+
+
+def stroke_alternate(fonts, face, text, layout, params, guide, target, ink, sigma, aligned, passes):
+    """Retry one conflicting form after registration, keeping the scan geometry fixed."""
+    import visual_qa as qa
+
+    positions = [i for i, ch in enumerate(text) if ch != " "]
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype("uint8"))
+    if n != len(positions) + 1:
+        return None
+    draw = aligned > 127
+    difference = (draw & ~qa.grow(ink, 1)) | (ink & ~qa.grow(draw, 1))
+    # Require a single identifiable letter with a substantial unsupported
+    # stroke. Do not vary sequences, ligatures, or adjacent repeated forms.
+    if difference.sum() < 4:
+        return None
+    _, fragments, boxes, _ = cv2.connectedComponentsWithStats(difference.astype("uint8"))
+    substantial = boxes[:, 4] >= 4
+    substantial[0] = False
+    if not substantial.any():
+        return None
+    conflict = substantial[fragments]
+    nearby = qa.grow(conflict, 3)
+    # Assign ink to its own component, not to a neighbouring italic stroke
+    # that happens to lie inside the comparison margin.
+    count, printed, boxes, _ = cv2.connectedComponentsWithStats(draw.astype("uint8"))
+    if count != n:
+        return None
+    ordered = np.argsort(stats[1:, 0]) + 1
+    rendered = np.argsort(boxes[1:, 0]) + 1
+    missing = np.bincount(labels[conflict], minlength=n)[ordered]
+    extra = np.bincount(printed[conflict], minlength=n)[rendered]
+    hits = np.flatnonzero(missing + extra)
+    if len(hits) != 1:
+        return None
+    idx = ordered[hits[0]]
+    i = positions[hits[0]]
+    if i not in override_positions(text) or text[i].swapcase() not in fonts.chars[face]:
+        return None
+    changed = text[:i] + text[i].swapcase() + text[i+1:]
+    candidate = layout(changed)
+    if candidate is None:
+        return None
+    adjusted = align_clusters(candidate, changed, params, guide, sigma)
+    if not adjusted or adjusted[0] is None or not passes(adjusted[0]):
+        return None
+    # The conflicting stroke, whole letter and complete run must all improve.
+    before, after = [cv2.GaussianBlur(a.astype("f"), (0, 0), sigma)
+                     for a in (aligned, adjusted[0])]
+    for zone, minimum, gain in ((nearby, .96, .035), (qa.grow(labels == idx, 2), .96, .01)):
+        score = cosine(after[zone], target[zone])
+        if score < minimum or score < cosine(before[zone], target[zone]) + gain:
+            return None
+    if cosine(after, target) < max(.97, cosine(before, target) + .002):
+        return None
+    return adjusted[0], adjusted[1], changed, i
+
+
+def conflicting_forms(fonts, face, variants, ink, ref):
+    """Find contrary evidence before line scaling, without changing any outlines."""
+    if ink is None or not re.fullmatch(r"[a-zA-Z .,'-]+", variants):
+        return []
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype("uint8"))
+    positions = [i for i, c in enumerate(variants) if c != " "]
+    if n != len(positions) + 1:
+        return []
+    indices = dict(zip(positions, np.argsort(stats[1:, 0]) + 1))
+    result = []
+    for i in override_positions(variants):
+        idx = indices[i]
+        x, y, w, h, _ = map(int, stats[idx])
+        if h < 14 or w < 5:
+            continue
+        ch = variants[i]
+        if ch.swapcase() not in fonts.chars[face]:
+            continue
+        patch = ref[y : y + h, x : x + w].astype("f")
+        patch[(labels[y : y + h, x : x + w] != idx) & (patch > 127)] = 0
+        values = []
+        for c in (ch, ch.swapcase()):
+            glyph = fonts.glyph(face, c)[0]
+            l, t, u, v = cv2.boundingRect(glyph)
+            if not u or not v:
+                break
+            im = cv2.resize(
+                glyph[t : t + v, l : l + u], (w, h), interpolation=cv2.INTER_AREA
+            )
+            blurred = cv2.GaussianBlur(
+                np.pad(im.astype("f"), 4), (0, 0), max(0.65, min(1.5, h * 0.045))
+            )
+            values.append(cosine(blurred[4:-4, 4:-4], patch))
+        if len(values) == 2 and values[1] > 0.965 and values[1] - values[0] > 0.035:
+            result.append(i)
+    return result
+
+
+class Typesetter:
+    def __init__(
+        self, font_zip, weights=None, device=None, *, series="", profiles=None, inventory=None
+    ):
+        self.fonts = Fonts(font_zip)
+        self.series = series_key(series)
+        if profiles is None:
+            profiles = json.loads(
+                Path(__file__)
+                .with_name("models")
+                .joinpath("letterforms.json")
+                .read_text()
+            )
+        self.preferences = [
+            profiles.get(self.series, {}).get(key) for key in self.fonts.face_hashes
+        ]
+        # An audited series may have a usable all-caps face without enough
+        # observations to favor either key set. Compare complete runs in both.
+        self.try_forms = self.fonts.alternates or (
+            bool(self.series)
+            and all(
+                all(
+                    letter in self.fonts.chars[i]
+                    and 0.82
+                    <= len(self.fonts.glyph(i, letter)[0])
+                    / max(1, len(self.fonts.glyph(i, letter.upper())[0]))
+                    <= 1.18
+                    for letter in "aehmnorst"
+                )
+                for i in range(len(self.fonts.faces))
+            )
+        )
+        self.search = None
+        if inventory is not None:
+            from font_search import FontSearch
+            self.search = FontSearch(inventory, self, profiles)
+        self.model = None
+        if weights and len(self.fonts.faces) != 3:
+            raise ValueError("Style weights require a three-face archive")
+        if weights:
+            import torch
+
+            self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+            data = torch.load(weights, weights_only=True, map_location="cpu")
+            if data["digest"] != self.fonts.digest:
+                raise ValueError(
+                    "Style model was trained with a different font archive"
+                )
+            self.model = style_net()
+            self.model.load_state_dict(data["model"])
+            self.model.to(self.device).eval()
+
+    def predict(self, tiles):
+        if self.model is None or not tiles:
+            return [(0, 0.05)] * len(tiles)
+        import torch
+
+        with torch.inference_mode():
+            data = (
+                torch.as_tensor(np.stack(tiles), device=self.device)[:, None].float()
+                / 255
+            )
+            out = self.model(data).cpu().numpy()
+        return [
+            (int(p[:3].argmax()), float(np.clip(p[3] / 20, 0.018, 0.085))) for p in out
+        ]
+
+    def fit(self, text, ref, box, style, blur, ink=None, *, refine_spacing=False,
+            only_face=None, alternate=None):
+        x, y, w, h = box
+        sigma = max(0.5, min(1.8, h * blur))
+        target = ref.astype("f")
+        best = None
+        # Predict the likely face first. Still compare other outlines if
+        # the predicted one cannot explain the original printed pixels.
+        faces = dict.fromkeys([style, *range(len(self.fonts.faces))])
+        for face in faces if only_face is None else [only_face]:
+            profile = self.preferences[face]
+            preferred = profile and profile["form"] == "alternate"
+            choices = [form_text(text, preferred)]
+            if alternate is not None:
+                choices = [form_text(text, alternate)]
+            elif not profile and self.try_forms:
+                choices.append(form_text(text, True))
+            for variant in choices:
+                options = [(1.0, 0)]
+                if " " in text:
+                    options.extend([(0.85, 0), (1.15, 0)])
+                # Legacy fonts without shaping or kerning tables can use uniform tracking.
+                if self.fonts.plain[face] and not profile:
+                    options.extend((1.0, t) for t in (-3, 3, 6, -6))
+                if refine_spacing:
+                    # Positive tracking can separate touching italic outlines.
+                    # Never split a run with kerning or shaping tables.
+                    spaces = (1., .85, 1.15, 1.3, 1.5, 1.75) if " " in text else (1.,)
+                    tracking_steps = (0, 2, 3, 5, 7, 8) if self.fonts.plain[face] else (0,)
+                    options = [(space, step) for step in tracking_steps for space in spaces]
+                for space, tracking in options:
+                    layout = (
+                        self.fonts.layout(face, variant, tracking, space)
+                        if tracking
+                        else self.fonts.shaped(face, variant, space)
+                    )
+                    if layout is None:
+                        continue
+                    tile = layout[0]
+                    ratio = w * len(tile) / (h * tile.shape[1])
+                    if not 0.67 < ratio < 1.39:
+                        continue
+                    stamp = cv2.resize(tile, (w, h), interpolation=cv2.INTER_AREA)
+                    tmp = np.zeros_like(ref)
+                    tmp[y : y + h, x : x + w] = stamp
+                    score = cosine(
+                        cv2.GaussianBlur(tmp.astype("f"), (0, 0), sigma), target
+                    )
+                    if not best or score > best[0]:
+                        best = (score, face, space, tracking, layout, variant)
+            if not self.search and best and best[0] > 0.963:
+                break
+        if not best or best[0] < 0.75:
+            return None
+        score, face, space, tracking, layout, variants = best
+        # Fit the line geometry against the blurred English reference.
+        params = np.array(box, dtype="f")
+
+        def estimate(p):
+            sx, sy = p[2] / layout[0].shape[1], p[3] / len(layout[0])
+            mat = np.float32(
+                [[sx, 0, p[0] + 0.5 * sx - 0.5], [0, sy, p[1] + 0.5 * sy - 0.5]]
+            )
+            a = cv2.warpAffine(layout[0], mat, ref.shape[::-1])
+            return cosine(cv2.GaussianBlur(a.astype("f"), (0, 0), sigma), target)
+
+        for step in (1.0, 0.5, 0.25):
+            for axis in (0, 2, 1, 3):
+                changes = np.zeros((3, 4), "f")
+                changes[:, axis] = [-step, 0, step]
+                if axis >= 2:
+                    changes[:, axis - 2] = -0.5 * changes[:, axis]
+                params = max(params + changes, key=estimate)
+        a, _ = render(layout, ref.shape, params)
+        if a is None:
+            return None
+
+        def quality(coverage):
+            return cosine(cv2.GaussianBlur(coverage.astype("f"), (0, 0), sigma), target)
+
+        # Test an exception by reshaping the whole line. A local win alone can
+        # move the rest of a word, so require both local and global improvement.
+        overrides = []
+        if self.try_forms or self.preferences[face]:
+            current = quality(a)
+            for i in override_positions(variants):
+                if current < 0.87 or current > 0.995:
+                    break
+                changed = variants[:i] + variants[i].swapcase() + variants[i + 1 :]
+                candidate = (
+                    self.fonts.layout(face, changed, tracking, space)
+                    if tracking
+                    else self.fonts.shaped(face, changed, space)
+                )
+                if candidate is None:
+                    continue
+                trial, _ = render(candidate, ref.shape, params)
+                if trial is None:
+                    continue
+                gain = quality(trial) - current
+                if gain < 0.025 / len(variants):
+                    continue
+                font = self.fonts.faces[face]
+                left = font.getlength(variants[:i])
+                advance = font.getlength(variants[i])
+                centre = x + w * (left + advance * 0.5) / font.getlength(variants)
+                radius = max(3, w * 0.5 * advance / font.getlength(variants))
+                sl = np.s_[:, max(0, round(centre - radius)) : round(centre + radius)]
+
+                def local(mask, sl=sl):
+                    return cosine(
+                        cv2.GaussianBlur(mask.astype("f"), (0, 0), sigma)[sl],
+                        target[sl],
+                    )
+
+                if local(trial) >= 0.96 and local(trial) - local(a) >= 0.035:
+                    layout = candidate
+                    overrides.append(i)
+                    a, variants, current = trial, changed, quality(trial)
+        offsets = []
+        guide = ref if ink is None else np.where(ink, ref, np.minimum(ref, 127))
+        aligned = align_clusters(layout, variants, params, guide, sigma)
+
+        def passes(mask):
+            draw = mask > 127
+            return ink is None or (
+                covered(ink, draw) and covered(draw, ink) and faithful(ink, draw)
+            )
+
+        if (
+            aligned
+            and aligned[0] is not None
+            and passes(aligned[0])
+            and (quality(aligned[0]) > quality(a) + 0.002 or not passes(a))
+        ):
+            a, offsets = aligned
+        if self.preferences[face]:
+            extra = [
+                i
+                for i in conflicting_forms(self.fonts, face, variants, ink, ref)
+                if i not in overrides
+            ]
+            if extra:
+                changed = "".join(
+                    c.swapcase() if i in extra else c for i, c in enumerate(variants)
+                )
+                candidate = (
+                    self.fonts.layout(face, changed, tracking, space)
+                    if tracking
+                    else self.fonts.shaped(face, changed, space)
+                )
+                if candidate is not None:
+                    direct, _ = render(candidate, ref.shape, params)
+                    adjusted = align_clusters(candidate, changed, params, guide, sigma)
+                    for option in ((direct, []), adjusted):
+                        if (
+                            option
+                            and option[0] is not None
+                            and quality(option[0]) > quality(a) + 0.002
+                            and passes(option[0])
+                        ):
+                            a, offsets = option
+                            variants = changed
+                            overrides = sorted(set(overrides + extra))
+        blur_values = (sigma, 0.75, 1.0, 1.25, 1.5, 1.75)
+        def scan_score(mask):
+            pixels = mask.astype("f")
+            return max((cosine(cv2.GaussianBlur(pixels, (0, 0), s), target), s)
+                       for s in blur_values)
+
+        similarity, blur_px = scan_score(a)
+        stroke_override = None
+        if (self.preferences[face] and ink is not None and not overrides and aligned
+                and aligned[0] is not None and quality(aligned[0]) >= .90
+                and (similarity < .94 or not passes(a))):
+            def reshape(changed):
+                if tracking:
+                    return self.fonts.layout(face, changed, tracking, space)
+                return self.fonts.shaped(face, changed, space)
+
+            # Estimate the scan blur on the original form, before trying
+            # an alternate. Compare both forms at that same resolution.
+            original_score, measured = scan_score(aligned[0])
+            alternative = None
+            if original_score >= .94:
+                alternative = stroke_alternate(self.fonts, face, variants, reshape, params,
+                                               guide, target, ink, measured, aligned[0], passes)
+            if alternative and quality(alternative[0]) > quality(a) + .002:
+                a, offsets, variants, stroke_override = alternative
+                overrides = [stroke_override]
+                similarity, blur_px = scan_score(a)
+        apostrophe_gap = 0
+        # A kerned apostrophe can touch a capital in the font but be
+        # separate in the scan. Keep the runs on each side fully shaped.
+        if (ink is not None and not tracking and not overrides and similarity >= .90
+                and variants.count("'") == 1 and re.search("[a-zA-Z]'[a-zA-Z]", variants)
+                and not passes(a) and separate_apostrophe(ink, variants)):
+            runs = re.findall(r"[^ ']+|[ ']", variants)
+            for gap in (2, 4, 6):
+                spaced = self.fonts._layout_runs(face, runs, 0., space, apostrophe_gap=gap)
+                if spaced is None:
+                    continue
+                option = align_clusters(spaced, variants, params, guide, sigma)
+                if not option or option[0] is None or not passes(option[0]):
+                    continue
+                score, measured = scan_score(option[0])
+                if score >= .975 and score > similarity + .002:
+                    a, offsets = option
+                    similarity, blur_px, apostrophe_gap = score, measured, gap
+        return a, {
+            "apostrophe_gap": apostrophe_gap,
+            "series": self.series,
+            "preference": self.preferences[face],
+            "override_positions": overrides,
+            "stroke_override": stroke_override,
+            "shaping": "plain tracking" if tracking else "raqm",
+            "tracking": tracking,
+            "offsets": offsets,
+            "space_scale": space,
+            "blur_px": blur_px,
+            "family": self.fonts.family,
+            "face": self.fonts.styles[face],
+            "glyphs": variants,
+            "score": round(similarity, 5),
+            "bounds": params.tolist(),
+        }
+
+    def apply(self, ref, image, lines, allowed, *, contours=None):
+        """Use original OCR and aligned English pixels as independent constraints."""
+        import visual_qa as qa
+
+        records = []
+        pending = []
+        isolated = set()
+        screened = {}
+        lines = list(lines)
+        seen = set()
+        for text, (x, y, u, v), poly, height in lines:
+            key = (text, x, y, u, v)
+            if key in seen:
+                continue
+            seen.add(key)
+            token = normalize(text)
+            if self.search:
+                token = self.search.transcript(text, token)
+            elif not self.try_forms and not any(self.preferences):
+                token = token.upper()
+            if not 2 <= len(token) <= 42 or not 11 <= height <= 88 or u - x < v - y:
+                continue
+            if not self.search and (not re.search("[A-Z]", token) or not set(token) <= self.fonts.chars[0]):
+                continue
+            if partial_word(text, (x, y, u, v), lines):
+                continue
+            sl = np.s_[y:v, x:u]
+            g = ref[sl]
+            sample = qa.glyphs(g, poly, height)
+            if sample is None and self.search:
+                sample = isolated_letters(g, poly, height, text)
+                if sample is not None:
+                    isolated.add(key)
+            if sample is None:
+                continue
+            ink = sample[0]
+            a, b, w, h = cv2.boundingRect(ink.view("uint8"))
+            if h < 10 or h > 1.4 * height or not allowed[sl][ink].all():
+                continue
+            visible = text.replace(" ", "")
+            if (self.search and len(sample[2]) > len(visible)
+                    and (re.fullmatch("[A-Z]{5,}", text)
+                         or (len(visible) >= 6 and re.fullmatch(r"[A-Z]+(?: [A-Z]+)*\.", text)))):
+                screened[key] = poly
+            target = np.where(qa.grow(ink, 2), 255 - g, 0).astype("uint8")
+            pending.append(
+                (
+                    text,
+                    token,
+                    sl,
+                    sample,
+                    height,
+                    target,
+                    (a, b, w, h),
+                    strip(target[b : b + h, a : a + w]),
+                )
+            )
+        # Prefer complete OCR lines over overlapping fragments.
+        def isolated_line(item):
+            text, _, sl = item[:3]
+            return (text, sl[1].start, sl[0].start, sl[1].stop, sl[0].stop) in isolated
+
+        pending.sort(key=lambda item: (isolated_line(item), -len(item[1])))
+        predictions = self.predict([item[-1] for item in pending])
+        owned = np.zeros_like(ref, bool)
+        attempted = set()
+        full_words = []
+        retries = []
+        for (text, token, sl, sample, height, target, box, _), (style, blur) in zip(
+            pending, predictions
+        ):
+            ink = sample[0]
+            if owned[sl][ink].any():
+                continue
+            identity = (
+                token,
+                sl[1].start + box[0],
+                sl[0].start + box[1],
+                *box[2:],
+                hashlib.sha256(
+                    target[box[1] : box[1] + box[3], box[0] : box[0] + box[2]].tobytes()
+                ).digest(),
+            )
+            if identity in attempted:
+                continue
+            attempted.add(identity)
+            row = {
+                "text": text,
+                "box": [sl[1].start, sl[0].start, sl[1].stop, sl[0].stop],
+                "accepted": False,
+            }
+            # Do not retype part of a rejected word from a duplicate OCR crop.
+            left, top = sl[1].start + box[0], sl[0].start + box[1]
+            if any(
+                token in word
+                # A failed fit including an ellipsis must not veto the
+                # complete word. Leave the dots in the original scan.
+                and all(token != part.strip(".") and token != part for part in word.split())
+                and left >= l - 2
+                and left + box[2] <= r + 2
+                and abs(top - t) < height * 0.3
+                for word, l, t, r in full_words
+            ):
+                continue
+            if (text, *row["box"]) in isolated:
+                row["isolated_letters"] = True
+            records.append(row)
+            full_words.append((token, left, top, left + box[2]))
+            if self.search:
+                def validate_switch(result):
+                    if row.get("isolated_letters") and result[1]["score"] < .975:
+                        return "uncertain isolated letters"
+                    return check_fit(*result, ref[sl], image[sl], sample, height,
+                                     allowed[sl], owned[sl], True)[0]
+
+                choices, row["search"] = self.search.select(
+                    self, text, token, target, box, style, blur, ink, validate_switch
+                )
+            else:
+                choices = [self.fit(token, target, box, style, blur, ink)]
+            for index, result in enumerate(choices):
+                if result is None:
+                    row.setdefault("reason", "no fit")
+                    continue
+                a, info = result
+                switch = len(choices) > 1 and index == 0
+                strict = row.get("isolated_letters") or info.get("apostrophe_gap")
+                if strict and info["score"] < .975:
+                    row["reason"] = "uncertain isolated letters"
+                    continue
+                reason, take, metrics = check_fit(
+                    a, info, ref[sl], image[sl], sample, height, allowed[sl], owned[sl], switch or strict
+                )
+                if reason and switch:
+                    row["search"].update(decision="fallback", rejected=reason)
+                    continue
+                # A thin baseline can hide real emphasis even with high cosine similarity.
+                if (self.search and not reason and metrics["weight"] < .90
+                        and text.isupper() and info["family"] == self.fonts.family):
+                    from dialogue_type import recover_emphasis
+                    better = recover_emphasis(self, text, ref[sl], image[sl], sample, height,
+                                              allowed[sl], owned[sl], info, metrics, row["search"])
+                    if better:
+                        a, info, take, metrics = better
+                        row["search"]["decision"] = "emphasis"
+                row.update(info)
+                if reason:
+                    row["reason"] = reason
+                    break
+                image[sl][take] = 255 - a[take]
+                owned[sl] |= take
+                row.pop("reason", None)
+                row.update(accepted=True, metrics=metrics)
+                break
+            key = (text, *row["box"])
+            if row.get("reason") == "component" and key in screened:
+                retries.append((row, token, sl, sample, height, screened[key]))
+        # Do not claim pixels until all ordinary fits have had priority.
+        for row, token, sl, sample, height, poly in retries:
+            self._retry_screened(row, token, ref[sl], image[sl], sample, height,
+                                 poly, allowed[sl], owned[sl])
+        if self.search:
+            from dialogue_type import recover_blocks
+            recover_blocks(self, ref, image, lines, records, allowed, owned)
+            from word_recovery import recover
+            recover(self, ref, image, lines, records, allowed, owned)
+            import cluster_type
+            cluster_type.recover(self, ref, image, lines, records, allowed, owned)
+            if contours is not None:
+                import outline_retry
+                outline_retry.recover(self, ref, image, lines, records, allowed, owned)
+                import type_clusters
+                type_clusters.recover(self, ref, image, lines, records, allowed, owned)
+                outline_retry.finish_marks(self, ref, image, lines, records, allowed, owned)
+                import block_type
+                block_type.recover(self, ref, image, lines, records, allowed, owned)
+                block_type.finish_marks(self, ref, image, lines, records, allowed, owned)
+        balance_scan_edges(ref, image, records, pending, allowed, owned)
+        if self.search:
+            from dialogue_type import restore_overlaps
+            restore_overlaps(ref, image, lines, records, allowed, owned)
+            import tilted_type
+            tilted_type.apply(self, ref, image, lines, records, allowed, owned)
+        if contours is not None and self.search:
+            import scan_contours
+            contours.extend(scan_contours.recover(ref, image, lines, records, allowed, owned))
+            type_clusters.finish_edges(ref, image, lines, records, allowed, owned)
+        for row in records:
+            if row["accepted"]:
+                if self.search and contours is not None:
+                    row["unconfirmed_characters"] = outline_retry.unconfirmed_characters(row)
+                row["digest"] = line_digest(image, row)
+        return records
+
+    def _retry_screened(self, row, token, guide, image, original, height, poly, allowed, owned):
+        """Refit the capitals alone, keeping the original mask for independent QA."""
+        import visual_qa as qa
+
+        if owned[original[0]].any():
+            return
+        text = row["text"]
+        clean = screened_letters(guide, poly, height, text, original)
+        if clean is None or (clean[0] & ~original[0]).any():
+            return
+        ink = clean[0]
+        extra = original[0] & ~ink
+        stats = cv2.connectedComponentsWithStats(extra.astype("uint8"))[2][1:]
+        if (not len(stats) or stats[:, 2:4].max() > .30*height
+                or stats[:, 4].max() > .05*height**2):
+            return
+        target = np.where(qa.grow(ink, 2), 255-guide, 0).astype("uint8")
+        box = cv2.boundingRect(ink.view("uint8"))
+        x, y, w, h = box
+        style, blur = self.predict([strip(target[y:y+h, x:x+w])])[0]
+        editable = allowed & ~extra
+
+        def evaluate(result):
+            if result[1]["score"] < .975:
+                return "uncertain isolated letters", None, None
+            return check_fit(*result, guide, image, clean, height, editable,
+                             owned, True, original=original)
+
+        choices, search = self.search.select(
+            self, text, token, target, box, style, blur, ink,
+            lambda result: evaluate(result)[0])
+        for index, result in enumerate(choices):
+            if result is None:
+                continue
+            reason, take, metrics = evaluate(result)
+            if reason:
+                if len(choices) > 1 and index == 0:
+                    search.update(decision="fallback", rejected=reason)
+                continue
+            a, info = result
+            image[take] = 255-a[take]
+            owned[take | extra] = True
+            row.pop("reason")
+            row.update(info)
+            row.update(accepted=True, metrics=metrics, search=search,
+                       isolated_letters=True, preserved_fragments=len(stats))
+            return
+
+
+def screened_letters(guide, poly, height, text, original):
+    """Keep a terminal period only with an unambiguous, white-rimmed baseline dot."""
+    import visual_qa as qa
+
+    letters = isolated_letters(guide, poly, height, text.removesuffix("."))
+    if letters is None:
+        return None
+    ink, labels, ids, area = letters
+    x, _, w, _ = cv2.boundingRect(ink.view("uint8"))
+    right = x + w
+    # Inspect even components outside the OCR polygon. A second mark can
+    # indicate an ellipsis that the transcription clipped to one period.
+    _, _, stats, _ = cv2.connectedComponentsWithStats((guide < 128).astype("uint8"))
+    baseline = np.median(stats[ids, 1] + stats[ids, 3])
+    left, top, width, high, size = stats.T
+    nearby = ((left >= right) & (left-right <= .7*height)
+              & (abs(top+high-baseline) <= .18*height) & (size >= 3))
+    dots = np.flatnonzero(nearby)
+    if not text.endswith("."):
+        # A cropped speck outside the original mask cannot be mistaken
+        # for a discarded period. The neighbour check still protects it.
+        return None if np.isin(dots, original[2]).any() else letters
+    if len(dots) != 1:
+        return None
+    j = dots[0]
+    a, b, dw, dh, pixels = stats[j]
+    if (j not in original[2] or a-right > .32*height
+            or abs(b+dh-baseline) > .10*height
+            or not .10*height <= min(dw, dh) <= max(dw, dh) <= .28*height
+            or min(dw, dh) < .65*max(dw, dh) or pixels < .55*dw*dh
+            or a+dw+2 > guide.shape[1] or b+dh+2 > len(guide)):
+        return None
+    dot = labels == j
+    border = qa.grow(dot, 3) & ~qa.grow(dot, 1) & (labels == 0)
+    if border.sum() < 12 or (guide[border] > 210).mean() < .85 or guide[dot].min() > 65:
+        return None
+    return ink | dot, labels, np.append(ids, j), area
+
+
+def separate_apostrophe(ink, text):
+    """Require a small raised mark in the transcript's punctuation slot."""
+    chars = text.replace(" ", "")
+    n, _, stats, _ = cv2.connectedComponentsWithStats(ink.astype("uint8"))
+    if n != len(chars) + 1:
+        return False
+    boxes = stats[1:][np.argsort(stats[1:, 0])]
+    letters = boxes[[c.isalpha() for c in chars]]
+    _, top, _, h, _ = boxes[chars.index("'")]
+    return h <= .55 * np.median(letters[:, 3]) and top + h < np.median(
+        letters[:, 1] + .6 * letters[:, 3]
+    )
+
+
+def isolated_letters(ref, poly, height, text):
+    """Separate white-outlined capitals from small flecks in textured artwork."""
+    import visual_qa as qa
+
+    chars = text.strip().replace("’", "'").replace(" ", "")
+    if not re.fullmatch("[A-Z'-]{4,}", chars) or height < 16:
+        return None
+    line = np.zeros_like(ref)
+    cv2.fillConvexPoly(line, poly, 1)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((ref < 128).astype("uint8"))
+    x, y, w, h, area = stats.T
+    inside = np.bincount(labels[line > 0], minlength=n)
+    ok = (inside >= .85 * area) & (x > 0) & (y > 0)
+    ok &= (x+w < ref.shape[1]) & (y+h < len(ref))
+    ok &= (area >= max(5, .008 * height**2)) & (np.maximum(w,h) <= 1.4 * height)
+    ok[0] = False
+    ids = np.flatnonzero(ok)
+    if not len(chars) <= len(ids) <= 3 * len(chars):
+        return None
+    for i in ids:
+        sl = np.s_[max(0, y[i]-3):y[i]+h[i]+3, max(0, x[i]-3):x[i]+w[i]+3]
+        mask = labels[sl] == i
+        rim = qa.grow(mask, 1)
+        border = qa.grow(mask, 3) & ~rim & (labels[sl] == 0)
+        if border.sum() < 12 or (ref[sl][border] > 210).mean() < .80:
+            ok[i] = False
+    tall = ok & (h >= .56 * height)
+    if not tall.any():
+        return None
+    mid = np.median(y[tall] + .5*h[tall])
+    ok &= tall | ((y + .5*h <= mid + .12 * height) & (h <= .55 * height))
+    ids = np.flatnonzero(ok)
+    if len(ids) != len(chars):
+        return None
+    ids = ids[np.argsort(x[ids])]
+    capitals = []
+    for i, ch in zip(ids, chars):
+        if ch.isalpha():
+            if not .56 * height <= h[i] <= 1.28 * height:
+                return None
+            capitals.append(i)
+        elif h[i] > .55 * height:
+            return None
+    if len(capitals) < 4 or np.ptp(y[capitals] + .5 * h[capitals]) > .25 * height:
+        return None
+    ink = ok[labels]
+    if "'" in chars and (chars.count("'") != 1 or not separate_apostrophe(ink, chars)):
+        return None
+    rim = qa.grow(ink, 1) & (labels == 0)
+    if not rim.any() or (ref[rim] > 155).mean() < .72:
+        return None
+    return ink, labels, ids, area
+
+
+def check_fit(a, info, g, o, sample, height, allowed, owned, switch, *, original=None, word_edges=False):
+    """Validate without mutating pixels so a failed switch can try the original face."""
+    import visual_qa as qa
+
+    if info["score"] < .94:
+        return "similarity", None, None
+    ink, draw = sample[0], a > 127
+    if not (covered(ink, draw) and covered(draw, ink)):
+        return "component", None, None
+    if not faithful(ink, draw):
+        from word_recovery import soft_edges
+        if not word_edges or not soft_edges(ink, draw, g, a):
+            return "stroke mismatch", None, None
+    take = qa.grow(ink | draw, 1) | (a > 0)
+    if not allowed[take].all() or owned[take].any():
+        return "protected", None, None
+    if np.any(take & ~ink & (g < 128)) or np.any(take & ~qa.grow(ink, 1) & (o < 128)):
+        return "neighbor", None, None
+    candidate = o.copy()
+    candidate[take] = 255 - a[take]
+    errors, metrics = qa.lettering(g, candidate, sample, height)
+    if errors:
+        return ",".join(errors), None, None
+    low, high = (.90, 1.10) if switch else (.86, 1.16)
+    if not low <= metrics["weight"] <= high:
+        return "weight", None, None
+    if original is not None:
+        errors, original_metrics = qa.lettering(g, candidate, original, height)
+        if errors or not low <= original_metrics["weight"] <= high:
+            return "original mask", None, None
+        metrics["original_mask"] = original_metrics
+    return None, take, metrics
+
+
+def edge_curve(strength):
+    """Keep every pixel on its original side of the 50% ink boundary."""
+    levels = np.linspace(-1, 1, 256)
+    return np.rint(127.5 * (1 + np.tanh(strength * levels) / np.tanh(strength))).astype("uint8")
+
+
+def scan_captions(ref, image, lines, allowed, records):
+    """Improve soft mixed-case narration without interpreting the transcription."""
+    import visual_qa as qa
+
+    captions = [(box, poly, height) for text, box, poly, height in lines
+                if 14 <= height <= 68 and sum(c.islower() for c in text) >= 3
+                and box[2] - box[0] >= box[3] - box[1]]
+    if len(captions) < 2:
+        return []
+    available = allowed.copy()
+    for row in records:
+        if row["accepted"] or "scan_edges" in row:
+            x, y, u, v = row["box"]
+            available[y:v, x:u] = False
+    curve = edge_curve(1.65)
+    changes = []
+    for box, poly, height in captions:
+        x, y, u, v = box
+        # Require a neighbouring caption row, excluding duplicate OCR boxes.
+        if not any(min(u, c) > max(x, a) and .8 * height < abs(y-b) < 2.5 * height
+                   and .65 * height <= h <= 1.5 * height
+                   for (a, b, c, d), _, h in captions):
+            continue
+        sl = np.s_[y:v, x:u]
+        g, o = ref[sl], image[sl]
+        polygon = np.zeros_like(g)
+        cv2.fillConvexPoly(polygon, poly, 1)
+        n, ids, stats, _ = cv2.connectedComponentsWithStats((g < 128).astype("uint8"))
+        inside = np.bincount(ids[polygon > 0], minlength=n)
+        a, b, w, h, area = stats.T
+        ok = (inside > .72 * area) & (a > 1) & (b > 1) & (a+w < u-x-1) & (b+h < v-y-1)
+        ok &= (w < 1.1 * height) & (h < 1.45 * height) & (area > 4)
+        ok[0] = False
+        if (ok & (h > .37 * height)).sum() < 3:
+            continue
+        ink = ok[ids]
+        rim = qa.grow(ink, 2) & ~ink
+        if (g[rim] > 155).mean() < .76 or (o[rim] > 155).mean() < .75:
+            continue
+        take = qa.grow(ink, 1) | (rim & (g > 168) & (o > 155))
+        if not available[sl][take].all() or (o[ink] < 145).mean() < .9:
+            continue
+        if (o[ink] < 60).mean() < .18 or (o[ink] > 48).mean() < .27:
+            continue
+        candidate = o.copy()
+        candidate[take] = curve[o[take]]
+        sample = ink, ids, np.flatnonzero(ok), area
+        errors, metrics = qa.lettering(g, candidate, sample, height)
+        if errors or not .88 <= metrics["weight"] <= 1.12:
+            continue
+        o[take] = candidate[take]
+        available[sl][take] = False
+        changes.append(dict(box=box, metrics=metrics))
+    return changes
+
+
+def balance_scan_edges(ref, image, records, pending, allowed, owned):
+    """Match soft scan edges in mixed balloons without drawing new letter shapes."""
+    import visual_qa as qa
+
+    anchors = [r["box"] for r in records if r["accepted"]]
+    if not anchors:
+        return
+    # A symmetric monotone curve keeps every pixel on its original
+    # side of 50% coverage. No spatial filter can bridge a gap here.
+    curve = edge_curve(1.85)
+    samples = {(text, sl[1].start, sl[0].start, sl[1].stop, sl[0].stop): (sample, height)
+               for text, _, sl, sample, height, *_ in pending}
+    for row in records:
+        if row["accepted"] or row.get("isolated_letters") or row["reason"] in ("protected", "neighbor"):
+            continue
+        x, y, u, v = row["box"]
+        sample, height = samples[row["text"], x, y, u, v]
+        if not any(min(u, c) - max(x, a) > .4 * min(u-x, c-a)
+                   and .65 * (v-y) <= d-b <= 1.5 * (v-y)
+                   and (v-y) < abs((d+b)-(v+y)) < 6 * (v-y) for a, b, c, d in anchors):
+            continue
+        sl = np.s_[y:v, x:u]
+        ink = sample[0]
+        g, o = ref[sl], image[sl]
+        take = qa.grow(ink, 2)
+        if len(sample[2]) < 2 or np.any(take & (~allowed[sl] | owned[sl])):
+            continue
+        paper = qa.grow(ink, 4) & ~take
+        if paper.sum() < 32 or (np.minimum(g, o)[paper] > 232).mean() < .96:
+            continue
+        # Avoid hardening already crisp edges, screened art or flat gray ink.
+        if (o[ink] < 48).mean() < .25 or (o[ink] > 48).mean() < .22:
+            continue
+        candidate = o.copy()
+        candidate[take] = curve[o[take]]
+        errors, metrics = qa.lettering(g, candidate, sample, height)
+        if errors or not .91 <= metrics["weight"] <= 1.12:
+            continue
+        o[take] = candidate[take]
+        owned[sl] |= take
+        row["scan_edges"] = metrics
+
+
+def covered(source, target):
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(source.view("uint8"))
+    touched = np.bincount(labels[target], minlength=n)
+    areas = stats[:, 4]
+    return bool(n > 1 and np.all(touched[1:] >= 0.54 * areas[1:]))
+
+
+def faithful(ink, draw):
+    """Reject joined letters and unsupported strokes even on long lines."""
+    # A P misread as F can share most of its pixels yet lose the bowl.
+    # Require the enclosed paper to survive in both directions.
+    for source, target in ((ink, draw), (draw, ink)):
+        n, holes, stats, _ = cv2.connectedComponentsWithStats(
+            (~source).astype("uint8"), connectivity=4
+        )
+        x, y, w, h, area = stats.T
+        interior = (
+            (x > 0)
+            & (y > 0)
+            & (x + w < source.shape[1])
+            & (y + h < len(source))
+            & (area >= 5)
+        )
+        interior[0] = False
+        _, other_holes = cv2.connectedComponents(
+            (~target).astype("uint8"), connectivity=4
+        )
+        outside = np.unique(
+            np.concatenate(
+                (other_holes[0], other_holes[-1], other_holes[:, 0], other_holes[:, -1])
+            )
+        )
+        enclosed = (other_holes != 0) & ~np.isin(other_holes, outside)
+        overlap = np.bincount(holes[enclosed], minlength=n)
+        if np.any(overlap[interior] < area[interior] * 0.35):
+            return False
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(source.astype("uint8"))
+        _, other = cv2.connectedComponents(target.astype("uint8"))
+        unsupported = source & (cv2.dilate(target.astype("uint8"), np.ones((3, 3), "uint8")) == 0)
+        # Adjacent letters may touch in the scan. A whole missing E crossbar
+        # can then hide inside the area budget of the combined component.
+        # Check contiguous unsupported strokes separately in both directions.
+        if unsupported.any():
+            fragments = cv2.connectedComponentsWithStats(unsupported.astype("uint8"))[2][1:]
+            if np.any(fragments[:, 4] >= max(4, .25 * stats[1:, 3].max())):
+                return False
+        far = np.bincount(labels[unsupported], minlength=n)
+        if np.any(far[1:] > np.maximum(1, 0.065 * stats[1:, 4])):
+            return False
+        if source is draw:
+            pairs, counts = np.unique(
+                np.stack([labels[source & target], other[source & target]]),
+                axis=1,
+                return_counts=True,
+            )
+            if np.any(np.bincount(pairs[0, counts >= 3]) > 1):
+                return False
+    return True
+
+
+def line_digest(image, row):
+    x, y, u, v = row["box"]
+    return hashlib.sha256(image[y:v, x:u].tobytes()).hexdigest()
