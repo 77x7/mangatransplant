@@ -1018,6 +1018,27 @@ def paint(out, guide, cover, allowed, owned):
     return zone
 
 
+def clear_colons(words, guide, out, allowed, fixed):
+    """The upper dot of a printed colon can stand higher than the one of the font."""
+    for word, q, shifts, *_ in words:
+        for i, ch in enumerate(word.text):
+            if ch not in ":;":
+                continue
+            own = word.draw(q[:7], guide.shape, shifts, only=i)
+            x, y, w, h = cv2.boundingRect((own > 0.1).astype("uint8"))
+            if not w:
+                continue
+            rest = [word.draw(q[:7], guide.shape, shifts, only=j) for j in (i - 1, i + 1) if 0 <= j < len(word.text)]
+            near = qa.grow(np.max([own, *rest], axis=0) > 0.02, 1)
+            spot = np.zeros(guide.shape, bool)
+            spot[max(0, y - round(0.6 * h)) : y + h, max(0, x - 2) : x + w + 2] = True
+            spot &= ~near & allowed & ~fixed
+            # Only on paper. Art may pass behind a colon elsewhere.
+            ring = qa.grow(spot, 3) & ~qa.grow(spot, 1) & ~near
+            if ring.any() and (guide[ring] > 200).mean() > 0.6:
+                out[spot] = 255
+
+
 def clear_apostrophes(words, guide, out, allowed, fixed):
     """A speck of art framed below an apostrophe reads as a second mark."""
     cleared = []
@@ -1395,6 +1416,7 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                     continue
                 clear_ghosts(ref[wide], trial, cover, item["poly"], allowed[wide], owned[wide])
                 specks = clear_apostrophes(grown, ref[wide], trial, allowed[wide], owned[wide] | zone)
+                clear_colons(grown, ref[wide], trial, allowed[wide], owned[wide])
                 image[wide] = trial
                 owned[wide] |= zone
                 row["box"] = [x, y, x + trial.shape[1], v] if dots else row["box"]

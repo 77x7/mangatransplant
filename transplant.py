@@ -9497,6 +9497,7 @@ def main(argv=None):
                 import print_mosaic
                 import margin_repair
                 proof.lines[:] = margin_repair.tidy_lines(proof.lines, proof.ref)
+                proof.lines[:], drawn = margin_repair.drawn_letters(proof.ref, proof.lines, registered_prints)
                 suppressed[k].extend(margin_repair.repeated_labels(proof.lines, suppressed[k]))
                 hard = margin_repair.fixed_effects(
                     gray.shape, core, effect_lines[k], suppressed[k], info.get("redraws", []))
@@ -9512,6 +9513,7 @@ def main(argv=None):
                     src, proof.ref, gray, allowed, (proof.flags & 5) == 1, dialogue_lines, text_src,
                     hard, suppressed[k], zone, margin_repair.printed_effects(core, effect_lines[k]),
                     detections[0])
+                stale |= drawn & allowed
                 allowed |= released
                 proof.flags[released] &= 0xFD
                 proof.reopened = released

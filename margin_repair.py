@@ -141,6 +141,37 @@ def leading_marks(guide, line):
     return prefix + text, (min(x, nx), ny, u, v), np.rint(ring - (min(x, nx) - nx, 0)).astype("int32"), h
 
 
+def drawn_letters(guide, lines, prints):
+    """Split off single letters which are really part of the drawing.
+
+    OCR reads creases and scratches as a W or a V. Lettering changes from one edition
+    to the next, but a drawing is the same in all of them. Returns the remaining lines
+    and the area of the drawn marks. prints is only called when it is needed.
+    """
+    mask = np.zeros(guide.shape, bool)
+    lone = [line for line in lines if re.fullmatch(r"[A-Za-z]", line[0].strip())]
+    if not lone:
+        return lines, mask
+    drawn = []
+    for line in lone:
+        _, (x, y, u, v), poly, h = line
+        sl = np.s_[max(0, y) : v, max(0, x) : u]
+        area = np.zeros(guide[sl].shape, "uint8")
+        cv2.fillConvexPoly(area, np.asarray(poly, "int32") + (x - max(0, x), y - max(0, y)), 1)
+        page = cv2.GaussianBlur(guide[sl].astype("f"), (0, 0), 1.5)[area > 0]
+        if page.size < 60 or page.std() < 8:
+            continue
+        same = 0
+        for print_, _, valid in prints():
+            if valid[sl][area > 0].all():
+                other = cv2.GaussianBlur(print_[sl].astype("f"), (0, 0), 1.9)[area > 0]
+                same += other.std() > 5 and np.corrcoef(page, other)[0, 1] > 0.75
+        if same >= 2:
+            drawn.append(line)
+            mask[sl] |= qa.grow(area > 0, 3)
+    return [line for line in lines if not any(line is d for d in drawn)], mask
+
+
 def label_box(label, shape, margin):
     cx, cy, w, h = label[:4]
     x, y = max(0, round(cx - w / 2 - margin)), max(0, round(cy - h / 2 - margin))
