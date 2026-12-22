@@ -11,7 +11,7 @@ import numpy as np
 
 import visual_qa as qa
 
-CREDIT = re.compile(r"(?:^|[^A-Za-z])By ?[A-Z][a-z]+|^\s*(?:Chapter|Story|Mission|Hunt)\s*\d+|[Ss]tory and [Aa]rt")
+CREDIT = re.compile(r"(?:^|[^A-Za-z])[Bb]y ?[A-Z][a-z]+|^\s*(?:Chapter|Story|Mission|Hunt)\s*\d+|[Ss]tory and [Aa]rt")
 
 
 def solid(page):
