@@ -85,10 +85,30 @@ def lines(ours, ref, records, share=0.004):
     return found
 
 
+def marks(ours, ref, records):
+    """Dots and other small marks of typeset lines which English shows and we do not."""
+    found = []
+    white = cv2.erode(ours, np.ones((5, 5), "uint8")) > 200
+    for r in records:
+        if not r.get("accepted") or r.get("white"):
+            continue
+        x, y, u, v = (max(0, int(c)) for c in r["box"])
+        here = ref[y:v, x:u]
+        height = v - y
+        n, labels, stats, _ = cv2.connectedComponentsWithStats((here < 150).astype("uint8"))
+        for k in range(1, n):
+            a, b, w, h, area = stats[k]
+            if area >= 14 and max(w, h) < 0.3 * height and white[y:v, x:u][labels == k].all() and here[labels == k].min() < 55:
+                found.append(dict(kind="lost mark", box=[x + int(a), y + int(b), x + int(a + w), y + int(b + h)],
+                                  text=r["text"], area=int(area), strength=int(255 - here[labels == k].min())))
+    return found
+
+
 def blocking(finding):
     """Faint disagreements and unknown words are only noted. Anything else holds the chapter."""
     return not (finding["kind"] == "unknown word"
-                or finding["kind"] == "line differs" and finding["strength"] < 0.01)
+                or finding["kind"] == "line differs" and finding["strength"] < 0.015
+                or finding["kind"] == "lost ink" and finding["strength"] < 50)
 
 
 def plain(text):

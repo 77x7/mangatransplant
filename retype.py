@@ -50,6 +50,18 @@ def alike(a, b):
     return float((a * b).sum() / (np.sqrt((a * a).sum() * (b * b).sum()) + 1e-3))
 
 
+def shifted(a, b, reach=8):
+    """Best agreement of two thumbs over small moves, and the move of b against a."""
+    height, width = a.shape
+    best = (alike(a, b), 0, 0)
+    for dy in range(-reach, reach + 1):
+        for dx in range(-reach // 2, reach // 2 + 1):
+            p = a[max(0, -dy) : height - max(0, dy), max(0, -dx) : width - max(0, dx)]
+            q = b[max(0, dy) : height - max(0, -dy), max(0, dx) : width - max(0, -dx)]
+            best = max(best, (alike(p - p.mean(), q - q.mean()), dx, dy))
+    return best
+
+
 def partner(page, english):
     """Indices of the English page, or right and left half of a spread, showing this page."""
     height, width = page.shape
@@ -65,6 +77,12 @@ def partner(page, english):
         # Japanese order: the first of two pages is on the right.
         joined = np.hstack([english[i] for i in reversed(choice)])
         best = max(best, (alike(mine, thumb(joined)), choice))
+    if best[0] < 0.6:
+        # One edition can be cropped higher or lower. Demand more of a match found by moving.
+        moved = max(((shifted(mine, thumb(np.hstack([english[i] for i in reversed(c)])))[0], c) for c in choices),
+                    default=best)
+        if moved[0] > 0.8:
+            return moved
     return best if best[0] > 0.6 else (best[0], ())
 
 
@@ -76,10 +94,20 @@ def register(page, guide):
     size = (round(width * small), round(height * small))
     a = cv2.GaussianBlur(cv2.resize(page, size, interpolation=cv2.INTER_AREA), (0, 0), 1.2).astype("f")
     b = cv2.GaussianBlur(cv2.resize(guide, size, interpolation=cv2.INTER_AREA), (0, 0), 1.2).astype("f")
-    move = np.eye(2, 3, dtype="f")
-    try:
-        match, move = cv2.findTransformECC(a, b, move, cv2.MOTION_AFFINE, (3, 80, 1e-5), None, 5)
-    except cv2.error:
+    starts = [(0, 0)]
+    one, two = thumb(page), thumb(guide)
+    if alike(one, two) < 0.8 and any(far := shifted(one, two)[1:]):
+        starts.append((far[0] * size[0] / one.shape[1], far[1] * size[1] / one.shape[0]))
+    match, move = 0.0, None
+    for dx, dy in starts:
+        try:
+            found = cv2.findTransformECC(a, b, np.float32([[1, 0, dx], [0, 1, dy]]), cv2.MOTION_AFFINE,
+                                         (3, 80, 1e-5), None, 5)
+        except cv2.error:
+            continue
+        if found[0] > match:
+            match, move = found
+    if move is None:
         return None, None, 0.0
     move[:, 2] /= small
     full = np.vstack([scale, [0, 0, 1]]) @ np.vstack([move, [0, 0, 1]])
@@ -589,9 +617,9 @@ def clear_ghosts(out, ref, source, records):
     rows = []
     for r in records:
         x, y, u, v = (max(0, k) for k in r["box"])
-        # Dots of a screen are small light pieces too. Only plain paper round the letters is safe.
-        ground = ref[y:v, x:u][ref[y:v, x:u] > 150]
-        if r["accepted"] and not r.get("white") and ground.size and np.percentile(ground, 40) > 246:
+        # Dots of a screen and grain of paper are small light pieces too. Only blank paper is safe.
+        ground = ref[y:v, x:u][~qa.grow(ref[y:v, x:u] < 150, 6)]
+        if r["accepted"] and not r.get("white") and ground.size > 100 and np.percentile(ground, 4) > 243:
             rows.append((x, y, u, v))
     # Dialogue stands on nothing but paper there, so foreign letters are no reason to keep ink.
     for x, y, u, v in rows:
@@ -601,7 +629,9 @@ def clear_ghosts(out, ref, source, records):
     # Close to the new letters the soft scan is no longer white. There a flat piece counts
     # which touches no letter and which English does not show as dark.
     n, labels, stats, _ = cv2.connectedComponentsWithStats((out < 200).astype("uint8"))
-    light = np.bincount(labels.ravel(), ref.ravel().astype("f"), n) / np.maximum(1, stats[:, 4]) > 150
+    darkest = np.full(n, 255.0)
+    np.minimum.at(darkest, labels.ravel(), ref.ravel())
+    light = darkest > 165  # A soft dot of a colon is still darker than that in its middle.
     for x, y, u, v in rows:
         for k in np.unique(labels[y:v, x:u]):
             a, b, w, h = stats[k][:4]
