@@ -62,6 +62,9 @@ def judge(text, reads):
     known = all(w.lower() in vocabulary() for w in re.findall(r"[A-Za-z]+", text))
     if known and marks[1] - marks[0]:
         return "unread"
+    # A soft G loses its bar and reads as O. No reader sees a bar which is not there.
+    if known and len(got) == len(want) and all(a == b or (a, b) == ("G", "O") for a, b in zip(want, got)):
+        return "unread"
     # A clipped read or a word from the next line is not a competing transcript.
     if not sensible or similar < 0.6 or got in want or want in got and len(got) - len(want) > 2:
         return "unread"

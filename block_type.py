@@ -722,6 +722,7 @@ def split_reading(text):
     """
     known = vocabulary()
     pairs = set("am an as at be by do go he if in is it me my no of on or so to up us we".split())
+    verbs = set("saw had was can did let got see may say ran met won owe get ask put".split())
     small_words = {"in", "is", "of", "to", "on", "at", "as", "for", "not", "was", "with", "that", "such", "like", "have"}
 
     def fix(match):
@@ -730,6 +731,8 @@ def split_reading(text):
         if low not in known and low[-1:] == "a" and low[-2:-1] in "tijl" and low[:-2] in small_words:
             # IN A with a stroke of art between the words, read as INTA.
             return word[:-2] + " " + word[-1]
+        if low not in known and low[:1] == "i" and low[1:] in verbs:
+            return word[0] + " " + word[1:]
         if len(low) < 5 or low in known:
             return word
         cuts = []
@@ -1122,6 +1125,23 @@ def paint(out, guide, cover, allowed, owned):
     return zone
 
 
+def unprinted(words, guide):
+    """A letter set where the print has no ink for a good part of it, as a list of (letter, word).
+
+    OCR can read lines of the drawing as a letter: two strokes before USING make FUSING.
+    The other letters then still score well enough to carry the word.
+    """
+    dark = cv2.erode(guide, np.ones((3, 3), "uint8")) < 190
+    missing = []
+    for word, q, shifts, *_ in words:
+        for i, ch in enumerate(word.text):
+            if ch.isalpha():
+                ink = word.draw(q[:7], guide.shape, shifts, only=i) > 0.5
+                if ink.any() and dark[ink].mean() < 0.75:
+                    missing.append((ch, word.text))
+    return missing
+
+
 def clear_colons(words, guide, out, allowed, fixed):
     """The upper dot of a printed colon can stand higher than the one of the font."""
     for word, q, shifts, *_ in words:
@@ -1441,6 +1461,7 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
             continue
         # Sibling weights of one family may tie. A different family may not.
         best, fonts, face = ranked[0]
+        around = siblings(group) if not mixed[0] else []
         proven = set()
         # Only an open contest, won clearly, counts as decisive evidence.
         decisive = not mixed[0] and not family and best - next(
@@ -1469,7 +1490,7 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
             printed = (inner > 0) & (guide < 90)
             if not printed.any() or owned[sl][printed].mean() > 0.35:
                 continue
-            fits = []
+            fits, rigid = [], {}
             # Emphasis changes per line. With the family known, each line may
             # still choose between its weights and slants.
             styles = [(fonts, face)]
@@ -1483,6 +1504,7 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                         fit = fit_line(fonts, style, exactly, guide, box, target, slope,
                                        span=poly_span(item["poly"])) or fit
                     words = fit and fit_words(fit[1], fit[2], target, elastic=mixed[0] and not exact)
+                    rigid[reading, fonts, style] = min((w[3] for w in words or ()), default=0)
                     if words and min(w[3] for w in words) < 0.93 and (
                             fonts.family, fonts.styles[style]) in proven:
                         # Soft print of a face known from this page may need small
@@ -1514,12 +1536,21 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                     # Even the right font cannot score higher against tiny, soft print.
                     # Many letters together still prove the match.
                     floor = min(floor, 0.915)
+                if (around.count((fonts.family, fonts.styles[style])) >= 3 and len(set(around)) == 1
+                        and rigid[reading, fonts, style] >= 0.91):
+                    # Every other line of this block is this very face. A line of the drawing read
+                    # as a letter, USING as FUSING, only comes this far by stretching.
+                    floor = min(floor, 0.91)
                 usual = {engine.fonts.family, *getattr(engine.search, "dialogue", ())}
                 if len(usual) > 1 and not mixed[0] and fonts.family not in usual and (
                         fonts.family, fonts.styles[style]) not in proven:
                     from vector_type import FOREIGN_SCORE
                     floor = max(floor, FOREIGN_SCORE)
                 if score < floor:
+                    continue
+                if missing := unprinted(words, guide):
+                    row.setdefault("tried", []).append([fonts.styles[style], round(score, 3), "unprinted", missing])
+                    row["reason"] = "block unprinted letter"
                     continue
                 # Dots can lie beyond the OCR box. Widen the canvas to reach them.
                 wide = np.s_[y:v, x : min(ref.shape[1], u + round(1.6 * item["h"]))]

@@ -238,6 +238,35 @@ def untouched(source, ref, page, bare, letters=None):
     return good | (qa.grow(good, 3) & fine)
 
 
+def shifted_edges(source, ref, page, letters):
+    """Where the page has a panel border of the English scan although the source shows its own.
+
+    The borders of solid black panels can lie more than a few pixels apart in the editions.
+    """
+    out = np.zeros(page.shape, bool)
+    changed = (cv2.absdiff(page, source) > 60) & ~letters
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(changed.astype("uint8"))
+    for k in range(1, n):
+        x, y, w, h, area = stats[k]
+        thin, long = min(w, h), max(w, h)
+        if long < 60 or thin > 12 or area < 0.4 * w * h:
+            continue
+        # One side of the strip is paper and the other is solid, in the source as in English.
+        m = 12
+        side = (np.s_[y : y + h, max(0, x - m) : x], np.s_[y : y + h, x + w : x + w + m]) if h > w else (
+            np.s_[max(0, y - m) : y, x : x + w], np.s_[y + h : y + h + m, x : x + w])
+        if any(source[s].size == 0 for s in side):
+            continue
+        levels = [sorted((float(np.percentile(i[s], 10)), float(np.percentile(i[s], 90))) for s in side)
+                  for i in (source, ref)]
+        if all(dark[1] < 40 and light[0] > 215 for dark, light in levels):
+            # The English border can slant away before it differs enough to be noticed.
+            a, b = (48, 2) if h > w else (2, 48)
+            box = np.s_[max(0, y - a) : y + h + a, max(0, x - b) : x + w + b]
+            out[box] |= ~letters[box]
+    return out
+
+
 def split_slivers(page, ref, hole, drawn):
     """Slivers between good print are too thin for pieces of print.
 
@@ -278,6 +307,7 @@ def rebuild_art(page, ref, sources, lines, seen, series=""):
     # Print which shows what English shows is better than any repair of it. The old fill
     # around foreign lettering often covered a little of it.
     intact = untouched(source, ref, page, bare, letters) & seen & ~blank
+    intact |= shifted_edges(source, ref, np.where(intact, source, page), letters)
     page = np.where(intact, source, page)
     hole |= empty_tone(page, ref) & seen & ~letters
     hole, drawn = split_slivers(page, ref, hole & ~intact, drawn & ~intact)
@@ -335,7 +365,56 @@ def clear_black_plate(page, marks):
     return done
 
 
-def clear_plate(page, ref, rows, lines=()):
+def clear_drawn_caption(page, ref, source, marks, lines):
+    """Remove closing words which stand on a drawing where English has its own plate.
+
+    English shows nothing of the drawing there. The source shows all but the letters themselves.
+    """
+    height, width = page.shape
+    letters, area = np.zeros(page.shape, "uint8"), np.zeros(page.shape, bool)
+    plates = [(box, h) for text, box, _, h in lines if transplant.END_PLATE.search(text)]
+    for r in marks:
+        m = round(0.35 * r["h"])
+        x, y, u, v = (int(k) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+        box = np.s_[max(0, y - m) : v + m, max(0, x - m) : u + m]
+        near = [b for b, h in plates if b[0] - 3 * h < u and b[2] + 3 * h > x and b[1] - 3 * h < v and b[3] + 3 * h > y]
+        if not near:
+            continue
+        # The words are bold. Drawn lines which touch them are thinner.
+        dark = (source[box] < 140).astype("uint8")
+        bold = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((4, 4), "uint8"))
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(bold, np.ones((3, 3), "uint8")) & dark)
+        tall = (stats[:, 3] > 0.3 * r["h"]) & (stats[:, 3] < 1.5 * r["h"]) & (stats[:, 4] > 0.06 * r["h"] ** 2)
+        tall[0] = False
+        letters[box] |= tall[labels].astype("uint8")
+        area[box] = True
+        for a, b, c, d in near:
+            k = round(1.6 * (d - b))
+            area[max(0, b - k) : d + k, max(0, a - k) : c + k] = True
+    if not letters.any():
+        return 0
+    letters = qa.grow(letters > 0, 4).astype("uint8")
+    clean = cv2.inpaint(source, letters, 5, cv2.INPAINT_TELEA)
+    # Outside the English plate the page is repaired already.
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((ref < 60).astype("uint8"))
+    plate = np.zeros(page.shape, bool)
+    for (a, b, c, d), h in plates:
+        for k in np.unique(labels[max(0, b) : d, max(0, a) : c]):
+            x, y, w, t = stats[k][:4]
+            if k and x < a and x + w > c and y < b and w < 2 * (c - a):
+                plate[max(0, y - 6) : y + t + 6, max(0, x - 6) : x + w + 6] = True
+    # Letters can reach a little over its edge.
+    rest = (letters > 0) & (source < 140) & (page < 140) & qa.grow(plate, 14)
+    area = (area & plate) | (qa.grow(rest, 3) & (letters > 0))
+    # Smudges on white paper are no drawing.
+    around = cv2.blur(np.where(letters > 0, 255, source).astype("f"), (41, 41)) > 225
+    clean[around & (letters > 0) & (clean > 110)] = 255
+    done = int((page[area] != clean[area]).sum())
+    page[area] = clean[area]
+    return done
+
+
+def clear_plate(page, ref, rows, lines=(), source=None):
     """Remove the source edition's closing caption. English has bare paper or its own plate there.
 
     A last drawing or balloon can stand beside the caption. English shows it too, so it stays.
@@ -357,7 +436,7 @@ def clear_plate(page, ref, rows, lines=()):
     # A caption printed over the drawing has no plate. The art repair removes it.
     # Light screentone is drawing too, so only really white paper counts.
     if not (ref[start:] > 240).mean() > 0.5:
-        return done
+        return clear_drawn_caption(page, ref, source, marks, lines) if source is not None else done
     strip = page[start:]
     drawn = ref < 150
     # Faint shading is far lighter than a line, but still darker than the paper around it.
@@ -487,7 +566,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=()):
         same = [i for i, s in enumerate(sources) if s.shape == page.shape]
         if same and found:
             i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
-            report["plate"] = clear_plate(page, ref, found[i], lines)
+            report["plate"] = clear_plate(page, ref, found[i], lines, sources[i])
             if report["plate"]:
                 lines = [r for r in lines if not transplant.END_PLATE.search(r[0])]
     if sources:
