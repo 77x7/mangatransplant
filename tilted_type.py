@@ -25,15 +25,17 @@ def candidates(lines):
         # The face has capitals only. OCR reads some of them as lowercase.
         if re.fullmatch(r"[a-z .?!'-]+", text):
             text = text.upper()
-        if (poly is None or not 13 <= height <= 50 or not 4 <= len(text) <= 32
+        # Nobody prints two dots.
+        text = re.sub(r"(?<!\.)\.\.(?!\.)", "...", text)
+        if (poly is None or not 13 <= height <= 50 or not 3 <= len(text) <= 32
                 or not re.fullmatch(r"[A-Z ,.?!'-]+", text)
-                or sum(c.isalpha() for c in text) < 3):
+                or sum(c.isalpha() for c in text) < 2):
             continue
         (cx, cy), (w, h), angle = cv2.minAreaRect(np.asarray(poly, np.float32))
         if w < h:
             w, h, angle = h, w, angle - 90
         angle = (angle + 90) % 180 - 90
-        if not 3 <= abs(angle) <= 28 or not 1.4*h <= w <= min(420, .59*h*len(text)):
+        if not 3 <= abs(angle) <= 28 or not 1.1*h <= w <= min(420, .59*h*len(text)):
             continue
         found.append(Line(text, tuple(box), (cx+box[0], cy+box[1]), w, h, angle))
     return found

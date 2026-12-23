@@ -192,12 +192,26 @@ def beside(source, ref, reach=2):
     return np.where(best < 25, moved, ref)
 
 
+def foreign_strokes(source, guide):
+    """Strokes of the source which reach over what English shows as paper.
+
+    Where such a stroke lies on a dark English one, both look the same by chance.
+    """
+    s, g = source.astype(int), guide.astype(int)
+    kernel = np.ones((3, 3), "uint8")
+    seeds = cv2.morphologyEx(((g - s > 90) & (s < 150)).astype("uint8"), cv2.MORPH_OPEN, kernel)
+    dark = (source < 150).astype("uint8")
+    for _ in range(12):
+        seeds = cv2.dilate(seeds, kernel) & dark
+    return seeds > 0
+
+
 def untouched(source, ref, page, bare, letters=None):
     """Where the source print can be used as it is."""
     guide = beside(source, ref)
     s, g = source.astype(int), guide.astype(int)
     # The white outline of foreign letters cuts gaps into thin lines, too small for bare.
-    cut = qa.grow((s - g > 90) & (g < 150), 4)
+    cut = qa.grow((s - g > 90) & (g < 150), 4) | qa.grow(foreign_strokes(source, guide), 3)
     # Unchanged pixels need no proof beyond that.
     same = cv2.absdiff(page, source) <= 8
     good = bare & (same | ~cut)
@@ -253,7 +267,7 @@ def rebuild_art(page, ref, sources, lines, seen, series=""):
     page = np.where(intact, source, page)
     hole, drawn = split_slivers(page, ref, hole & ~intact, drawn & ~intact)
     cleared = print_quilt.clear_plain(source, ref, page, letters)
-    page = clear_margin(source, np.where(seen, cleared, page), seen)
+    page = clear_margin(source, np.where(seen, cleared, page), seen, ref)
     if not (hole | drawn).any():
         return page, dict(rebuilt=0)
     out, real = print_quilt.rebuild(source, ref, page, hole, bare,
@@ -262,7 +276,7 @@ def rebuild_art(page, ref, sources, lines, seen, series=""):
                      real_print=round(float(real[hole].mean()), 3) if hole.any() else 0.0)
 
 
-def clear_margin(source, page, seen):
+def clear_margin(source, page, seen, ref=None):
     """Remove the rest of foreign letters which reach past the edge of the English scan.
 
     Where English shows the page their other half is gone already.
@@ -272,7 +286,14 @@ def clear_margin(source, page, seen):
     outside = np.bincount(labels[~seen], minlength=n)
     inside = stats[:, 4] - outside
     gone = np.bincount(labels[seen & (page > 200)], minlength=n)
-    stale = (outside > 0) & (inside > 0) & (gone > 0.8 * inside) & (stats[:, 4] < 0.01 * page.size)
+    if ref is not None:
+        # An English letter can stand on the other half. Art shows in both editions.
+        # Specks of a dot screen are too small to compare.
+        light = np.bincount(labels[seen & (ref > 200)], minlength=n)
+        foreign = (light > 0.2 * inside) & (inside > 60) & (stats[:, 4] > 150)
+    else:
+        foreign = False
+    stale = (outside > 0) & (inside > 0) & ((gone > 0.8 * inside) | foreign) & (stats[:, 4] < 0.01 * page.size)
     stale[0] = False
     out[qa.grow(stale[labels], 2) & ~seen] = 255
     return out

@@ -482,6 +482,32 @@ def fit_words(line, p, target, slack=1.0, elastic=False):
     return result
 
 
+def loosened(words, target):
+    """Letters which touch in the font but not in print, moved apart by parts of a pixel.
+
+    Yields wider and wider settings while the print still agrees with them.
+    """
+    shape = target.shape
+    moves = [w[2].copy() for w in words]
+    for _ in range(4):
+        result, touched = [], False
+        for (word, q, _, before, _), s in zip(words, moves):
+            pieces = [word.draw(q[:7], shape, s, only=i) for i in range(len(word.parts))]
+            for i, (a, b) in enumerate(zip(pieces, pieces[1:])):
+                if (qa.grow(a > 0.4, 1) & (b > 0.4)).any():
+                    s[i, 0] -= 0.2
+                    s[i + 1, 0] += 0.2
+                    touched = True
+            cover = word.draw(q[:7], shape, s, scale=4)
+            score = agreement(cover, target, q[7])
+            if score < before - 0.012:
+                return
+            result.append((word, q, s.copy(), score, cover))
+        if not touched:
+            return
+        yield result
+
+
 def fit_letters(word, p, target, height, elastic=False):
     """Choose between letter forms and correct spacing by a fraction of a pixel.
 
@@ -1459,6 +1485,20 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                     continue
                 errors, metrics, sample = quality(ref[wide], trial, cover, item["poly"], item["h"],
                                                   image[wide] if score >= 0.97 else None)
+                if errors == ["merged"]:
+                    for other in loosened(words, target):
+                        apart = [(*w[:4], np.pad(w[4], ((0, 0), (0, extra)))) for w in other]
+                        wider, marks = finish_line(fonts, style, apart, p, ref[wide], None, None, owned[wide])
+                        again = image[wide].copy()
+                        area = paint(again, ref[wide], wider, allowed[wide], owned[wide])
+                        if area is None:
+                            break
+                        checked = quality(ref[wide], again, wider, item["poly"], item["h"],
+                                          image[wide] if score >= 0.97 else None)
+                        if not checked[0]:
+                            errors, metrics, sample = checked
+                            words, grown, cover, dots, trial, zone = other, apart, wider, marks, again, area
+                            break
                 if errors:
                     row.setdefault("tried", []).append([fonts.styles[style], round(score, 3), errors, metrics])
                     row["reason"] = "block " + ", ".join(errors)

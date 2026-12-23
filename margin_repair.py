@@ -71,6 +71,25 @@ def printed_semicolon(guide, box, poly, height):
         for k in range(1, n))
 
 
+def without_outliers(lines):
+    """Drop a reading much taller than the other readings of the same words at that place.
+
+    Its box also holds something else, such as the outline of the balloon.
+    """
+    def same(a, b):
+        (x, y, u, v), (c, d, e, f) = a[1], b[1]
+        return (a[0] == b[0] and min(u, e) - max(x, c) > 0.7 * min(u - x, e - c)
+                and min(v, f) - max(y, d) > 0.7 * min(v - y, f - d))
+
+    kept = []
+    for line in lines:
+        others = [o[3] for o in lines if o is not line and same(line, o)]
+        if len(others) >= 2 and line[3] > 1.4 * np.median(others):
+            continue
+        kept.append(line)
+    return kept
+
+
 def tidy_lines(lines, guide=None):
     """Remove marks which OCR adds to a line but no English letterer prints."""
     def level(poly):
@@ -105,7 +124,7 @@ def tidy_lines(lines, guide=None):
         return any(o[0] == line[0] and line[3] > 1.5 * o[3] and x - 20 < o[1][0] < u
                    and y - 20 < o[1][1] < v and cuts(o) < 0.1 * (o[1][2] - o[1][0]) for o in result)
 
-    result = [line for line in result if not oversized(line)]
+    result = [line for line in without_outliers(result) if not oversized(line)]
     result = continued_words(result)
     if guide is not None:
         result = [leading_marks(guide, line) or line for line in result]
