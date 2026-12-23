@@ -134,10 +134,44 @@ def tidy_lines(lines, guide=None):
     result = [line for line in without_outliers(result) if not oversized(line)]
     result = continued_words(result)
     if guide is not None:
+        result = [full_height(guide, line, result) or line for line in result]
         result = [line for line in result if not drawn_letter(guide, line, result)]
         result = [leading_marks(guide, line) or line for line in result]
         result = [trailing_dots(guide, line) or line for line in result]
     return result
+
+
+def full_height(guide, line, lines):
+    """The line with a box as tall as its letters, where OCR reported a much flatter one, or None.
+
+    The rows above and below in the same balloon tell that the box is wrong, the ink how tall it is.
+    """
+    text, (x, y, u, v), poly, h = line
+    count = sum(c.isalnum() for c in text)
+    if count < 3 or not re.fullmatch(r"[A-Za-z0-9 ]+", text):
+        return None
+    q = np.asarray(poly) + (x, y)
+    (left, top), (right, low) = q.min(0), q.max(0)
+    rows = [o[3] for o in lines if o is not line and min(o[1][2], u) - max(o[1][0], x) > 0.5 * min(o[1][2] - o[1][0], u - x)
+            and 0.5 * o[3] < abs((o[1][1] + o[1][3] - y - v) / 2) < 2.2 * o[3]]
+    # Large lettering is an effect, and its strokes are no rows.
+    if len(rows) < 2 or np.median(rows) > 60 or h > 0.78 * np.median(rows):
+        return None
+    size = float(np.median(rows))
+    a, b = max(0, int(left - size)), max(0, int(top - size))
+    crop = guide[b : int(low + size), a : int(right + size)]
+    n, _, stats, centers = cv2.connectedComponentsWithStats((crop < 140).astype("uint8"))
+    middle = (top + low) / 2 - b
+    ids = [k for k in range(1, n) if 0.6 * size < stats[k, 3] < 1.25 * size and stats[k, 2] < 1.6 * size
+           and left - a - 4 < centers[k][0] < right - a + 4 and abs(centers[k][1] - middle) < 0.45 * size]
+    if len(ids) != count:
+        return None
+    x0, y0 = stats[ids, 0].min() + a - 2, stats[ids, 1].min() + b - 2
+    x1, y1 = (stats[ids, 0] + stats[ids, 2]).max() + a + 2, (stats[ids, 1] + stats[ids, 3]).max() + b + 2
+    m = round(0.4 * size)
+    box = (max(0, int(x0 - m)), max(0, int(y0 - m)), min(guide.shape[1], int(x1 + m)), min(len(guide), int(y1 + m)))
+    corners = np.array([[x0, y1], [x0, y0], [x1, y0], [x1, y1]]) - box[:2]
+    return text, box, corners.astype("int32"), size
 
 
 def drawn_letter(guide, line, lines):

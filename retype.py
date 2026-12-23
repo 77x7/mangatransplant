@@ -360,15 +360,25 @@ def clear_plate(page, ref, rows, lines=()):
         return done
     strip = page[start:]
     drawn = ref < 150
+    # Faint shading is far lighter than a line, but still darker than the paper around it.
+    shaded = cv2.blur(ref, (9, 9)) < 246
     for text, (x, y, u, v), _, h in lines:
         if transplant.END_PLATE.search(text):
             m = round(1.5 * h)
-            drawn[max(0, y - m) : v + m, max(0, x - m) : u + m] = False
+            for mask in (drawn, shaded):
+                mask[max(0, y - m) : v + m, max(0, x - m) : u + m] = False
+    # Its loose dots match nothing by themselves. Only the caption's own place is cleared there.
+    shaded = qa.grow(shaded, 15)
+    for r in rows:
+        if r["y"] >= top:
+            m = 0.6 * r["h"]
+            x, y, u, v = (round(max(0, k)) for k in (r["x"] - m, r["y"] - m, r["x"] + r["w"] + m, r["y"] + r["h"] + m))
+            shaded[y:v, x:u] = False
     shared = qa.grow(drawn, 4)[start:]
     n, labels, stats, _ = cv2.connectedComponentsWithStats((strip < 200).astype("uint8"))
     keep = np.bincount(labels[shared], minlength=n) > 0.7 * stats[:, 4]
     keep[0] = False
-    gone = ~qa.grow(keep[labels], 3)
+    gone = ~qa.grow(keep[labels], 3) & ~shaded[start:]
     done = int((strip[gone] < 250).sum())
     strip[gone] = 255
     return done

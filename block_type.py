@@ -781,6 +781,10 @@ def joined_fragments(lines):
             left, right = clean_text(a[0]), clean_text(b[0])
             # The second read starts inside a word and repeats the end of the first.
             sizes = [n for n in range(8, min(len(left), len(right)) + 1) if left.endswith(right[:n])]
+            if not sizes and " " in right:
+                # The cut word itself is often misread, STARTED as TARTED with another first letter.
+                right = right[right.index(" ") :]
+                sizes = [n for n in range(12, min(len(left), len(right)) + 1) if left.endswith(right[:n])]
             if not sizes or len(right) == max(sizes):
                 continue
             box = (min(x, c), min(y, d), max(u, e), max(v, f))
@@ -790,6 +794,46 @@ def joined_fragments(lines):
             q = [e[np.argsort(e[:, 1])] for e in ends]
             poly = np.array([q[0][0], q[1][0], q[1][1], q[0][1]]) - box[:2]
             result.append((left + right[max(sizes):], box, poly.astype("int32"), a[3]))
+    return result
+
+
+def remainders(lines, done):
+    """The lines, with only the unset words of a rejected line whose others were read and set alone.
+
+    Half a line in sharp type beside a soft half stands out more than a soft line.
+    """
+    printed = {(r["text"], *r["box"]) for r in done}
+    whole = [l for l in lines if (l[0], *l[1]) in printed]
+    result = []
+    for text, (x, y, u, v), poly, h in lines:
+        words = clean_text(text).split()
+        q = np.asarray(poly) + (x, y)
+        result.append((text, (x, y, u, v), poly, h))
+        if len(words) < 2 or (text, x, y, u, v) in printed or not horizontal(poly):
+            continue
+        for part, (a, b, c, d), other, k in whole:
+            some = clean_text(part).split()
+            p = np.asarray(other) + (a, b)
+            if (not 0 < len(some) < len(words) or not 0.75 < h / k < 1.33
+                    or abs(q[:, 1].mean() - p[:, 1].mean()) > 0.3 * h
+                    or p[:, 0].min() < q[:, 0].min() - 0.5 * h or p[:, 0].max() > q[:, 0].max() + 0.5 * h):
+                continue
+            if words[: len(some)] == some:
+                rest, start, stop = words[len(some) :], p[:, 0].max() + 0.1 * h, q[:, 0].max()
+            elif words[-len(some) :] == some:
+                rest, start, stop = words[: -len(some)], q[:, 0].min(), p[:, 0].min() - 0.1 * h
+            else:
+                continue
+            if stop - start < 0.5 * h:
+                continue
+            m = round(0.4 * h)
+            top, low = int(q[:, 1].min()), int(q[:, 1].max())
+            box = (max(0, int(start) - (m if start == q[:, 0].min() else 0)), y,
+                   int(stop) + (m if stop == q[:, 0].max() else 0), v)
+            left, right = int(start) - box[0], int(stop) - box[0]
+            corners = np.array([[left, low - y], [left, top - y], [right, top - y], [right, low - y]])
+            result[-1] = " ".join(rest), box, corners.astype("int32"), h
+            break
     return result
 
 
@@ -1340,6 +1384,8 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
     for r in records:
         rows.setdefault((r["text"], *r["box"]), r)
     done = [r for r in records if r.get("accepted")]
+    if groups is None:
+        lines = remainders(lines, done)
 
     def taken(item):
         x, y, u, v = item["ink"]
