@@ -143,6 +143,28 @@ def spoiled(page, ref):
     return qa.grow(keep[labels], 6)
 
 
+def untouched(source, ref, page, bare):
+    """Where the source print can be used as it is."""
+    s, g = source.astype(int), ref.astype(int)
+    # The white outline of foreign letters cuts gaps into thin lines, too small for bare.
+    cut = qa.grow((s - g > 90) & (g < 150), 4)
+    # Unchanged pixels need no proof beyond that.
+    same = cv2.absdiff(page, source) <= 8
+    return bare & (same | ~cut)
+
+
+def split_slivers(page, ref, hole, drawn):
+    """Slivers between good print are too thin for pieces of print.
+
+    Where the old fill is wrong there they come from the English scan, else they stay.
+    """
+    kernel = np.ones((5, 5), "uint8")
+    wide, lines = (cv2.morphologyEx(m.astype("uint8"), cv2.MORPH_OPEN, kernel) > 0 for m in (hole, drawn))
+    p, g = (cv2.GaussianBlur(i, (0, 0), 1).astype(int) for i in (page, ref))
+    wrong = qa.grow(np.abs(p - g) > 45, 1)
+    return wide, lines | ((hole | drawn) & ~wide & wrong)
+
+
 def is_logo(line, series):
     """OCR often loses a letter of a drawn logo."""
     text = line[0].strip().lower()
@@ -167,9 +189,11 @@ def rebuild_art(page, ref, sources, lines, seen, series=""):
     letters &= ~spoiled(page, ref)
     hole, drawn = (m & seen for m in print_quilt.damaged_texture(source, ref, page, letters))
     bare = print_quilt.bare_art(source, ref, letters)
-    # Print which never carried foreign lettering is better than any repair of it.
-    intact = bare & (cv2.absdiff(page, source) <= 8)
-    hole, drawn = hole & ~intact, drawn & ~intact
+    # Print which shows what English shows is better than any repair of it. The old fill
+    # around foreign lettering often covered a little of it.
+    intact = untouched(source, ref, page, bare) & seen
+    page = np.where(intact, source, page)
+    hole, drawn = split_slivers(page, ref, hole & ~intact, drawn & ~intact)
     cleared = print_quilt.clear_plain(source, ref, page, letters)
     page = clear_margin(source, np.where(seen, cleared, page), seen)
     if not (hole | drawn).any():
