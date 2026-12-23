@@ -606,7 +606,7 @@ def on_black(ref, line):
     return tall.sum() < 0.6 * max(1, sum(c.isalnum() for c in text))
 
 
-def clear_ghosts(out, ref, source, records):
+def clear_ghosts(out, ref, source, records, before=None):
     """Remove ink which neither the English nor the foreign page has. Returns how much.
 
     An earlier copy of the lettering can stand a little beside the print. Typeset text covers
@@ -639,6 +639,8 @@ def clear_ghosts(out, ref, source, records):
                 sl = np.s_[max(0, b - 2) : b + h + 2, max(0, a - 2) : a + w + 2]
                 others = qa.grow((labels[sl] > 0) & (labels[sl] != k), 1)
                 ghost[sl] |= qa.grow(labels[sl] == k, 2) & ~others
+    if before is not None:
+        ghost &= before < 250  # What the typesetter drew itself is no old letter.
     dark = int((out[ghost] < 200).sum())
     out[ghost] = 255
     return dark
@@ -711,7 +713,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         out = 255 - negative
     if sources and same:
         i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
-        report["ghosts"] = clear_ghosts(out, ref, sources[i], records)
+        report["ghosts"] = clear_ghosts(out, ref, sources[i], records, before)
         before = np.where(out == 255, 255, before)  # Clearing is no stray typesetting.
     near = np.zeros(page.shape, bool)
     for _, (x, y, u, v), _, h in lines:

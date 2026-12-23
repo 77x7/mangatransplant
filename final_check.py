@@ -102,6 +102,8 @@ def marks(ours, ref, records):
         n, labels, stats, _ = cv2.connectedComponentsWithStats((here < 150).astype("uint8"))
         for k in range(1, n):
             a, b, w, h, area = stats[k]
+            if abs(b + h / 2 - height / 2) > 0.27 * height:
+                continue  # Between two lines on black a gap of the rims looks like a mark.
             if area >= 14 and max(w, h) < 0.3 * height and white[y:v, x:u][labels == k].all() and here[labels == k].min() < 55:
                 found.append(dict(kind="lost mark", box=[x + int(a), y + int(b), x + int(a + w), y + int(b + h)],
                                   text=r["text"], area=int(area), strength=int(255 - here[labels == k].min())))

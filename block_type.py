@@ -1178,8 +1178,30 @@ def unprinted(words, guide):
     return missing
 
 
+def raise_dot(own, guide, out, x, y, w, h):
+    """Move the upper dot just drawn to the height at which English prints it."""
+    n, labels, stats, centers = cv2.connectedComponentsWithStats((own > 0.3).astype("uint8"))
+    if n != 3:
+        return
+    upper = 1 + int(np.argmin(centers[1:, 1]))
+    height = centers[upper][1]
+    # The printed dot, looked for above the middle between both dots.
+    low = int((centers[1][1] + centers[2][1]) / 2)
+    top, left = max(0, y - round(0.6 * h)), max(0, x - 2)
+    ink = np.maximum(0, 200.0 - guide[top:low, left : x + w + 2])
+    if ink.sum() < 100:
+        return
+    move = float((ink.sum(1) * np.arange(top, low)).sum() / ink.sum()) - height
+    if not 1.0 < -move < 0.7 * h:
+        return
+    dot = np.where(qa.grow(labels == upper, 2) & (labels != 3 - upper), own, 0).astype("f")
+    moved = cv2.warpAffine(dot, np.float32([[1, 0, 0], [0, 1, move]]), dot.shape[::-1])
+    out[dot > 0.02] = 255
+    np.minimum(out, np.rint(255 * (1 - moved)).astype("uint8"), out=out)
+
+
 def clear_colons(words, guide, out, allowed, fixed):
-    """The upper dot of a printed colon can stand higher than the one of the font."""
+    """The upper dot of a printed colon can stand higher than the one of the font. Set it there."""
     for word, q, shifts, *_ in words:
         for i, ch in enumerate(word.text):
             if ch not in ":;":
@@ -1197,6 +1219,7 @@ def clear_colons(words, guide, out, allowed, fixed):
             ring = qa.grow(spot, 3) & ~qa.grow(spot, 1) & ~near
             if ring.any() and (guide[ring] > 200).mean() > 0.6:
                 out[spot] = 255
+                raise_dot(own, guide, out, x, y, w, h)
 
 
 def clear_apostrophes(words, guide, out, allowed, fixed):
