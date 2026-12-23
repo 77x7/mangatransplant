@@ -71,6 +71,12 @@ def printed_semicolon(guide, box, poly, height):
         for k in range(1, n))
 
 
+# OCR sometimes answers with Greek or Cyrillic letters which look the same in print.
+LOOKALIKES = str.maketrans(
+    "ΑΒΕΖΗΙΚΜΝΟΡΤΥΧο" "АВЕКМНОРСТУХаеорсух",
+    "ABEZHIKMNOPTYXo" "ABEKMHOPCTYXaeopcyx")
+
+
 def without_outliers(lines):
     """Drop a reading much taller than the other readings of the same words at that place.
 
@@ -99,6 +105,7 @@ def tidy_lines(lines, guide=None):
 
     result = []
     for text, *rest in lines:
+        text = text.translate(LOOKALIKES)
         if guide is not None and text.endswith(";") and not printed_semicolon(guide, *rest[:3]):
             text = text[:-1] + ","
         # Slanted lines have no common baseline to judge by.

@@ -314,6 +314,27 @@ def clear_margin(source, page, seen, ref=None):
     return out
 
 
+def clear_black_plate(page, marks):
+    """Remove closing words which stand on solid black. English can have its own words there."""
+    done = 0
+    for r in marks:
+        x, y, u, v = (int(k) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+        # The black strip can be hardly higher than its words.
+        for share in (0.6, 0.4, 0.25, 0.15):
+            m = round(share * r["h"])
+            top, left = max(0, y - m), max(0, x - m)
+            part = page[top : v + m, left : u + m]
+            rim = np.ones(part.shape, bool)
+            # The page edge itself is no rim.
+            rim[3 if top else 0 : -3 if v + m < len(page) else None,
+                3 if left else 0 : -3 if u + m < page.shape[1] else None] = False
+            if rim.any() and part[rim].max() < 20:
+                done += int((part > 5).sum())
+                part[:] = 0
+                break
+    return done
+
+
 def clear_plate(page, ref, rows, lines=()):
     """Remove the source edition's closing caption. English has bare paper or its own plate there.
 
@@ -330,6 +351,9 @@ def clear_plate(page, ref, rows, lines=()):
     # into the panel, so only the closing words themselves limit the search.
     dark = np.flatnonzero((page[: int(min(m["y"] for m in marks)) + 1] < 110).mean(1) > 0.6)
     start = (int(dark[-1]) + 3) if len(dark) and dark[-1] > 0.8 * height else int(top) - 12
+    done = clear_black_plate(page, marks)
+    if done:
+        return done
     # A caption printed over the drawing has no plate. The art repair removes it.
     # Light screentone is drawing too, so only really white paper counts.
     if not (ref[start:] > 240).mean() > 0.5:

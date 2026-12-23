@@ -887,9 +887,12 @@ def blocks(lines, taken):
         for g in groups:
             for other in g:
                 a, b, c, d = other["ink"]
+                # A caption line without tall letters measures low and begins further down.
+                low = row["readings"][0] == row["readings"][0].lower()
+                reach = max(row["h"], other["h"]) if low else row["h"]
                 if (
                     min(u, c) - max(x, a) > 0.25 * min(u - x, c - a)
-                    and -0.75 * row["h"] < y - d < 0.8 * row["h"]
+                    and -0.75 * row["h"] < y - d < 0.8 * reach
                     and 0.62 < row["h"] / other["h"] < 1.6
                 ):
                     home = g
