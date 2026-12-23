@@ -31,7 +31,8 @@ class FontSearch:
             file = (catalog.parent / item["path"]).resolve()
             if not file.is_relative_to(catalog.parent) or file.suffix.lower() not in (".ttf", ".otf"):
                 raise ValueError("Expected a local caption font")
-            self.caption = Fonts(file)
+            # The printed cut can have taller ascenders than the one at hand.
+            self.caption = Fonts(file, item.get("ascender"))
             if self.caption.face_hashes != [item["sha256"]]:
                 raise ValueError(f"Caption font changed: {file.name}")
         # Families a series is known to letter its dialogue in, chosen per balloon.

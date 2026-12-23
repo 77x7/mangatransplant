@@ -695,10 +695,15 @@ def split_reading(text):
     "delaysito". Unknown names pass, because their pieces are not words either.
     """
     known = vocabulary()
+    pairs = set("am an as at be by do go he if in is it me my no of on or so to up us we".split())
+    small_words = {"in", "is", "of", "to", "on", "at", "as", "for", "not", "was", "with", "that", "such", "like", "have"}
 
     def fix(match):
         word = match[0]
         low = word.lower()
+        if low not in known and low[-1:] == "a" and low[-2:-1] in "tijl" and low[:-2] in small_words:
+            # IN A with a stroke of art between the words, read as INTA.
+            return word[:-2] + " " + word[-1]
         if len(low) < 5 or low in known:
             return word
         cuts = []
@@ -709,6 +714,8 @@ def split_reading(text):
             for end, start in options:
                 a, b = low[:end], low[start:]
                 small = min(len(a), len(b))
+                if any(len(part) == 2 and part not in pairs for part in (a, b)):
+                    continue  # Rare words such as KA would break up names.
                 if a in known and b in known and (small >= 2 or a in "ai" and len(b) > 3):
                     # Longer halves are less likely to match by chance.
                     cuts.append((small, -(start - end), word[:end] + " " + word[start:]))
@@ -772,6 +779,26 @@ def quoted(group):
     first["readings"] = ['"' + t for t in sorted(plain, key=len)[:2]] + first["readings"]
 
 
+def across_columns(line, lines):
+    """Whether OCR read two neighbouring columns as one line, and also each by itself."""
+    text, (x, _, u, _), _, h = line
+    words = clean_text(text).split()
+    if len(words) < 2:
+        return False
+    parts = [l for l in lines if l is not line and x - 0.5 * h <= l[1][0] and l[1][2] <= u + 0.5 * h
+             and abs(l[1][1] + l[1][3] - line[1][1] - line[1][3]) < h]
+    for a in parts:
+        first = clean_text(a[0]).split()
+        if not first or words[: len(first)] != first:
+            continue
+        for b in parts:
+            # No word space is wider than a line is high. The crops are padded, the lines are not.
+            if words[len(first) :] == clean_text(b[0]).split() and (
+                    b[1][0] + np.asarray(b[2])[:, 0].min() - a[1][0] - np.asarray(a[2])[:, 0].max() > h):
+                return True
+    return False
+
+
 def blocks(lines, taken):
     """Collect unfitted OCR lines, merge duplicate readings, and group neighbours."""
     unique = []
@@ -783,6 +810,7 @@ def blocks(lines, taken):
         and any(o[0].lower() in vocabulary() and o[0].lower() in l[0].lower() and len(o[0]) >= 2
                 and abs(o[1][1] - l[1][1]) < l[3] and l[1][0] <= o[1][0] and o[1][2] <= l[1][2]
                 for o in lines if o is not l))]
+    sound = [l for l in sound if not across_columns(l, sound)]
     lines = [l for l in sound if not partial_word(l[0], l[1], sound)]
     for text, box, poly, h in sorted(
         lines, key=lambda l: (garbled(l[0]), -len(clean_text(l[0])), -len(l[0].split()))
@@ -793,10 +821,13 @@ def blocks(lines, taken):
         if (
             not FIT_TEXT.fullmatch(token)
             or sum(c.isalpha() for c in token) < 2
-            or not 9 <= h <= 60
+            or not 9 <= h <= 88
             or not horizontal(poly)
         ):
             continue
+        if re.match(r'"\.\.', token) and '"' not in token[1:]:
+            # The first dots of a line can read as a quotation mark as well.
+            options = [*options, *(o[1:] for o in options if o.startswith('"'))]
         if re.match(r"\.\.(?!\.)", clean_text(text)):
             # OCR cut off the first dot. Widen the crop to see it.
             more = min(box[0], round(0.8 * h))

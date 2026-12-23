@@ -76,8 +76,54 @@ def override_positions(text):
             yield i
 
 
+def raise_ascenders(data, ratio):
+    """The same font with b, d, f, h, k and l standing at ratio times the capital height.
+
+    Cuts of one design differ in this between foundries. Only straight stems get longer.
+    """
+    from fontTools.pens.boundsPen import BoundsPen
+    from fontTools.pens.recordingPen import DecomposingRecordingPen
+    from fontTools.pens.t2CharStringPen import T2CharStringPen
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    from fontTools.ttLib import TTFont
+
+    with TTFont(BytesIO(data)) as font:
+        shapes, names = font.getGlyphSet(), font.getBestCmap()
+
+        def top(ch):
+            pen = BoundsPen(shapes)
+            shapes[names[ord(ch)]].draw(pen)
+            return pen.bounds[3]
+
+        extra = round(ratio * top("H") - top("h"))
+        if not 0 < extra < 0.2 * top("H"):
+            raise ValueError("Unexpected ascender height")
+        cut = top("x") + 0.2 * (top("h") - top("x"))
+        new = {}
+        for ch in "bdfhkl":
+            name = names[ord(ch)]
+            record = DecomposingRecordingPen(shapes)
+            shapes[name].draw(record)
+            moved = [(verb, tuple(q and (q[0], q[1] + extra * (q[1] > cut)) for q in points))
+                     for verb, points in record.value]
+            pen = T2CharStringPen(shapes[name].width, shapes) if "CFF " in font else TTGlyphPen(None)
+            for verb, points in moved:
+                getattr(pen, verb)(*points)
+            new[name] = pen
+        for name, pen in new.items():
+            if "CFF " in font:
+                table = font["CFF "].cff.topDictIndex[0].CharStrings
+                old = table[name]
+                table[name] = pen.getCharString(old.private, old.globalSubrs)
+            else:
+                font["glyf"][name] = pen.glyph()
+        out = BytesIO()
+        font.save(out)
+        return out.getvalue()
+
+
 class Fonts:
-    def __init__(self, path):
+    def __init__(self, path, ascender=None):
         from fontTools.ttLib import TTFont
 
         path = Path(path)
@@ -109,6 +155,8 @@ class Fonts:
                         raise ValueError("Oversized font")
                     raw.append(z.read(info))
         self.face_hashes = [hashlib.sha256(data).hexdigest() for data in raw]
+        if ascender:
+            raw = [raise_ascenders(data, ascender) for data in raw]
         self.digest = hashlib.sha256(b"".join(raw)).hexdigest()
         self.faces = [ImageFont.truetype(BytesIO(data), SIZE) for data in raw]
         self.chars = []
@@ -796,6 +844,7 @@ class Typesetter:
         predictions = self.predict([item[-1] for item in pending])
         attempted = set()
         full_words = []
+        drawn = []
         retries = []
         for (text, token, sl, sample, height, target, box, _), (style, blur) in zip(
             pending, predictions
@@ -878,6 +927,7 @@ class Typesetter:
                 if reason:
                     row["reason"] = reason
                     break
+                drawn.append((row, sl, take, image[sl][take]))
                 image[sl][take] = 255 - a[take]
                 owned[sl] |= take
                 row.pop("reason", None)
@@ -886,6 +936,13 @@ class Typesetter:
             key = (text, *row["box"])
             if row.get("reason") == "component" and key in screened:
                 retries.append((row, token, sl, sample, height, screened[key]))
+        if self.search:
+            for row, sl, take, before in odd_fonts(self, lines, drawn):
+                image[sl][take] = before
+                owned[sl] &= ~take
+                row.update(accepted=False, reason="font differs from its balloon", rejected_family=row["family"])
+                for key in ("family", "face", "score", "metrics"):
+                    row.pop(key, None)
         # Do not claim pixels until all ordinary fits have had priority.
         for row, token, sl, sample, height, poly in retries:
             self._retry_screened(row, token, ref[sl], image[sl], sample, height,
@@ -978,6 +1035,32 @@ class Typesetter:
             row.update(accepted=True, metrics=metrics, search=search,
                        isolated_letters=True, preserved_fragments=len(stats))
             return
+
+
+def odd_fonts(engine, lines, drawn):
+    """Lines set in a font which is foreign to the series and to most of their balloon.
+
+    Asides have fonts of their own, but then all their lines do.
+    """
+    from block_type import blocks
+
+    usual = {engine.fonts.family, *getattr(engine.search, "dialogue", ())}
+    if len(usual) < 2:
+        return []
+
+    def letters(text):
+        return sum(c.isalpha() for c in text)
+
+    odd = []
+    for group in blocks(lines, lambda r: False):
+        spots = {(r["text"], *r["box"]) for r in group}
+        size = sum(letters(r["text"]) for r in group)
+        mine = [d for d in drawn if (d[0]["text"], *d[0]["box"]) in spots and d[0]["family"] not in usual]
+        for family in {d[0]["family"] for d in mine}:
+            same = [d for d in mine if d[0]["family"] == family]
+            if len(group) >= 3 and 2 * sum(letters(d[0]["text"]) for d in same) < size:
+                odd += [d for d in same if not any(d[0] is o[0] for o in odd)]
+    return odd
 
 
 def screened_letters(guide, poly, height, text, original):

@@ -160,6 +160,22 @@ For caption backgrounds, inspect `pages[].comic_vision.recovery` in the verifica
 
 These checks do not recover arbitrary artwork obscured in every edition. Inspect broken hatching, thin diagonals and patches close to white lettering outlines manually.
 
+### Chapters with a single sharp foreign edition
+
+`retype.py` finishes a chapter for which no second sharp edition exists. It takes the pages
+made by `transplant.py`, rebuilds the art under the removed foreign lettering from similar
+print on the same page, guided by the English scan, and then sets the English lettering in
+real type:
+
+```sh
+python retype.py ENGLISH_FOLDER CHAPTER OUTPUT_FOLDER --source FOREIGN_FOLDER \
+  --series Title --vector-fonts FONTS.zip --type-model MODEL.pt --font-inventory INVENTORY.json
+```
+
+Where nothing on the page matches, the sharpened English scan is used. `retype.json` lists
+the result for each page. A caption font in the inventory can have an `ascender` value, the
+printed height of letters such as `h` relative to capitals.
+
 ### Requirements
 
 - `mloader` from **mloader-ng** (`pip install mloader-ng`; not the old `mloader` package)

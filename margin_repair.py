@@ -64,8 +64,38 @@ def tidy_lines(lines, guide=None):
                    and y - 20 < o[1][1] < v for o in result)
 
     result = [line for line in result if not oversized(line)]
+    result = continued_words(result)
     if guide is not None:
         result = [leading_marks(guide, line) or line for line in result]
+    return result
+
+
+def continued_words(lines):
+    """Drop a stroke of art which OCR read as the first letter after a hyphenated line.
+
+    PRESUM- and LABLY make no word, but PRESUM- and ABLY do.
+    """
+    from block_type import vocabulary
+
+    known = vocabulary()
+    result = []
+    for line in lines:
+        text, (x, y, u, v), poly, h = line
+        word = re.match(r"[A-Za-z]{3,}", text)
+        starts = []
+        if word and word[0].lower() not in known:
+            for other, (a, b, c, d), _, k in lines:
+                head = re.search(r"([A-Za-z]{2,})-$", other.strip())
+                if head and min(u, c) - max(x, a) > 0.4 * min(u - x, c - a) and 0.3 * h < (y + v - b - d) / 2 < 1.8 * h:
+                    starts.append(head[1].lower())
+        rest = word[0].lower() if word else ""
+        if starts and all(s + rest not in known and s + rest[1:] in known for s in starts):
+            # The remaining letters begin about one letter further right.
+            poly = np.asarray(poly).copy()
+            left = poly[:, 0].min()
+            poly[:, 0] = np.maximum(poly[:, 0], left + round((poly[:, 0].max() - left) / len(text)))
+            line = text[1:], (x, y, u, v), poly, h
+        result.append(line)
     return result
 
 
