@@ -513,10 +513,12 @@ def clear_plate(page, ref, rows, lines=(), source=None):
     return done
 
 
-def restore_lettering(page, ref, lines, scan):
+def restore_lettering(page, ref, lines, scan, kept=None):
     """Show small lettering which the transplant broke as English prints it.
 
     Without this a line which cannot be typeset stays unreadable.
+    kept is the foreign page whose own sound effects were left in on purpose. Where our page
+    still shows it, English lettering was never meant to stand.
     """
     out, zones, broken = page.copy(), [], []
     for text, (x, y, u, v), poly, h in lines:
@@ -532,7 +534,8 @@ def restore_lettering(page, ref, lines, scan):
         lost = min(float((np.roll(p, move, (0, 1))[ink] > g[ink] + 60).mean()) if ink.any() else 0.0
                    for move in [(a, b) for a in range(-2, 3) for b in range(-2, 3)])
         zones.append((sl, zone, h))
-        broken.append(lost >= 0.05)
+        foreign = kept is not None and (cv2.absdiff(page[sl], kept[sl])[zone] > 40).mean() < 0.02
+        broken.append(lost >= 0.05 and not foreign)
 
     def close(a, b):
         (p, q), (s, t) = a[0], b[0]
@@ -575,7 +578,7 @@ def on_black(ref, line):
     return tall.sum() < 0.6 * max(1, sum(c.isalnum() for c in text))
 
 
-def retype_page(typesetter, data, english, words, sources=(), found=(), donors=None):
+def retype_page(typesetter, data, english, words, sources=(), found=(), donors=None, keep_sfx=False):
     """Returns (new image or None, report)."""
     image = decode(data)
     page = image if image.ndim == 2 else cv2.cvtColor(image[..., :3], cv2.COLOR_BGR2GRAY)
@@ -622,7 +625,8 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     if sources:
         import page_audit
         page, report["restored"] = restore_lettering(
-            page, ref, lines, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"))
+            page, ref, lines, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"),
+            sources[max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))] if keep_sfx and same else None)
     ref, settled = settle(ref, page, lines)
     # Only lettering which stands on the page already may be replaced.
     lines = [row[:4] for row in settled if row[4] > 0.8]
@@ -665,6 +669,8 @@ def main(argv=None):
     ap.add_argument("chapter", help="finished chapter, CBZ or folder")
     ap.add_argument("output", help="new folder for the pages and report")
     ap.add_argument("--source", help="folder of the sharp foreign pages, to rebuild art under their text")
+    ap.add_argument("--keep-sfx", action="store_true",
+                    help="the chapter keeps the sound effects of --source, so do not add the English ones")
     ap.add_argument("--donor", action="append", default=[], metavar="DIR",
                     help="another language edition with --source (repeatable): shows art which the source covers")
     ap.add_argument("--series", required=True)
@@ -697,7 +703,7 @@ def main(argv=None):
     for number, (name, data) in enumerate(load(a.chapter), 1):
         if a.pages and number not in a.pages:
             continue
-        image, report = retype_page(typesetter, data, english, words, sources, rows, donors)
+        image, report = retype_page(typesetter, data, english, words, sources, rows, donors, a.keep_sfx)
         target = out / f"{number - 1:03}{'.png' if image is not None else Path(name).suffix}"
         if image is None:
             # Not one byte of an unchanged page may differ.

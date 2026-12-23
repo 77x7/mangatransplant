@@ -768,6 +768,18 @@ def readings_of(token):
     return [token] if fixed == token else [token, fixed]
 
 
+def without_stroke(token):
+    """The known word in front of a last letter which may be a line of the drawing, or None.
+
+    MUST before hatching can read as MUSTA. Only the print can tell, so this is just a proposal.
+    """
+    known = vocabulary()
+    word = re.fullmatch(r"([A-Za-z]{3,})[A-Za-z]", token)
+    if word and token.lower() not in known and word[1].lower() in known:
+        return word[1]
+    return None
+
+
 def garbled(text):
     """Capitals ending in lowercase, such as ITcos for IT..., are a misreading."""
     return bool(re.search(r"[A-Z]{2,}[a-z]+", text))
@@ -1496,7 +1508,10 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
             styles = [(fonts, face)]
             if family:
                 styles += [i for i in options if i != (fonts, face)]
-            for reading in item["readings"][:3]:
+            offered = item["readings"][:3]
+            for reading in offered + [shorter for r in offered[:1] if (shorter := without_stroke(r))]:
+                if reading not in offered and max((f[0] for f in fits), default=0) >= 0.93:
+                    break  # The whole word fits, so it is a name or a sound.
                 for fonts, style in styles:
                     fit = fit_line(fonts, style, reading, guide, box, target, slope,
                                    span=poly_span(item["poly"]))
@@ -1512,6 +1527,10 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                         words = fit_words(fit[1], fit[2], target, elastic=True) or words
                     if words:
                         fits.append((min(w[3] for w in words), reading, fit[2], words, (fonts, style)))
+            if (sure := [f for f in fits if f[1] not in offered and f[0] >= 0.96]):
+                fits = sure
+            else:
+                fits = [f for f in fits if f[1] in offered]
             if not fits:
                 continue
             row = rows.get((item["text"], *item["box"]))

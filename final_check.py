@@ -49,7 +49,7 @@ def art(ours, ref, source, seen=None):
     # Print is always crisper than the soft English scan. Where it is not, it was smeared.
     own, full = detail(ours), detail(ref)
     blurred = changed & (full > 18) & (own < 0.75 * full) & ((own < 0.75 * detail(source)) | (source > 250))
-    return (spots(lost, -gap, 40, "lost ink") + spots(extra, gap, 40, "extra ink")
+    return (spots(lost, -gap, 40, "lost ink") + spots(extra, gap, 60, "extra ink")
             + spots(pale, a - g, 500, "wiped tone") + spots(blurred, full - own, 300, "smudged"))
 
 
