@@ -127,9 +127,40 @@ def tidy_lines(lines, guide=None):
     result = [line for line in without_outliers(result) if not oversized(line)]
     result = continued_words(result)
     if guide is not None:
+        result = [line for line in result if not drawn_letter(guide, line, result)]
         result = [leading_marks(guide, line) or line for line in result]
         result = [trailing_dots(guide, line) or line for line in result]
     return result
+
+
+def drawn_letter(guide, line, lines):
+    """Whether the first letter is part of the drawing beside the line.
+
+    A tip of hair before HIS can read as THIS. Another reading of the same place must lack
+    the letter, and all the others must stand free. A real letter can touch the drawing.
+    """
+    from block_type import vocabulary
+
+    text, (x, y, u, v), poly, h = line
+    word = re.match(r"[A-Za-z]{3,}", text)
+    if not word or word[0][1:].lower() not in vocabulary():
+        return False
+    if not any(o[0] == text[1:] and x - h < o[1][0] < u and abs(o[1][1] - y) < 0.5 * h for o in lines):
+        return False
+    q = np.asarray(poly)
+    zone = np.zeros((v - y, u - x), "uint8")
+    cv2.fillConvexPoly(zone, q.astype("int32"), 1)
+    a, b = min(x, round(h)), min(y, round(h))
+    crop = guide[y - b : v + round(h), x - a : u + round(h)]
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((crop < 140).astype("uint8"))
+    zone = cv2.copyMakeBorder(zone, b, crop.shape[0] - b - zone.shape[0], a, crop.shape[1] - a - zone.shape[1],
+                              cv2.BORDER_CONSTANT, value=0)
+    inside = np.bincount(labels[zone > 0], minlength=n)
+    free = [k for k in range(1, n) if inside[k] > 0.8 * stats[k, 4] and 0.45 * h < stats[k, 3] < 1.3 * h]
+    if len(free) != sum(c.isalnum() or c in "!?&" for c in text) - 1:
+        return False
+    first, left = min(stats[k, 0] for k in free), q[:, 0].min() + a
+    return bool(first - left > 0.3 * h)
 
 
 def continued_words(lines):

@@ -206,6 +206,19 @@ def foreign_strokes(source, guide):
     return seeds > 0
 
 
+def empty_tone(source, guide):
+    """White of the source, such as the rim of foreign letters, where English shows even tone."""
+    # Wider than the gaps between the dots of a screen.
+    kernel = np.ones((5, 5), "uint8")
+    blank = cv2.erode(source, kernel, borderType=cv2.BORDER_REPLICATE) > 235
+    tone = cv2.dilate(guide, kernel, borderType=cv2.BORDER_REPLICATE) < 243
+    # A soft dot or stroke on paper is no screen.
+    tone = cv2.morphologyEx(tone.astype("uint8"), cv2.MORPH_OPEN, np.ones((9, 9), "uint8")) > 0
+    # Dark places in English can be its own caption plate.
+    level = cv2.blur(guide, (7, 7))
+    return qa.grow(blank & tone & (level > 150) & (level < 232), 3)
+
+
 def untouched(source, ref, page, bare, letters=None):
     """Where the source print can be used as it is."""
     guide = beside(source, ref)
@@ -260,11 +273,13 @@ def rebuild_art(page, ref, sources, lines, seen, series=""):
     letters = without_specks(print_mosaic.lettering_zone(ref, lines), ref, lines)
     letters &= ~spoiled(page, ref)
     hole, drawn = (m & seen for m in print_quilt.damaged_texture(source, ref, page, letters))
-    bare = print_quilt.bare_art(source, ref, letters)
+    blank = empty_tone(source, ref)
+    bare = print_quilt.bare_art(source, ref, letters) & ~blank
     # Print which shows what English shows is better than any repair of it. The old fill
     # around foreign lettering often covered a little of it.
-    intact = untouched(source, ref, page, bare, letters) & seen
+    intact = untouched(source, ref, page, bare, letters) & seen & ~blank
     page = np.where(intact, source, page)
+    hole |= empty_tone(page, ref) & seen & ~letters
     hole, drawn = split_slivers(page, ref, hole & ~intact, drawn & ~intact)
     cleared = print_quilt.clear_plain(source, ref, page, letters)
     page = clear_margin(source, np.where(seen, cleared, page), seen, ref)
@@ -316,7 +331,8 @@ def clear_plate(page, ref, rows, lines=()):
     dark = np.flatnonzero((page[: int(min(m["y"] for m in marks)) + 1] < 110).mean(1) > 0.6)
     start = (int(dark[-1]) + 3) if len(dark) and dark[-1] > 0.8 * height else int(top) - 12
     # A caption printed over the drawing has no plate. The art repair removes it.
-    if not (ref[start:] > 200).mean() > 0.5:
+    # Light screentone is drawing too, so only really white paper counts.
+    if not (ref[start:] > 240).mean() > 0.5:
         return done
     strip = page[start:]
     drawn = ref < 150
