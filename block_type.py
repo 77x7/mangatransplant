@@ -761,6 +761,9 @@ def readings_of(token):
     if re.search(r"(?<!\.)\.\.(?!\.)", token):
         # Nobody prints two dots. The print decides between one and three.
         return [r for form in (".", "...") for r in readings_of(re.sub(r"(?<!\.)\.\.(?!\.)", form, token))]
+    if re.match(r"1 ?(?!ST\b)[A-Z]{2}", token):
+        # The edge of a balloon can read as a 1 before the word. No word begins with a digit.
+        return readings_of(token[1:].lstrip())
     fixed = token if token.endswith("-") else split_reading(token)
     letters = [sum(c.isalpha() for c in t) for t in (token, fixed)]
     if letters[0] != letters[1]:
@@ -1147,7 +1150,7 @@ def unprinted(words, guide):
     missing = []
     for word, q, shifts, *_ in words:
         for i, ch in enumerate(word.text):
-            if ch.isalpha():
+            if ch.isalnum():
                 ink = word.draw(q[:7], guide.shape, shifts, only=i) > 0.5
                 if ink.any() and dark[ink].mean() < 0.75:
                     missing.append((ch, word.text))
