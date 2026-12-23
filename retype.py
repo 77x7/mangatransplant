@@ -88,6 +88,30 @@ def register(page, guide):
     return ref, warp, float(match)
 
 
+def nearest_line(lines, line, part):
+    """Pixels of a crop which belong to this line. The boxes of slanted lines overlap."""
+    rows, cols = part
+    shape = rows.stop - rows.start, cols.stop - cols.start
+
+    def distance(box, poly):
+        paper = np.ones(shape, "uint8")
+        points = np.asarray(poly, "f") + (box[0] - cols.start, box[1] - rows.start)
+        cv2.fillPoly(paper, [np.rint(points).astype("int32")], 0)
+        return cv2.distanceTransform(paper, cv2.DIST_L2, 5) if not paper.all() else np.full(shape, 1e6, "f")
+
+    _, box, poly = line
+    mine = np.ones(shape, bool)
+    if poly is None:
+        return mine
+    own = distance(box, poly)
+    for _, other, points, _ in lines:
+        if other is box or points is None or (other[0] >= cols.stop or other[2] <= cols.start
+                                              or other[1] >= rows.stop or other[3] <= rows.start):
+            continue
+        mine &= own <= distance(other, points)
+    return mine
+
+
 def settle(ref, page, lines):
     """Move each printed line of the guide onto the same line of the page.
 
@@ -107,7 +131,9 @@ def settle(ref, page, lines):
         if best > 0.8 and (dx != m or dy != m) and best > score[m, m] + 0.01:
             i, j = dx - m, dy - m
             left, top, right, bottom = max(0, x + i), max(0, y + j), min(width, u + i), min(height, v + j)
-            guide[top:bottom, left:right] = ref[top - j : bottom - j, left - i : right - i]
+            part = np.s_[top - j : bottom - j, left - i : right - i]
+            mine = nearest_line(lines, (text, box, poly), part)
+            guide[top:bottom, left:right][mine] = ref[part][mine]
             box = (left, top, right, bottom)
             if (left, top) != (x + i, y + j):
                 poly = np.asarray(poly) + np.array([x + i - left, y + j - top])
@@ -143,14 +169,46 @@ def spoiled(page, ref):
     return qa.grow(keep[labels], 6)
 
 
-def untouched(source, ref, page, bare):
+def beside(source, ref, reach=2):
+    """The guide moved onto the source, place by place.
+
+    Redrawn balloons and pasted art stand a pixel or two off between the editions.
+    """
+    soft = cv2.GaussianBlur(source, (0, 0), 1)
+    padded = cv2.copyMakeBorder(ref, reach, reach, reach, reach, cv2.BORDER_REPLICATE)
+    height, width = ref.shape
+    best, moved = None, None
+    for i, j in sorted(np.ndindex(2 * reach + 1, 2 * reach + 1),
+                       key=lambda o: abs(o[0] - reach) + abs(o[1] - reach)):
+        guide = padded[i : i + height, j : j + width]
+        # Foreign lettering differs everywhere. It must not decide the move.
+        cost = cv2.blur(np.minimum(cv2.absdiff(soft, guide), 120).astype("f"), (15, 15))
+        if best is None:
+            best, moved = cost, guide.copy()
+            continue
+        better = cost < best - 0.5
+        best[better], moved[better] = cost[better], guide[better]
+    # Print which shows something else gives no position.
+    return np.where(best < 25, moved, ref)
+
+
+def untouched(source, ref, page, bare, letters=None):
     """Where the source print can be used as it is."""
-    s, g = source.astype(int), ref.astype(int)
+    guide = beside(source, ref)
+    s, g = source.astype(int), guide.astype(int)
     # The white outline of foreign letters cuts gaps into thin lines, too small for bare.
     cut = qa.grow((s - g > 90) & (g < 150), 4)
     # Unchanged pixels need no proof beyond that.
     same = cv2.absdiff(page, source) <= 8
-    return bare & (same | ~cut)
+    good = bare & (same | ~cut)
+    off = cv2.absdiff(cv2.GaussianBlur(source, (0, 0), 1), guide) > 60
+    fine = ~qa.grow(off, 3) & ~cut
+    if letters is not None:
+        # Bare keeps away from the English letters. An outline close to them may be intact.
+        good |= qa.grow(letters, 9) & ~letters & fine
+    # A fringe of the old fill would show as a dotted line, also at the edge of the zone
+    # kept for the English letters. Print under the letters themselves never matches.
+    return good | (qa.grow(good, 3) & fine)
 
 
 def split_slivers(page, ref, hole, drawn):
@@ -160,7 +218,7 @@ def split_slivers(page, ref, hole, drawn):
     """
     kernel = np.ones((5, 5), "uint8")
     wide, lines = (cv2.morphologyEx(m.astype("uint8"), cv2.MORPH_OPEN, kernel) > 0 for m in (hole, drawn))
-    p, g = (cv2.GaussianBlur(i, (0, 0), 1).astype(int) for i in (page, ref))
+    p, g = (cv2.GaussianBlur(i, (0, 0), 1).astype(int) for i in (page, beside(page, ref)))
     wrong = qa.grow(np.abs(p - g) > 45, 1)
     return wide, lines | ((hole | drawn) & ~wide & wrong)
 
@@ -191,7 +249,7 @@ def rebuild_art(page, ref, sources, lines, seen, series=""):
     bare = print_quilt.bare_art(source, ref, letters)
     # Print which shows what English shows is better than any repair of it. The old fill
     # around foreign lettering often covered a little of it.
-    intact = untouched(source, ref, page, bare) & seen
+    intact = untouched(source, ref, page, bare, letters) & seen
     page = np.where(intact, source, page)
     hole, drawn = split_slivers(page, ref, hole & ~intact, drawn & ~intact)
     cleared = print_quilt.clear_plain(source, ref, page, letters)

@@ -22,6 +22,9 @@ class Line:
 def candidates(lines):
     found = []
     for text, box, poly, height in lines:
+        # The face has capitals only. OCR reads some of them as lowercase.
+        if re.fullmatch(r"[a-z .?!'-]+", text):
+            text = text.upper()
         if (poly is None or not 13 <= height <= 50 or not 4 <= len(text) <= 32
                 or not re.fullmatch(r"[A-Z ,.?!'-]+", text)
                 or sum(c.isalpha() for c in text) < 3):
@@ -153,14 +156,15 @@ def refit(font, face, line, guide):
 def check(alpha, guide, old, allowed, owned, height):
     draw = alpha > .5
     zone = qa.grow(alpha > .08, 2)
-    if not draw.any() or not allowed[zone].all() or owned[zone].any():
+    if not draw.any() or not allowed[zone].all() or (owned & qa.grow(draw, 1)).any():
         return 'protected', None
     # No detached punctuation, invented strokes or replacement of nearby artwork.
     ink = (guide < 128) & zone
     area = ink.sum()
     if (solid(draw & ~qa.grow(guide < 180, 1), area) or solid(ink & ~qa.grow(draw, 1), area)):
         return 'stroke', None
-    if solid((old < 128) & zone & ~qa.grow(draw, 1), area):
+    # The scanned letters may have been thickened before. Their soft edge shows in the guide.
+    if solid((old < 128) & (guide > 200) & zone & ~qa.grow(draw, 1), area):
         return 'neighbor', None
     # A thin white rim lets letters touch dark art here and there.
     if solid((guide < 128) & qa.grow(ink, 1) & ~zone, 3*area):
@@ -253,7 +257,7 @@ def apply(engine, ref, image, lines, records, allowed, owned):
             continue
         alpha, info = result
         glyphs = line.text
-        if info['score'] < .955 and len(line.text) >= 8:
+        if info['score'] < .955 and len(line.text) >= 6:
             again = refit(font, face, line, ref[sl])
             if again and again[0][1]['score'] >= .965:
                 (alpha, info), glyphs = again

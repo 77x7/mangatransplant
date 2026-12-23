@@ -517,7 +517,7 @@ def fit_letters(word, p, target, height, elastic=False):
 
     if (run := word.text.find("...")) >= 0:
         place_ellipsis(word, p, target, shifts, pieces, run, height)
-    elif word.text[-1:] == "." and len(word.text) > 1:
+    elif word.text[-1:] in (".", ",") and len(word.text) > 1:
         place_period(word, p, target, shifts, pieces, height)
 
     reach = max(1.2, 0.11 * height)
@@ -604,7 +604,7 @@ def place_ellipsis(word, p, target, shifts, pieces, run, height):
 
 
 def place_period(word, p, target, shifts, pieces, height):
-    """Letterers tuck a period under T, P or a slanted D. The font's spacing does not."""
+    """Letterers tuck a period or comma under T, P, Y or a slanted D. The font's spacing does not."""
     i = len(word.text) - 1
     rest = np.max(pieces[:i], axis=0)
     ys, xs = np.nonzero(pieces[i] > 0.3)
