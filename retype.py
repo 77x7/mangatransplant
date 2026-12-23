@@ -220,8 +220,11 @@ def clear_margin(source, page, seen):
     return out
 
 
-def clear_plate(page, ref, rows):
-    """Remove the source edition's closing caption. English has bare paper or its own plate there."""
+def clear_plate(page, ref, rows, lines=()):
+    """Remove the source edition's closing caption. English has bare paper or its own plate there.
+
+    A last drawing or balloon can stand beside the caption. English shows it too, so it stays.
+    """
     done = 0
     height, width = page.shape
     marks = [r for r in rows if transplant.SRC_END.search(r["text"]) and r["y"] > 0.85 * height]
@@ -237,9 +240,60 @@ def clear_plate(page, ref, rows):
     if not (ref[start:] > 200).mean() > 0.5:
         return done
     strip = page[start:]
-    done = int((strip < 250).sum())
-    strip[:] = 255
+    drawn = ref < 150
+    for text, (x, y, u, v), _, h in lines:
+        if transplant.END_PLATE.search(text):
+            m = round(1.5 * h)
+            drawn[max(0, y - m) : v + m, max(0, x - m) : u + m] = False
+    shared = qa.grow(drawn, 4)[start:]
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((strip < 200).astype("uint8"))
+    keep = np.bincount(labels[shared], minlength=n) > 0.7 * stats[:, 4]
+    keep[0] = False
+    gone = ~qa.grow(keep[labels], 3)
+    done = int((strip[gone] < 250).sum())
+    strip[gone] = 255
     return done
+
+
+def restore_lettering(page, ref, lines, scan):
+    """Show small lettering which the transplant broke as English prints it.
+
+    Without this a line which cannot be typeset stays unreadable.
+    """
+    out, zones, broken = page.copy(), [], []
+    for text, (x, y, u, v), poly, h in lines:
+        if transplant.END_PLATE.search(text):
+            continue
+        sl = np.s_[y:v, x:u]
+        zone = np.zeros((v - y, u - x), "uint8")
+        cv2.fillConvexPoly(zone, np.asarray(poly, "int32"), 1)
+        zone = qa.grow(zone > 0, 1)
+        p, g = (cv2.GaussianBlur(i[sl], (0, 0), 1).astype(int) for i in (page, ref))
+        ink = zone & (ref[sl] < 128)
+        # Best agreement over small moves, since lettering may stand a little beside the guide.
+        lost = min(float((np.roll(p, move, (0, 1))[ink] > g[ink] + 60).mean()) if ink.any() else 0.0
+                   for move in [(a, b) for a in range(-2, 3) for b in range(-2, 3)])
+        zones.append((sl, zone, h))
+        broken.append(lost >= 0.05)
+
+    def close(a, b):
+        (p, q), (s, t) = a[0], b[0]
+        gap = max(p.start, s.start) - min(p.stop, s.stop)
+        return gap < 0.8 * min(a[2], b[2]) and min(q.stop, t.stop) - max(q.start, t.start) > 0.3 * min(
+            q.stop - q.start, t.stop - t.start) and max(a[2], b[2]) < 1.5 * min(a[2], b[2])
+
+    # The rest of the balloon follows, or sharp and soft lines would alternate in it.
+    waiting = [i for i, b in enumerate(broken) if b]
+    while waiting:
+        i = waiting.pop()
+        for j in range(len(zones)):
+            if not broken[j] and close(zones[i], zones[j]):
+                broken[j] = True
+                waiting.append(j)
+    for (sl, zone, _), bad in zip(zones, broken):
+        if bad:
+            out[sl][zone] = scan[sl][zone]
+    return out, sum(broken)
 
 
 def on_black(ref, line):
@@ -304,9 +358,13 @@ def retype_page(typesetter, data, english, words, sources=(), found=()):
         same = [i for i, s in enumerate(sources) if s.shape == page.shape]
         if same and found:
             i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
-            report["plate"] = clear_plate(page, ref, found[i])
+            report["plate"] = clear_plate(page, ref, found[i], lines)
             if report["plate"]:
                 lines = [r for r in lines if not transplant.END_PLATE.search(r[0])]
+    if sources:
+        import page_audit
+        page, report["restored"] = restore_lettering(
+            page, ref, lines, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"))
     ref, settled = settle(ref, page, lines)
     # Only lettering which stands on the page already may be replaced.
     lines = [row[:4] for row in settled if row[4] > 0.8]

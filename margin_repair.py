@@ -132,7 +132,9 @@ def continued_words(lines):
                 if head and min(u, c) - max(x, a) > 0.4 * min(u - x, c - a) and 0.3 * h < (y + v - b - d) / 2 < 1.8 * h:
                     starts.append(head[1].lower())
         rest = word[0].lower() if word else ""
-        if starts and all(s + rest not in known and s + rest[1:] in known for s in starts):
+        # A crease before a line reads as one of the letters which are a single stroke.
+        crease = not starts and text[0] in "JILl" and len(rest) >= 7 and rest not in known and rest[1:] in known
+        if crease or starts and all(s + rest not in known and s + rest[1:] in known for s in starts):
             # The remaining letters begin about one letter further right.
             poly = np.asarray(poly).copy()
             left = poly[:, 0].min()

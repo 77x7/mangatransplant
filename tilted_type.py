@@ -1,5 +1,5 @@
 """Fit small, slanted Scoundrel asides directly against the aligned English pixels."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 
 import cv2
@@ -128,6 +128,28 @@ def solid(mask, area):
     return count > max(2, .01*area) or stats[1:, 4].max() > 10
 
 
+def refit(font, face, line, guide):
+    """Fit again from other starts, for a line whose box also holds a stroke of the drawing.
+
+    Returns the best fit and its text. A comma may be printed which OCR left out.
+    """
+    theta = np.radians(line.angle)
+    texts = [line.text] + ([line.text+","] if line.text[-1].isalpha() and "," in face.chars[0] else [])
+    best = None
+    for text in texts:
+        for side in (1, -1):
+            for cut in (.25, .5):
+                step = cut*line.height
+                if step > .25*line.width:
+                    continue
+                start = replace(line, text=text, width=line.width-step, center=(
+                    line.center[0]+side*step/2*np.cos(theta), line.center[1]+side*step/2*np.sin(theta)))
+                result = fit(font, start, guide)
+                if result and (best is None or result[1]['score'] > best[0][1]['score']+.003):
+                    best = result, text
+    return best
+
+
 def check(alpha, guide, old, allowed, owned, height):
     draw = alpha > .5
     zone = qa.grow(alpha > .08, 2)
@@ -230,8 +252,13 @@ def apply(engine, ref, image, lines, records, allowed, owned):
         if result is None:
             continue
         alpha, info = result
+        glyphs = line.text
+        if info['score'] < .955 and len(line.text) >= 8:
+            again = refit(font, face, line, ref[sl])
+            if again and again[0][1]['score'] >= .965:
+                (alpha, info), glyphs = again
         row = dict(text=line.text, box=list(line.box), family=face.family, face='Bold',
-                   accepted=False, search=dict(decision='tilted'), **info)
+                   glyphs=glyphs, accepted=False, search=dict(decision='tilted'), **info)
         records.append(row)
         if info['score'] < .955:
             row['reason'] = 'similarity'
@@ -270,4 +297,4 @@ def apply(engine, ref, image, lines, records, allowed, owned):
         image[sl][zone] = out[zone]
         owned[sl][zone] = True
         row.pop('reason')
-        row.update(accepted=True, metrics=metrics, glyphs=line.text)
+        row.update(accepted=True, metrics=metrics)
