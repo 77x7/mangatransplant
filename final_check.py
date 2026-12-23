@@ -1,0 +1,158 @@
+"""Judge a finished page without anyone looking at it.
+
+The finished page must agree with the English page wherever we changed something, and must
+read the same. Each finding names its kind, its box and how strong it is, so that only
+these spots ever need a look.
+"""
+
+import difflib
+import re
+
+import cv2
+import numpy as np
+
+import page_audit
+
+STRONG = 45
+TONE = 14
+
+
+def spots(mask, strength, least, kind):
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(
+        cv2.dilate(mask.astype("uint8"), np.ones((9, 9), "uint8")))
+    found = []
+    for k in range(1, n):
+        x, y, w, h = map(int, stats[k][:4])
+        own = (labels[y : y + h, x : x + w] == k) & mask[y : y + h, x : x + w]
+        if own.sum() >= least:
+            found.append(dict(kind=kind, box=[x, y, x + w, y + h], area=int(own.sum()),
+                              strength=round(float(strength[y : y + h, x : x + w][own].mean()), 1)))
+    return sorted(found, key=lambda f: -f["area"] * f["strength"])
+
+
+def art(ours, ref, source, seen=None):
+    """Places we changed which now disagree with the English page."""
+    changed = cv2.dilate((cv2.absdiff(ours, source) > 40).astype("uint8"), np.ones((5, 5), "uint8")) > 0
+    # Foreign lettering often stands on a white rim or plate. What lies around our change counts
+    # too, even where the foreign page is just as blank.
+    around = cv2.dilate(changed.astype("uint8"), np.ones((25, 25), "uint8")) > 0
+    if seen is not None:
+        changed, around = changed & seen, around & seen
+    gap, was = page_audit.excess(ours, ref), page_audit.excess(source, ref)
+    lost = changed & (gap < -STRONG) & (gap < was - 15) | around & (gap < -STRONG) & (ours > 245)
+    extra = changed & (gap > STRONG) & (gap > was + 15)
+    # Screentone is too faint for single strokes. Compare its mean over a wider area.
+    mean = lambda a: cv2.GaussianBlur(a.astype("f"), (0, 0), 7)
+    a, g, s = mean(ours), mean(ref), mean(source)
+    flat = cv2.erode(ref, np.ones((15, 15), "uint8")) > 90
+    pale = changed & flat & (a - g > TONE) & (a > 246) & (a - g > s - g + 8)
+    # Print is always crisper than the soft English scan. Where it is not, it was smeared.
+    own, full = detail(ours), detail(ref)
+    blurred = changed & (full > 18) & (own < 0.75 * full) & ((own < 0.75 * detail(source)) | (source > 250))
+    return (spots(lost, -gap, 40, "lost ink") + spots(extra, gap, 40, "extra ink")
+            + spots(pale, a - g, 500, "wiped tone") + spots(blurred, full - own, 300, "smudged"))
+
+
+def detail(a, sigma=9):
+    a = a.astype("f")
+    return np.sqrt(cv2.GaussianBlur((a - cv2.GaussianBlur(a, (0, 0), 2)) ** 2, (0, 0), sigma))
+
+
+def lines(ours, ref, records, share=0.004):
+    """Typeset lines which do not lie on the English print: a wrong, missing or displaced letter."""
+    gap = np.abs(page_audit.excess(ours, ref))
+    found = []
+    for r in records:
+        if r.get("accepted"):
+            x, y, u, v = (max(0, int(c)) for c in r["box"])
+            here = gap[y:v, x:u]
+            if here.size and (off := float((here > 32).mean())) > share:
+                found.append(dict(kind="line differs", box=[x, y, u, v], text=r["text"], strength=round(off, 3)))
+    return found
+
+
+def blocking(finding):
+    """Faint disagreements and unknown words are only noted. Anything else holds the chapter."""
+    return not (finding["kind"] == "unknown word"
+                or finding["kind"] == "line differs" and finding["strength"] < 0.01)
+
+
+def plain(text):
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def alike(a, b):
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+
+def confirmed(found, ours, ref, share=0.03):
+    """Keep only text mismatches where the pixels disagree with the English page as well."""
+    gap = np.abs(page_audit.excess(ours, ref)) > STRONG
+    kept = []
+    for f in found:
+        x, y, u, v = (max(0, c) for c in f["box"])
+        if gap[y:v, x:u].size and gap[y:v, x:u].mean() > share:
+            kept.append(f)
+    return kept
+
+
+def words(line):
+    return [w.strip("'").lower() for w in re.findall(r"[A-Za-z']+", line.replace("\u2019", "'")) if w.strip("'")]
+
+
+def text(read, english, known, reach=40):
+    """Compare lines read on our page with the English ones. Both are (text, box) lists.
+
+    Hand-drawn effects read differently every time, so a line only counts when it holds a
+    real word: an English one that is gone, or one of ours that English does not have.
+    """
+    found = []
+
+    def near(box, lines):
+        x, y, u, v = box
+        return [t for t, (a, b, c, d) in lines
+                if min(u, c) - max(x, a) > -reach and min(v, d) - max(y, b) > -reach]
+
+    for kind, here, there in (("missing text", english, read), ("foreign text", read, english)):
+        for line, box in here:
+            want = plain(line)
+            real = [w for w in words(line) if len(w) >= 3 and w in known]
+            if len(want) < 4 or kind == "missing text" and not real:
+                continue
+            others = [plain(t) for t in near(box, there)]
+            pool = "".join(others)
+            blocks = difflib.SequenceMatcher(None, want, pool, autojunk=False).get_matching_blocks()
+            covered = sum(b.size for b in blocks if b.size >= 2) / len(want)
+            best = max([alike(want, o) for o in others] + [covered])
+            if best < 0.7:
+                found.append(dict(kind=kind, box=[int(v) for v in box], text=line,
+                                  strength=round(1 - best, 2)))
+    return found
+
+
+def spelling(records, known):
+    """Typeset words nobody knows. A word cut by a hyphen is joined with the line below."""
+    done, found = [r for r in records if r.get("accepted")], []
+    line = lambda r: r.get("reading") or r["text"]
+
+    def below(a, b):
+        x, y, u, v = a["box"]
+        c, d, e, f = b["box"]
+        return min(u, e) - max(x, c) > 0.4 * min(u - x, e - c) and 0 < (d + f - y - v) / 2 < 1.1 * (v - y)
+
+    for r in done:
+        if r.get("second_reader") == "agreed":
+            continue  # two independent readers saw this very word, so it is a name or a sound
+        here = words(line(r))
+        after = any(line(o).rstrip().endswith("-") and below(o, r) for o in done if o is not r)
+        for i, w in enumerate(here):
+            w = re.sub(r"'(s|ve|d|ll|re|m)$", "", w)
+            if w in known or w.replace("'", "") in known or len(set(w)) < 3 or after and i == 0:
+                continue
+            if w.endswith("s") and w[:-1] in known:
+                continue
+            if i == len(here) - 1:  # OCR may miss the hyphen itself
+                if any(w + (words(line(o)) or [""])[0] in known for o in done if o is not r and below(r, o)):
+                    continue
+            found.append(dict(kind="unknown word", box=[int(v) for v in r["box"]], text=f"{w} in {line(r)}", strength=1))
+    return found
