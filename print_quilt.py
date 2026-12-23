@@ -62,6 +62,7 @@ def rebuild(source, guide, image, hole, clean, limit=20.0, lines=None):
     soft = hole if lines is None else hole | lines
     out[soft] = toned(guide, source, clean)[soft]
     page = cv2.GaussianBlur(guide.astype("f"), (0, 0), 1.0)
+    level = cv2.GaussianBlur(guide.astype("f"), (0, 0), 2.5)
     print_ = source.astype("f")
     done = ~hole
     real = np.zeros(hole.shape, bool)
@@ -99,6 +100,9 @@ def rebuild(source, guide, image, hole, clean, limit=20.0, lines=None):
                 # as it is much closer than chance.
                 if not np.isfinite(cost[i, j]) or np.sqrt(look[i, j]) > max(limit, 0.62 * page[cell].std()):
                     continue
+                tone = np.abs(level[a + i : a + i + SIZE, b + j : b + j + SIZE] - level[cell])
+                if tone[want].max() > 40:
+                    continue  # Flat black or paper can score well beside a strong edge.
                 piece = print_[a + i : a + i + SIZE, b + j : b + j + SIZE]
                 here = out[cell]
                 if misses(piece, here, guide, hole, t, l):

@@ -203,7 +203,7 @@ class Fonts:
             return None
         return self._layout_runs(face, text, tracking, space)
 
-    def _layout_runs(self, face, text, tracking, space, *, apostrophe_gap=0):
+    def _layout_runs(self, face, text, tracking, space, *, apostrophe_gap=0, dots_gap=0):
         pen = 0.0
         chunks = []
         for ch in text:
@@ -211,6 +211,8 @@ class Fonts:
             if ch == "'":
                 pen += apostrophe_gap
                 advance += apostrophe_gap
+            if ch == ".":
+                pen += dots_gap * advance
             if ch != " ":
                 chunks.append((a, round(pen + x), y))
             pen += (advance * space if ch == " " else advance) + tracking
@@ -545,7 +547,21 @@ class Typesetter:
         # Predict the likely face first. Still compare other outlines if
         # the predicted one cannot explain the original printed pixels.
         faces = dict.fromkeys([style, *range(len(self.fonts.faces))])
-        for face in faces if only_face is None else [only_face]:
+
+        def lay(face, text, space, tracking, dots):
+            if dots:
+                return self.fonts._layout_runs(face, re.findall(r"\.|[^ .]+| ", text), 0.0, space,
+                                               dots_gap=dots)
+            return (self.fonts.layout(face, text, tracking, space) if tracking
+                    else self.fonts.shaped(face, text, space))
+
+        candidates = [(f, False) for f in (faces if only_face is None else [only_face])]
+        # Letterers space an ellipsis by hand. Try that once nothing else fits.
+        if self.search and re.search(r"[A-Za-z]\.\.\.$", text):
+            candidates += [(f, True) for f, _ in candidates]
+        for face, wide_dots in candidates:
+            if wide_dots and best and best[0] >= 0.75:
+                break
             profile = self.preferences[face]
             preferred = profile and profile["form"] == "alternate"
             choices = [form_text(text, preferred)]
@@ -566,12 +582,12 @@ class Typesetter:
                     spaces = (1., .85, 1.15, 1.3, 1.5, 1.75) if " " in text else (1.,)
                     tracking_steps = (0, 2, 3, 5, 7, 8) if self.fonts.plain[face] else (0,)
                     options = [(space, step) for step in tracking_steps for space in spaces]
-                for space, tracking in options:
-                    layout = (
-                        self.fonts.layout(face, variant, tracking, space)
-                        if tracking
-                        else self.fonts.shaped(face, variant, space)
-                    )
+                if wide_dots:
+                    options = [(space, 0, dots) for space in ((0.7, 0.85, 1.0) if " " in text else (1.0,))
+                               for dots in (0.3, 0.6, 0.9)]
+                for space, tracking, *more in options:
+                    dots = more[0] if more else 0
+                    layout = lay(face, variant, space, tracking, dots)
                     if layout is None:
                         continue
                     tile = layout[0]
@@ -585,12 +601,12 @@ class Typesetter:
                         cv2.GaussianBlur(tmp.astype("f"), (0, 0), sigma), target
                     )
                     if not best or score > best[0]:
-                        best = (score, face, space, tracking, layout, variant)
+                        best = (score, face, space, tracking, layout, variant, dots)
             if not self.search and best and best[0] > 0.963:
                 break
         if not best or best[0] < 0.75:
             return None
-        score, face, space, tracking, layout, variants = best
+        score, face, space, tracking, layout, variants, dots = best
         # Fit the line geometry against the blurred English reference.
         params = np.array(box, dtype="f")
 
@@ -625,11 +641,7 @@ class Typesetter:
                 if current < 0.87 or current > 0.995:
                     break
                 changed = variants[:i] + variants[i].swapcase() + variants[i + 1 :]
-                candidate = (
-                    self.fonts.layout(face, changed, tracking, space)
-                    if tracking
-                    else self.fonts.shaped(face, changed, space)
-                )
+                candidate = lay(face, changed, space, tracking, dots)
                 if candidate is None:
                     continue
                 trial, _ = render(candidate, ref.shape, params)
@@ -682,11 +694,7 @@ class Typesetter:
                 changed = "".join(
                     c.swapcase() if i in extra else c for i, c in enumerate(variants)
                 )
-                candidate = (
-                    self.fonts.layout(face, changed, tracking, space)
-                    if tracking
-                    else self.fonts.shaped(face, changed, space)
-                )
+                candidate = lay(face, changed, space, tracking, dots)
                 if candidate is not None:
                     direct, _ = render(candidate, ref.shape, params)
                     adjusted = align_clusters(candidate, changed, params, guide, sigma)
@@ -712,9 +720,7 @@ class Typesetter:
                 and aligned[0] is not None and quality(aligned[0]) >= .90
                 and (similarity < .94 or not passes(a))):
             def reshape(changed):
-                if tracking:
-                    return self.fonts.layout(face, changed, tracking, space)
-                return self.fonts.shaped(face, changed, space)
+                return lay(face, changed, space, tracking, dots)
 
             # Estimate the scan blur on the original form, before trying
             # an alternate. Compare both forms at that same resolution.
@@ -730,7 +736,7 @@ class Typesetter:
         apostrophe_gap = 0
         # A kerned apostrophe can touch a capital in the font but be
         # separate in the scan. Keep the runs on each side fully shaped.
-        if (ink is not None and not tracking and not overrides and similarity >= .90
+        if (ink is not None and not tracking and not dots and not overrides and similarity >= .90
                 and variants.count("'") == 1 and re.search("[a-zA-Z]'[a-zA-Z]", variants)
                 and not passes(a) and separate_apostrophe(ink, variants)):
             runs = re.findall(r"[^ ']+|[ ']", variants)
@@ -753,6 +759,7 @@ class Typesetter:
             "stroke_override": stroke_override,
             "shaping": "plain tracking" if tracking else "raqm",
             "tracking": tracking,
+            "dots_gap": dots,
             "offsets": offsets,
             "space_scale": space,
             "blur_px": blur_px,
@@ -1037,6 +1044,10 @@ class Typesetter:
             return
 
 
+# A font foreign to the series which only half fits is a near miss of the right one.
+FOREIGN_SCORE = 0.97
+
+
 def odd_fonts(engine, lines, drawn):
     """Lines set in a font which is foreign to the series and to most of their balloon.
 
@@ -1058,7 +1069,8 @@ def odd_fonts(engine, lines, drawn):
         mine = [d for d in drawn if (d[0]["text"], *d[0]["box"]) in spots and d[0]["family"] not in usual]
         for family in {d[0]["family"] for d in mine}:
             same = [d for d in mine if d[0]["family"] == family]
-            if len(group) >= 3 and 2 * sum(letters(d[0]["text"]) for d in same) < size:
+            minority = len(group) >= 3 and 2 * sum(letters(d[0]["text"]) for d in same) < size
+            if minority or max(d[0]["score"] for d in same) < FOREIGN_SCORE:
                 odd += [d for d in same if not any(d[0] is o[0] for o in odd)]
     return odd
 

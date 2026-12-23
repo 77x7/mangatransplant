@@ -1142,8 +1142,12 @@ def finish_line(fonts, face, words, p, guide, out, allowed, owned):
     return np.max([cover, *(c for _, c in parts)], axis=0), "..."
 
 
-def quality(guide, out, cover, poly, height):
-    """Use the page's independent lettering checks on the finished line."""
+def quality(guide, out, cover, poly, height, before=None):
+    """Use the page's independent lettering checks on the finished line.
+
+    With the page as it was before, small marks of the drawing between the letters which
+    it did not show either are left out. This line cannot have removed them.
+    """
     sample = qa.glyphs(guide, poly, height)
     ink = cover > 0.5
     if sample is None:
@@ -1153,6 +1157,14 @@ def quality(guide, out, cover, poly, height):
         if not hit.any():
             return ["no print"], {}, None
         sample = hit[labels], labels, np.flatnonzero(hit), stats[:, 4]
+    if before is not None:
+        mask, labels, ids, area = sample
+        text = labels[qa.grow(cover > 0.1, 1)]
+        gone = np.bincount(labels[(before > 180) & (guide < 128)], minlength=len(area))
+        kept = [k for k in ids if gone[k] < 0.8 * (dark := int(((labels == k) & (guide < 128)).sum())) or not dark
+                or (text == k).any() or np.ptp(np.nonzero(labels == k)[0]) + 1 >= 0.35 * height]
+        if kept and len(kept) < len(ids):
+            sample = mask & np.isin(labels, kept), labels, np.asarray(kept), area
     errors, metrics = qa.lettering(guide, out, sample, height)
     return errors, metrics, sample
 
@@ -1427,6 +1439,11 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                     # Even the right font cannot score higher against tiny, soft print.
                     # Many letters together still prove the match.
                     floor = min(floor, 0.915)
+                usual = {engine.fonts.family, *getattr(engine.search, "dialogue", ())}
+                if len(usual) > 1 and not mixed[0] and fonts.family not in usual and (
+                        fonts.family, fonts.styles[style]) not in proven:
+                    from vector_type import FOREIGN_SCORE
+                    floor = max(floor, FOREIGN_SCORE)
                 if score < floor:
                     continue
                 # Dots can lie beyond the OCR box. Widen the canvas to reach them.
@@ -1440,7 +1457,8 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                     row.setdefault("tried", []).append([fonts.styles[style], round(score, 3), "keyline"])
                     row["reason"] = "keyline"
                     continue
-                errors, metrics, sample = quality(ref[wide], trial, cover, item["poly"], item["h"])
+                errors, metrics, sample = quality(ref[wide], trial, cover, item["poly"], item["h"],
+                                                  image[wide] if score >= 0.97 else None)
                 if errors:
                     row.setdefault("tried", []).append([fonts.styles[style], round(score, 3), errors, metrics])
                     row["reason"] = "block " + ", ".join(errors)

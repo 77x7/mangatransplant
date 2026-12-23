@@ -94,20 +94,24 @@ def settle(ref, page, lines):
     The lettering was pasted with local corrections, so one page transform is not exact.
     """
     guide, kept = ref.copy(), []
-    for text, box, poly, height in lines:
+    m = 7
+    # Lettering may touch the edge of the page.
+    padded = cv2.copyMakeBorder(page, m, m, m, m, cv2.BORDER_REPLICATE)
+    height, width = page.shape
+    for text, box, poly, tall in lines:
         x, y, u, v = box
-        m = 7
-        if x < m or y < m or u + m > page.shape[1] or v + m > page.shape[0]:
-            kept.append((text, box, poly, height, 0.0))
-            continue
         want = cv2.GaussianBlur(ref[y:v, x:u], (0, 0), 1).astype("f")
-        field = cv2.GaussianBlur(page[y - m : v + m, x - m : u + m], (0, 0), 1).astype("f")
+        field = cv2.GaussianBlur(padded[y : v + 2 * m, x : u + 2 * m], (0, 0), 1).astype("f")
         score = cv2.matchTemplate(field, want, cv2.TM_CCOEFF_NORMED)
         _, best, _, (dx, dy) = cv2.minMaxLoc(score)
         if best > 0.8 and (dx != m or dy != m) and best > score[m, m] + 0.01:
-            guide[y + dy - m : v + dy - m, x + dx - m : u + dx - m] = ref[y:v, x:u]
-            box = (x + dx - m, y + dy - m, u + dx - m, v + dy - m)
-        kept.append((text, box, poly, height, float(best)))
+            i, j = dx - m, dy - m
+            left, top, right, bottom = max(0, x + i), max(0, y + j), min(width, u + i), min(height, v + j)
+            guide[top:bottom, left:right] = ref[top - j : bottom - j, left - i : right - i]
+            box = (left, top, right, bottom)
+            if (left, top) != (x + i, y + j):
+                poly = np.asarray(poly) + np.array([x + i - left, y + j - top])
+        kept.append((text, box, poly, tall, float(best)))
     return guide, kept
 
 
@@ -119,6 +123,24 @@ def without_specks(letters, ref, lines):
     keep = (stats[:, 4] >= 0.5 * limit) | (white > 0.3)
     keep[0] = False
     return keep[labels]
+
+
+def spoiled(page, ref):
+    """Fill which shows neither the lettering nor the drawing that English has there."""
+    kernel = np.ones((7, 7), "uint8")
+    p, g = (cv2.GaussianBlur(i, (0, 0), 1) for i in (page, ref))
+    # Pasted lettering may stand a few pixels beside the guide.
+    off = (p.astype(int) < cv2.erode(g, kernel).astype(int) - 45) | (
+        p.astype(int) > cv2.dilate(g, kernel).astype(int) + 45)
+    # A flat grey where English has strokes is a failed fill as well.
+    raw = page.astype("f")
+    spread = np.sqrt(np.maximum(0, cv2.blur(raw * raw, (5, 5)) - cv2.blur(raw, (5, 5)) ** 2))
+    strokes = cv2.dilate(ref, kernel).astype(int) - cv2.erode(ref, kernel)
+    off |= (page > 60) & (page < 200) & (spread < 40) & (strokes > 70)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(off.astype("uint8"))
+    keep = stats[:, 4] >= 60
+    keep[0] = False
+    return qa.grow(keep[labels], 6)
 
 
 def is_logo(line, series):
@@ -142,15 +164,36 @@ def rebuild_art(page, ref, sources, lines, seen, series=""):
     # The series logo is a drawing. It is never typeset, so it must not be kept as lettering.
     lines = [r for r in lines if not is_logo(r, series)]
     letters = without_specks(print_mosaic.lettering_zone(ref, lines), ref, lines)
+    letters &= ~spoiled(page, ref)
     hole, drawn = (m & seen for m in print_quilt.damaged_texture(source, ref, page, letters))
+    bare = print_quilt.bare_art(source, ref, letters)
+    # Print which never carried foreign lettering is better than any repair of it.
+    intact = bare & (cv2.absdiff(page, source) <= 8)
+    hole, drawn = hole & ~intact, drawn & ~intact
     cleared = print_quilt.clear_plain(source, ref, page, letters)
-    page = np.where(seen, cleared, page)
+    page = clear_margin(source, np.where(seen, cleared, page), seen)
     if not (hole | drawn).any():
         return page, dict(rebuilt=0)
-    out, real = print_quilt.rebuild(source, ref, page, hole, print_quilt.bare_art(source, ref, letters),
+    out, real = print_quilt.rebuild(source, ref, page, hole, bare,
                                     lines=drawn)
     return out, dict(rebuilt=int((hole | drawn).sum()),
                      real_print=round(float(real[hole].mean()), 3) if hole.any() else 0.0)
+
+
+def clear_margin(source, page, seen):
+    """Remove the rest of foreign letters which reach past the edge of the English scan.
+
+    Where English shows the page their other half is gone already.
+    """
+    out = page.copy()
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((source < 160).astype("uint8"))
+    outside = np.bincount(labels[~seen], minlength=n)
+    inside = stats[:, 4] - outside
+    gone = np.bincount(labels[seen & (page > 200)], minlength=n)
+    stale = (outside > 0) & (inside > 0) & (gone > 0.8 * inside) & (stats[:, 4] < 0.01 * page.size)
+    stale[0] = False
+    out[qa.grow(stale[labels], 2) & ~seen] = 255
+    return out
 
 
 def clear_plate(page, ref, rows):
@@ -166,6 +209,9 @@ def clear_plate(page, ref, rows):
     # into the panel, so only the closing words themselves limit the search.
     dark = np.flatnonzero((page[: int(min(m["y"] for m in marks)) + 1] < 110).mean(1) > 0.6)
     start = (int(dark[-1]) + 3) if len(dark) and dark[-1] > 0.8 * height else int(top) - 12
+    # A caption printed over the drawing has no plate. The art repair removes it.
+    if not (ref[start:] > 200).mean() > 0.5:
+        return done
     strip = page[start:]
     done = int((strip < 250).sum())
     strip[:] = 255
@@ -200,9 +246,10 @@ def retype_page(typesetter, data, english, words, sources=(), found=()):
     report = {"size": list(page.shape)}
     if page.shape[0] < 1500:
         return None, dict(report, skipped="small page")
-    if page.shape[1] > 1.1 * page.shape[0] and page.shape[0] < 2000:
-        return None, dict(report, skipped="insert")
     score, choice = partner(page, english)
+    # Wide pages can also be publisher inserts. A real spread matches its two pages closely.
+    if page.shape[1] > 1.1 * page.shape[0] and page.shape[0] < 2000 and score < 0.9:
+        return None, dict(report, skipped="insert")
     report.update(match=round(score, 3), english=list(choice))
     if not choice:
         return None, dict(report, skipped="no English page")

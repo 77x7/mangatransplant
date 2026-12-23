@@ -106,6 +106,13 @@ def recover(engine, ref, image, lines, records, allowed, owned):
         text = row['text']
         if not text.isupper() or (' ' not in text and row.get('score', 0) < .93):
             continue
+        # Part of a longer line waits for the whole line, or its other words stay a scan.
+        if any(not r['accepted'] and text in r['text'].split() and len(r['text']) > len(text)
+               and min(row['box'][2], r['box'][2]) - max(row['box'][0], r['box'][0])
+               > .8*(row['box'][2]-row['box'][0])
+               and abs(row['box'][1]+row['box'][3]-r['box'][1]-r['box'][3]) < .5*(r['box'][3]-r['box'][1])
+               for r in records):
+            continue
         poly, height = geometry[text, *row['box']]
         if not horizontal(poly):
             continue

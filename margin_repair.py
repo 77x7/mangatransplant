@@ -4,6 +4,7 @@ The compositor protects far more than an effect, which can clip English letters 
 keep scraps of the removed dialogue. Only the effect itself needs protection.
 """
 
+import itertools
 import re
 
 import cv2
@@ -21,6 +22,30 @@ def ordinary(words):
     from block_type import vocabulary
 
     return all(w.lower() in (SHORT if len(w) <= 3 else vocabulary()) for w in words)
+
+
+def printed_comma(guide, box, poly, height):
+    """Whether the mark after a line is a comma. Its head stands on the baseline.
+
+    A speck of the drawing below the last letter reads as one too.
+    """
+    x, y, u, v = box
+    crop = guide[y:v, x:u]
+    line = np.zeros_like(crop)
+    cv2.fillConvexPoly(line, np.asarray(poly, "int32"), 1)
+    n, labels, stats, centers = cv2.connectedComponentsWithStats((crop < 140).astype("uint8"))
+    inside = np.bincount(labels[line > 0], minlength=n) > 0.3 * stats[:, 4]
+    tall = [k for k in range(1, n) if inside[k] and stats[k, 3] > 0.35 * height]
+    if not tall:
+        return True
+    last = max(tall, key=lambda k: stats[k, 0] + stats[k, 2])
+    end, base = centers[last][0], stats[last, 1] + stats[last, 3]
+    marks = [k for k in range(1, n) if k not in tall and centers[k][0] > end and stats[k, 4] >= 5
+             and base - 0.5 * height < centers[k][1] < base + 0.4 * height]
+    if base > np.median([stats[k, 1] + stats[k, 3] for k in tall]) + 0.1 * height:
+        return True  # The last tall mark is the comma itself.
+    speck = any(0 <= stats[k, 1] - base < 0.2 * height and max(stats[k, 2:4]) < 0.2 * height for k in marks)
+    return not speck or any(stats[k, 1] < base for k in marks)
 
 
 def printed_semicolon(guide, box, poly, height):
@@ -48,25 +73,43 @@ def printed_semicolon(guide, box, poly, height):
 
 def tidy_lines(lines, guide=None):
     """Remove marks which OCR adds to a line but no English letterer prints."""
+    def level(poly):
+        q = np.asarray(poly, "f")
+        q = q[np.argsort(q[:, 0])]
+        return abs(q[:2, 1].mean() - q[2:, 1].mean()) < 0.04 * np.ptp(q[:, 0])
+
     result = []
     for text, *rest in lines:
         if guide is not None and text.endswith(";") and not printed_semicolon(guide, *rest[:3]):
             text = text[:-1] + ","
+        # Slanted lines have no common baseline to judge by.
+        if guide is not None and text.endswith(",") and level(rest[1]) and not printed_comma(guide, *rest[:3]):
+            text = text[:-1]
         clean = re.sub(r"[。、]+$", "", text)
         clean = re.sub(r"^[|_¦]\s*|\s*[|_¦]$", "", clean)
         clean = re.sub(r"\.{4,}", "...", clean).strip()
         result.append((clean or text, *rest))
 
+    def cuts(line):
+        # Columns where the upper or lower edge of the box runs through ink. A box which
+        # is too low for the letters must not replace one which holds them.
+        if guide is None:
+            return 0
+        x, y, u, v = line[1]
+        dark = guide[:, x:u] < 110
+        return sum(int((dark[k - 1] & dark[k]).sum()) for k in (y, v) if 0 < k < len(dark))
+
     def oversized(line):
         # The same words read twice, once with a box reaching over the next row.
         x, y, u, v = line[1]
         return any(o[0] == line[0] and line[3] > 1.5 * o[3] and x - 20 < o[1][0] < u
-                   and y - 20 < o[1][1] < v for o in result)
+                   and y - 20 < o[1][1] < v and cuts(o) < 0.1 * (o[1][2] - o[1][0]) for o in result)
 
     result = [line for line in result if not oversized(line)]
     result = continued_words(result)
     if guide is not None:
         result = [leading_marks(guide, line) or line for line in result]
+        result = [trailing_dots(guide, line) or line for line in result]
     return result
 
 
@@ -97,6 +140,47 @@ def continued_words(lines):
             line = text[1:], (x, y, u, v), poly, h
         result.append(line)
     return result
+
+
+def trailing_dots(guide, line):
+    """The line with an ellipsis which is printed after it but which OCR left out, or None."""
+    text, (x, y, u, v), poly, h = line
+    if not text[-1:].isalpha() or len(text) < 3 or not 12 <= h <= 60:
+        return None
+    q = np.asarray(poly, "f") + (x, y)
+    q = q[np.argsort(q[:, 0])]
+    end, base = q[2:, 0].max(), q[2:, 1].max()
+    slope = (q[2:, 1].mean() - q[:2, 1].mean()) / max(1.0, q[2:, 0].mean() - q[:2, 0].mean())
+    if abs(slope) > 0.1:
+        return None
+    a, b = max(0, int(end - 0.7 * h)), max(0, int(base - 0.7 * h))
+    crop = guide[b : int(base + 0.3 * h), a : int(end + 1.8 * h)]
+    n, _, stats, centers = cv2.connectedComponentsWithStats((crop < 140).astype("uint8"))
+    dots = [k for k in range(1, n) if 0.07 * h < stats[k, 2] < 0.3 * h and 0.07 * h < stats[k, 3] < 0.3 * h
+            and stats[k, 0] > 0 and stats[k, 0] + stats[k, 2] < crop.shape[1]]
+    dots.sort(key=lambda k: centers[k][0])
+    # Specks of the drawing can stand between the dots.
+    for run in map(list, itertools.combinations(dots[:16], 3)):
+        c, size = centers[run], stats[run][:, 2:4]
+        steps = np.diff(c[:, 0])
+        if (steps.max() < 1.25 * steps.min() and 0.12 * h < steps.min() and steps.max() < 0.55 * h
+                and np.ptp(c[:, 1] - slope * c[:, 0]) < 0.08 * h and size.max() <= 1.5 * size.min()
+                and c[0, 0] + a - end < 0.6 * h
+                # Nothing else of the line may follow.
+                and not any(k not in run and stats[k, 3] > 0.4 * h and c[0, 0] < centers[k][0] < c[2, 0]
+                            and stats[k, 1] + stats[k, 3] > c[:, 1].min() for k in range(1, n))):
+            right = int(a + c[2, 0] + size[2, 0] / 2 + 3)
+            if right <= end:
+                return None
+            p = q.copy()
+            p[2:, 1] += slope * (right - p[2:, 0])
+            p[2:, 0] = right
+            low = p[2:][np.argsort(p[2:, 1])]
+            near = p[:2][np.argsort(p[:2, 1])]
+            ring = np.array([near[0], low[0], low[1], near[1]]) - (x, y)
+            u = min(guide.shape[1], max(u, right + round(0.2 * h)))
+            return text + "...", (x, y, u, v), np.rint(ring).astype("int32"), h
+    return None
 
 
 def leading_marks(guide, line):

@@ -4,6 +4,7 @@ import re
 
 import cv2
 import numpy as np
+from PIL import Image, ImageChops, ImageDraw
 
 import visual_qa as qa
 
@@ -36,7 +37,7 @@ def candidates(lines):
 
 
 def adjacent(a, b):
-    if abs(a.angle-b.angle) > 4 or not .70 <= a.height/b.height <= 1.43:
+    if abs(a.angle-b.angle) > 7 or not .70 <= a.height/b.height <= 1.43:
         return False
     dx, dy = np.subtract(b.center, a.center)
     theta = np.radians((a.angle+b.angle)/2)
@@ -46,12 +47,27 @@ def adjacent(a, b):
     return .63*pitch < abs(across) < 1.5*pitch and abs(along) < max(pitch, .25*max(a.width,b.width))
 
 
-def fit(font, line, guide):
+def shape(font, text, gap=0):
+    """Bitmap of a line. gap widens the space round apostrophes, which letterers do by hand."""
+    parts = re.split("(')", text) if gap else [text]
+    places, x = [], 0.
+    for part in filter(None, parts):
+        places.append((part, x))
+        x += font.getlength(part) + gap
+    top, bottom = font.getbbox(text)[1::2]
+    canvas = Image.new("L", (int(x)+80, int(bottom-top)+80))
+    for part, left in places:
+        layer = Image.new("L", canvas.size)
+        ImageDraw.Draw(layer).text((40+left, 40-top), part, font=font, fill=255)
+        canvas = ImageChops.lighter(canvas, layer)
+    return np.asarray(canvas)
+
+
+def fit(font, line, guide, gap=0):
     """Fit one shaped outline, estimating print weight separately from scan blur."""
     from scipy.optimize import least_squares
 
-    mask = font.getmask(line.text, mode="L")
-    bitmap = np.asarray(mask, np.uint8).reshape(mask.size[::-1])
+    bitmap = shape(font, line.text, gap)
     x, y, w, h = cv2.boundingRect(bitmap)
     if not w or not h or not .56 < line.width*h/(line.height*w) < 1.48:
         return None
@@ -100,6 +116,18 @@ def fit(font, line, guide):
     return alpha, info
 
 
+def solid(mask, area):
+    """Differences larger than the jitter of a scanned letter's edge.
+
+    A dot or a stroke leaves a compact patch. A slightly thicker edge leaves single pixels.
+    """
+    count = int(mask.sum())
+    if not count:
+        return False
+    stats = cv2.connectedComponentsWithStats(mask.astype('uint8'))[2]
+    return count > max(2, .01*area) or stats[1:, 4].max() > 10
+
+
 def check(alpha, guide, old, allowed, owned, height):
     draw = alpha > .5
     zone = qa.grow(alpha > .08, 2)
@@ -107,11 +135,13 @@ def check(alpha, guide, old, allowed, owned, height):
         return 'protected', None
     # No detached punctuation, invented strokes or replacement of nearby artwork.
     ink = (guide < 128) & zone
-    if (draw & ~qa.grow(guide < 180, 1)).any() or (ink & ~qa.grow(draw, 1)).any():
+    area = ink.sum()
+    if (solid(draw & ~qa.grow(guide < 180, 1), area) or solid(ink & ~qa.grow(draw, 1), area)):
         return 'stroke', None
-    if ((old < 128) & zone & ~qa.grow(draw, 1)).any():
+    if solid((old < 128) & zone & ~qa.grow(draw, 1), area):
         return 'neighbor', None
-    if np.any((guide < 128) & qa.grow(ink, 1) & ~zone):
+    # A thin white rim lets letters touch dark art here and there.
+    if solid((guide < 128) & qa.grow(ink, 1) & ~zone, 3*area):
         return 'border', None
     n, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype('uint8'))
     sample = ink, labels, np.arange(1, n), stats[:, 4]
@@ -203,7 +233,7 @@ def apply(engine, ref, image, lines, records, allowed, owned):
         row = dict(text=line.text, box=list(line.box), family=face.family, face='Bold',
                    accepted=False, search=dict(decision='tilted'), **info)
         records.append(row)
-        if info['score'] < .965:
+        if info['score'] < .955:
             row['reason'] = 'similarity'
             continue
         reason, checked = check(alpha, ref[sl], image[sl], allowed[sl], owned[sl], line.height)
@@ -214,6 +244,15 @@ def apply(engine, ref, image, lines, records, allowed, owned):
                 reason, checked = check(adjusted, ref[sl], image[sl], allowed[sl], owned[sl], line.height)
                 if not reason:
                     row.update(score=round(score, 5), spacing_shift=shift)
+        if reason == 'merged' and "'" in line.text:
+            for gap in (1, 2, 3):
+                retry = fit(font, line, ref[sl], gap)
+                if retry is None or retry[1]['score'] < info['score']-.01:
+                    continue
+                reason, checked = check(retry[0], ref[sl], image[sl], allowed[sl], owned[sl], line.height)
+                if not reason:
+                    row.update(retry[1], apostrophe_gap=gap)
+                    break
         if reason:
             row['reason'] = reason
             continue
@@ -222,11 +261,12 @@ def apply(engine, ref, image, lines, records, allowed, owned):
     for line, row, sl, (zone, out, metrics) in sorted(matches, key=lambda m: -m[1]['score']):
         if not any(adjacent(line, b) for b, *_ in matches):
             continue
-        # Only the paper rims of two independently fitted lines may intersect.
+        # Close lines share their paper and soft edges, never their strokes.
         overlap = zone & owned[sl]
-        if overlap.any() and ((image[sl][overlap] != 255).any() or (out[overlap] != 255).any()):
+        if (overlap & (image[sl] < 128) & (out < 128)).any():
             row['reason'] = 'overlapping fit'
             continue
+        out[overlap] = np.minimum(out, image[sl])[overlap]
         image[sl][zone] = out[zone]
         owned[sl][zone] = True
         row.pop('reason')
