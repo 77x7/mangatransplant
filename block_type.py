@@ -355,13 +355,17 @@ def glance(fonts, face, text, guide, box, target, slope=0.0):
     return best
 
 
-def fit_line(fonts, face, text, guide, box, target, slope=0.0, scale=2, rounds=2, span=None):
-    """Fit a full line, then return the parameters of its words."""
+def fit_line(fonts, face, text, guide, box, target, slope=0.0, scale=2, rounds=2, span=None, others=()):
+    """Fit a full line, then return the parameters of its words.
+
+    others are further places where the line may begin and end.
+    """
     x0, top, x1, base = box
     spans = [(x0, x1)]
     if span:
         l, r = span
         spans += [s for s in ((l, x1), (x0, r), (l, r)) if max(abs(s[0] - x0), abs(s[1] - x1)) > 3]
+    spans += others
     def place(form):
         """The best rough position of one spelling on the measured box."""
         best = None
@@ -772,14 +776,31 @@ def readings_of(token):
 
 
 def without_stroke(token):
-    """The known word in front of a last letter which may be a line of the drawing, or None.
+    """The known words left when the first or last letter was a line of the drawing.
 
-    MUST before hatching can read as MUSTA. Only the print can tell, so this is just a proposal.
+    MUST before hatching can read as MUSTA, DISASTERS behind a line as ADISASTERS. Only the
+    print can tell, so these are just proposals.
     """
     known = vocabulary()
-    word = re.fullmatch(r"([A-Za-z]{3,})[A-Za-z]", token)
-    if word and token.lower() not in known and word[1].lower() in known:
-        return word[1]
+    if not re.fullmatch(r"[A-Za-z]{4,}", token) or token.lower() in known:
+        return []
+    return [w for w in (token[:-1], token[1:]) if w.lower() in known]
+
+
+def without_lone_stroke(reading, words):
+    """Drop a single letter at the end of a line which the print does not bear out, or None.
+
+    A panel border before DISASTERS reads as A. The word itself then fits almost perfectly,
+    while the letter fits hardly at all.
+    """
+    tokens = reading.split()
+    if len(tokens) != len(words) or len(tokens) < 2:
+        return None
+    for lone, rest in ((0, slice(1, None)), (-1, slice(None, -1))):
+        if (len(tokens[lone]) == 1 and tokens[lone].isalpha() and words[lone][3] < 0.8
+                and min(w[3] for w in words[rest]) >= 0.97
+                and all(t.strip(".,!?-").lower() in vocabulary() for t in tokens[rest])):
+            return " ".join(tokens[rest]), words[rest]
     return None
 
 
@@ -1512,12 +1533,18 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
             if family:
                 styles += [i for i in options if i != (fonts, face)]
             offered = item["readings"][:3]
-            for reading in offered + [shorter for r in offered[:1] if (shorter := without_stroke(r))]:
-                if reading not in offered and max((f[0] for f in fits), default=0) >= 0.93:
+            for reading in offered + [shorter for r in offered[:1] for shorter in without_stroke(r)]:
+                if reading not in offered and max((f[0] for f in fits), default=0) >= 0.96:
                     break  # The whole word fits, so it is a name or a sound.
+                begin, end = poly_span(item["poly"])
+                stray = (end - begin) / max(1, len(offered[0]))
+                # Without the stray letter the word begins or ends that much earlier.
+                others = [] if reading in offered else [
+                    (begin + k * stray, end) if offered[0].endswith(reading) else (begin, end - k * stray)
+                    for k in (0.6, 0.8, 1.0, 1.2, 1.4)]
                 for fonts, style in styles:
                     fit = fit_line(fonts, style, reading, guide, box, target, slope,
-                                   span=poly_span(item["poly"]))
+                                   span=(begin, end), others=others)
                     if fit and mixed[0] and (exactly := measured_dashes(reading, fit[1], fit[2], guide)) != reading:
                         fit = fit_line(fonts, style, exactly, guide, box, target, slope,
                                        span=poly_span(item["poly"])) or fit
@@ -1530,7 +1557,10 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                         words = fit_words(fit[1], fit[2], target, elastic=True) or words
                     if words:
                         fits.append((min(w[3] for w in words), reading, fit[2], words, (fonts, style)))
-            if (sure := [f for f in fits if f[1] not in offered and f[0] >= 0.96]):
+                    if words and (rest := without_lone_stroke(reading, words)):
+                        fits.append((min(w[3] for w in rest[1]), rest[0], fit[2], rest[1], (fonts, style)))
+            whole = max((f[0] for f in fits if f[1] in offered), default=0)
+            if (sure := [f for f in fits if f[1] not in offered and f[0] >= max(0.96, whole + 0.03)]):
                 fits = sure
             else:
                 fits = [f for f in fits if f[1] in offered]
@@ -1559,7 +1589,7 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                     # Many letters together still prove the match.
                     floor = min(floor, 0.915)
                 if (around.count((fonts.family, fonts.styles[style])) >= 3 and len(set(around)) == 1
-                        and rigid[reading, fonts, style] >= 0.91):
+                        and rigid.get((reading, fonts, style), 0) >= 0.91):
                     # Every other line of this block is this very face. A line of the drawing read
                     # as a letter, USING as FUSING, only comes this far by stretching.
                     floor = min(floor, 0.91)

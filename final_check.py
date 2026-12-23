@@ -75,11 +75,15 @@ def detail(a, sigma=9):
 def lines(ours, ref, records, share=0.004):
     """Typeset lines which do not lie on the English print: a wrong, missing or displaced letter."""
     gap = np.abs(page_audit.excess(ours, ref))
+    paper = cv2.blur(ref, (11, 11)) > 215
     found = []
     for r in records:
         if r.get("accepted"):
             x, y, u, v = (max(0, int(c)) for c in r["box"])
-            here = gap[y:v, x:u]
+            rim = round(0.18 * (v - y))  # The box is wider than its letters. Art stands there.
+            count = paper[y:v, x:u].copy()
+            count[rim : v - y - rim, rim : u - x - rim] = True
+            here = np.where(count, gap[y:v, x:u], 0)
             if here.size and (off := float((here > 32).mean())) > share:
                 found.append(dict(kind="line differs", box=[x, y, u, v], text=r["text"], strength=round(off, 3)))
     return found
