@@ -586,26 +586,29 @@ def clear_ghosts(out, ref, source, records):
     """
     paper = cv2.erode(ref, np.ones((7, 7), "uint8")) > 240
     free = cv2.erode(source, np.ones((3, 3), "uint8")) > 200
-    # Dialogue stands on nothing but paper there, so foreign letters are no reason to keep ink.
+    rows = []
     for r in records:
-        if r["accepted"] and not r.get("white"):
-            x, y, u, v = r["box"]
-            m = round(0.25 * (v - y))
-            free[max(0, y - m) : v + m, max(0, x - m) : u + m] = True
+        x, y, u, v = (max(0, k) for k in r["box"])
+        # Dots of a screen are small light pieces too. Only plain paper round the letters is safe.
+        ground = ref[y:v, x:u][ref[y:v, x:u] > 150]
+        if r["accepted"] and not r.get("white") and ground.size and np.percentile(ground, 40) > 246:
+            rows.append((x, y, u, v))
+    # Dialogue stands on nothing but paper there, so foreign letters are no reason to keep ink.
+    for x, y, u, v in rows:
+        m = round(0.25 * (v - y))
+        free[max(0, y - m) : v + m, max(0, x - m) : u + m] = True
     ghost = (out < 250) & paper & free
     # Close to the new letters the soft scan is no longer white. There a flat piece counts
     # which touches no letter and which English does not show as dark.
     n, labels, stats, _ = cv2.connectedComponentsWithStats((out < 200).astype("uint8"))
     light = np.bincount(labels.ravel(), ref.ravel().astype("f"), n) / np.maximum(1, stats[:, 4]) > 150
-    for r in records:
-        if r["accepted"] and not r.get("white"):
-            x, y, u, v = r["box"]
-            for k in np.unique(labels[max(0, y) : v, max(0, x) : u]):
-                a, b, w, h = stats[k][:4]
-                if k and light[k] and h < 0.2 * (v - y) and a >= x and a + w <= u and b >= y - 8 and b + h <= v + 8:
-                    sl = np.s_[max(0, b - 2) : b + h + 2, max(0, a - 2) : a + w + 2]
-                    others = qa.grow((labels[sl] > 0) & (labels[sl] != k), 1)
-                    ghost[sl] |= qa.grow(labels[sl] == k, 2) & ~others
+    for x, y, u, v in rows:
+        for k in np.unique(labels[y:v, x:u]):
+            a, b, w, h = stats[k][:4]
+            if k and light[k] and h < 0.2 * (v - y) and a >= x and a + w <= u and b >= y - 8 and b + h <= v + 8:
+                sl = np.s_[max(0, b - 2) : b + h + 2, max(0, a - 2) : a + w + 2]
+                others = qa.grow((labels[sl] > 0) & (labels[sl] != k), 1)
+                ghost[sl] |= qa.grow(labels[sl] == k, 2) & ~others
     dark = int((out[ghost] < 200).sum())
     out[ghost] = 255
     return dark
