@@ -654,15 +654,17 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     if page.shape[0] < 1500:
         return None, dict(report, skipped="small page")
     score, choice = partner(page, english)
-    # Wide pages can also be publisher inserts. A real spread matches its two pages closely.
-    if page.shape[1] > 1.1 * page.shape[0] and page.shape[0] < 2000 and score < 0.9:
-        return None, dict(report, skipped="insert")
     report.update(match=round(score, 3), english=list(choice))
+    # Wide pages can also be publisher inserts. A real spread matches its two pages closely, or
+    # fits them line by line where the editions crop the drawing differently.
+    unsure = page.shape[1] > 1.1 * page.shape[0] and page.shape[0] < 2000 and score < 0.9
     if not choice:
-        return None, dict(report, skipped="no English page")
+        return None, dict(report, skipped="insert" if unsure else "no English page")
     guide = np.hstack([english[i] for i in reversed(choice)])
     ref, warp, agreement = register(page, guide)
     report["registered"] = round(agreement, 3)
+    if unsure and (ref is None or agreement < 0.95):
+        return None, dict(report, skipped="insert")
     if ref is None or agreement < 0.8:
         return None, dict(report, skipped="not aligned")
     lines, offset = [], 0
