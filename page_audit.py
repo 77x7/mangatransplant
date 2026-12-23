@@ -28,6 +28,33 @@ def excess(art, guide):
     return np.maximum(0, low - a) - np.maximum(0, a - high)
 
 
+def plate_on_black(guide, source, box, height):
+    """The closing plate with its frame, if the page is black under it. Otherwise None.
+
+    English also prints a black plate over a white drawing. The source edition shows which it is.
+    """
+    x, y, u, v = box
+    m = round(2.2 * height)
+    plate = np.zeros(guide.shape, bool)
+    plate[max(0, y - m) : v + m, max(0, x - m) : u + m] = True
+    if np.median(guide[plate]) > 40 or np.median(source[plate]) > 40:
+        return None
+    return plate
+
+
+def beside_plate(guide, plate):
+    """Bright drawing on black at the English closing plate, without the plate's own words and frame.
+
+    A balloon or panel which reaches into the plate's surroundings goes on outside of them.
+    """
+    bright = (guide > 110).astype("uint8")
+    thick = cv2.morphologyEx(bright, cv2.MORPH_OPEN, np.ones((5, 5), "uint8"))
+    n, labels = cv2.connectedComponents(thick)
+    outside = np.bincount(labels[~plate], minlength=n) > 0
+    outside[0] = False
+    return cv2.dilate(((bright > 0) & ~plate | outside[labels]).astype("uint8"), np.ones((7, 7), "uint8")) > 0
+
+
 def dropped_strokes(source, guide, image, text_src=None, effects=()):
     """English ink the source edition left out as a whole, such as Japanese effects it redrew.
 

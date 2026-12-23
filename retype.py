@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 import margin_repair
+import other_editions
 import second_reader
 import transplant
 import visual_qa as qa
@@ -285,7 +286,7 @@ def is_logo(line, series):
     return bool(series) and line[3] > 50 and difflib.SequenceMatcher(None, text, series.lower()).ratio() > 0.8
 
 
-def rebuild_art(page, ref, sources, lines, seen, series=""):
+def rebuild_art(page, ref, sources, lines, seen, series="", donors=None):
     """Replace the fill under removed foreign lettering by print of the same page.
 
     seen marks where the English scan really shows something. Its crop can be tighter.
@@ -315,9 +316,17 @@ def rebuild_art(page, ref, sources, lines, seen, series=""):
     page = clear_margin(source, np.where(seen, cleared, page), seen, ref)
     if not (hole | drawn).any():
         return page, dict(rebuilt=0)
+    size, given = int((hole | drawn).sum()), None
+    if donors is not None:
+        # What another edition shows needs no rebuilding. Even drawn lines come from print.
+        page, given = other_editions.fill(
+            source, ref, page, hole, letters, donors(source, max(pairs)[1]), lines=drawn)
+        hole, drawn = hole & ~given, drawn & ~given
+        if not (hole | drawn).any():
+            return page, dict(rebuilt=size, donated=1.0, real_print=1.0)
     out, real = print_quilt.rebuild(source, ref, page, hole, bare,
                                     lines=drawn)
-    return out, dict(rebuilt=int((hole | drawn).sum()),
+    return out, dict(rebuilt=size, **({} if given is None else dict(donated=round(float(given.sum()) / size, 3))),
                      real_print=round(float(real[hole].mean()), 3) if hole.any() else 0.0)
 
 
@@ -362,6 +371,45 @@ def clear_black_plate(page, marks):
                 done += int((part > 5).sum())
                 part[:] = 0
                 break
+    return done
+
+
+def clear_teaser(page, ref, rows, lines, source):
+    """Remove foreign words where the English page prints its own closing plate on black.
+
+    They can say anything, such as a teaser for the next chapter. Whatever is bright there
+    and is not part of the drawing English shows is lettering.
+    """
+    import page_audit
+
+    height, width = page.shape
+    plates = [(box, h) for text, box, _, h in lines if transplant.END_PLATE.search(text) and box[1] > 0.85 * height]
+    done = 0
+    for (x, y, u, v), h in plates:
+        plate = page_audit.plate_on_black(ref, source, (x, y, u, v), h)
+        if plate is None:
+            continue
+        m = round(2.2 * h)
+        area = plate.copy()
+        for r in rows:
+            a, b, c, d = (round(k) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+            k = round(0.5 * r["h"])
+            if a - k < u + m and c + k > x - m and b - k < v + m and d + k > y - m:
+                area[max(0, b - k) : d + k, max(0, a - k) : c + k] = True
+        drawing = page_audit.beside_plate(ref, plate)
+        bright = (page > 40).astype("uint8")
+        inside = (bright > 0) & area & ~drawing
+        # Letters and their rims are thick. A thin line of the drawing may cross them and stays.
+        core = cv2.morphologyEx(inside.astype("uint8"), cv2.MORPH_OPEN, np.ones((5, 5), "uint8"))
+        spot = inside & qa.grow(core, 5)
+        # Letters cut off by an older fill can be thin too, but they touch nothing around.
+        n, labels, stats, _ = cv2.connectedComponentsWithStats((page > 12).astype("uint8"))
+        alone = np.bincount(labels[area & ~drawing], minlength=n) > 0.95 * stats[:, 4]
+        alone[0] = False
+        spot |= alone[labels]
+        spot |= qa.grow(spot, 2) & area & ~drawing & (page < 200)
+        done += int((page[spot] > 40).sum())
+        page[spot] = 0
     return done
 
 
@@ -423,6 +471,8 @@ def clear_plate(page, ref, rows, lines=(), source=None):
     height, width = page.shape
     marks = [r for r in rows if transplant.SRC_END.search(r["text"]) and r["y"] > 0.85 * height]
     if not marks:
+        return clear_teaser(page, ref, rows, lines, page if source is None else source)
+    if done := clear_teaser(page, ref, rows, lines, page if source is None else source):
         return done
     top = min(r["y"] for r in rows if r["y"] > 0.85 * height and any(
         abs(r["y"] - m["y"]) < 3 * max(m["h"], r["h"]) for m in marks))
@@ -525,7 +575,7 @@ def on_black(ref, line):
     return tall.sum() < 0.6 * max(1, sum(c.isalnum() for c in text))
 
 
-def retype_page(typesetter, data, english, words, sources=(), found=()):
+def retype_page(typesetter, data, english, words, sources=(), found=(), donors=None):
     """Returns (new image or None, report)."""
     image = decode(data)
     page = image if image.ndim == 2 else cv2.cvtColor(image[..., :3], cv2.COLOR_BGR2GRAY)
@@ -561,7 +611,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=()):
         seen = cv2.warpAffine(np.full(guide.shape, 255, "uint8"), warp, (width, height),
                               flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
         page, art = rebuild_art(page, ref, list(sources), lines, cv2.erode(
-            seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0, typesetter.series)
+            seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0, typesetter.series, donors)
         report.update(art)
         same = [i for i, s in enumerate(sources) if s.shape == page.shape]
         if same and found:
@@ -615,6 +665,8 @@ def main(argv=None):
     ap.add_argument("chapter", help="finished chapter, CBZ or folder")
     ap.add_argument("output", help="new folder for the pages and report")
     ap.add_argument("--source", help="folder of the sharp foreign pages, to rebuild art under their text")
+    ap.add_argument("--donor", action="append", default=[], metavar="DIR",
+                    help="another language edition with --source (repeatable): shows art which the source covers")
     ap.add_argument("--series", required=True)
     ap.add_argument("--vector-fonts", required=True)
     ap.add_argument("--type-model", required=True)
@@ -635,6 +687,7 @@ def main(argv=None):
     typesetter = vector_type.Typesetter(a.vector_fonts, a.type_model, series=a.series,
                                         inventory=a.font_inventory, device="cpu")
     sources, rows = [], []
+    donors = transplant.Donors(a.donor).for_page if a.donor else None
     if a.source:
         files = sorted(p for p in Path(a.source).iterdir() if p.suffix.lower() in IMAGES)
         sources = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in files]
@@ -644,7 +697,7 @@ def main(argv=None):
     for number, (name, data) in enumerate(load(a.chapter), 1):
         if a.pages and number not in a.pages:
             continue
-        image, report = retype_page(typesetter, data, english, words, sources, rows)
+        image, report = retype_page(typesetter, data, english, words, sources, rows, donors)
         target = out / f"{number - 1:03}{'.png' if image is not None else Path(name).suffix}"
         if image is None:
             # Not one byte of an unchanged page may differ.

@@ -53,6 +53,20 @@ def art(ours, ref, source, seen=None):
             + spots(pale, a - g, 500, "wiped tone") + spots(blurred, full - own, 300, "smudged"))
 
 
+def plate(ours, ref, source, box, height):
+    """Something thick and bright which we put where English prints its closing plate on black.
+
+    That plate is left out on purpose, so the page cannot be compared with English there.
+    Foreign letters still standing there are found by reading.
+    """
+    here = page_audit.plate_on_black(ref, source, box, height)
+    if here is None:
+        return []
+    new = ((ours > 60) & (source < 40)).astype("uint8")
+    thick = cv2.morphologyEx(new, cv2.MORPH_OPEN, np.ones((5, 5), "uint8")) > 0
+    return spots(thick & here & ~page_audit.beside_plate(ref, here), ours.astype("f"), 60, "left in plate")
+
+
 def detail(a, sigma=9):
     a = a.astype("f")
     return np.sqrt(cv2.GaussianBlur((a - cv2.GaussianBlur(a, (0, 0), 2)) ** 2, (0, 0), sigma))
