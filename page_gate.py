@@ -5,6 +5,7 @@ from. Prints and returns the findings; those final_check.blocking() accepts hold
 """
 
 import argparse
+import functools
 import json
 import sys
 from collections import Counter
@@ -112,6 +113,32 @@ def closing_plate(finding, read, rows, height):
     return False
 
 
+def lost_print(ours, base, source, ref, english, prints):
+    """The first pass's own look at the print around the letters, repeated on the finished page.
+
+    What was there before has passed that look already. So only new damage of some size holds
+    the page. Anything else it sees is noted.
+    """
+    issues, faint = qa.audit_print(source, ref, ours, [b for _, b in english], prints)
+    new = qa.faded_print(source, ref, ours) & ~qa.grow(qa.faded_print(source, ref, base), 2)
+    for _, (x, y, u, v) in english:
+        new[max(0, y - 4) : v + 4, max(0, x - 4) : u + 4] = False
+    # A title drawn in heavy black, which no reader takes for text, has soft edges in English as well.
+    solid = cv2.morphologyEx((ref < 80).astype("uint8"), cv2.MORPH_OPEN, np.ones((11, 11), "uint8")) > 0
+
+    def harmless(item):
+        if "pixels" not in item:
+            return False
+        x, y, u, v = item["box"]
+        here, there = (cv2.GaussianBlur(i[y:v, x:u].astype("f"), (0, 0), 2) for i in (ours, ref))
+        return (new[y:v, x:u].sum() < 1200 * (len(ours) / 2100) ** 2
+                or solid[y:v, x:u].mean() > 0.35 and np.abs(here - there).mean() < 14)
+
+    return [dict(kind="faint texture" if item in faint or harmless(item) else ", ".join(item["checks"]),
+                 box=[int(v) for v in item["box"]], text="", strength=int(item.get("pixels", 9)))
+            for item in issues + faint]
+
+
 def judge_page(job):
     k, files = job["page"], job["files"]
     ours, base, source = (cv2.imread(str(files[n]), 0) for n in ("ours", "base", "source"))
@@ -155,6 +182,9 @@ def judge_page(job):
     found += check.torn(ours, ref.astype("uint8"), source, seen,
                         [b for t, b in english if check.words(t)])
     found += check.spelling(records, job["known"])
+    editions = functools.cache(lambda: transplant.Donors(job["donors"]).for_page(source, job["report"]["source"])
+                               if job["donors"] else [])
+    found += lost_print(ours, base, source, ref.astype("uint8"), english, editions if job["donors"] else None)
     for sl, piece, text in retype.letter_tips(ours, base, records):
         ys, xs = np.nonzero(piece)
         x, y = int(xs.min()) + sl[1].start, int(ys.min()) + sl[0].start
@@ -172,7 +202,7 @@ def judge_page(job):
         effects = retype.kept_effects(ref.astype("uint8"), source, ours)
         found = [f for f in found if not beside_effect(f, effects)]
     if job["donors"] and any(f["kind"] in ("lost ink", "smudged") for f in found):
-        prints = [(d[0], d[1] > 0) for d in transplant.Donors(job["donors"]).for_page(source, job["report"]["source"])]
+        prints = [(d[0], d[1] > 0) for d in editions()]
         found = [f for f in found if not printed(f, ours, prints)]
     return [dict(f, page=k + 1) for f in found]
 

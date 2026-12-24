@@ -167,7 +167,7 @@ def torn(ours, ref, source, seen=None, lines=()):
 
 def blocking(finding):
     """Faint disagreements and unknown words are only noted. Anything else holds the chapter."""
-    return not (finding["kind"] == "unknown word"
+    return not (finding["kind"] in ("unknown word", "faint texture")
                 or finding["kind"] == "line differs" and finding["strength"] < 0.015
                 or finding["kind"] == "lost ink" and finding["strength"] < 50)
 

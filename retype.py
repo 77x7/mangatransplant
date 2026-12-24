@@ -173,6 +173,27 @@ def settle(ref, page, lines):
     return guide, kept
 
 
+def standing(ref, page, line):
+    """Whether the letters of an English line are on the page, or None if the scan has no separate ones.
+
+    Drawing which runs through the box looks the same in both, so only the letters count.
+    """
+    x, y, u, v = (max(0, int(c)) for c in line[1])
+    guide, here = ref[y:v, x:u], page[y:v, x:u]
+    if on_black(ref, line):
+        guide, here = 255 - guide, 255 - here
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((guide < 110).astype("uint8"))
+    left, top, w, h, size = stats.T
+    letter = (size > 12) & (h > 0.35 * line[3]) & (left > 0) & (top > 0) & (
+        left + w < guide.shape[1]) & (top + h < guide.shape[0])
+    letter[0] = False
+    ink = letter[labels]
+    if letter.sum() < 2:
+        return None
+    dark = cv2.dilate((here < 128).astype("uint8"), np.ones((5, 5), "uint8")) > 0
+    return float(dark[ink].mean()) > 0.4
+
+
 def without_specks(letters, ref, lines):
     """Drop specks of the drawing which pass for a stray dot. Real marks stand in clean white."""
     limit = max((h for *_, h in lines), default=0) ** 2
@@ -419,6 +440,11 @@ def harmed(page, original, guide):
     # Dots which faded without coming closer to English.
     spread = lambda image: np.sqrt(np.maximum(0, cv2.blur(image.astype("f") ** 2, (9, 9)) - cv2.blur(image.astype("f"), (9, 9)) ** 2))
     worse |= (spread(original) > 40) & (spread(page) < 0.7 * spread(original)) & (tone(page) > tone(original) - 2)
+    # A soft copy of a crisp line follows the soft scan better, and is still worse print.
+    grey = lambda image: cv2.blur(((image > 40) & (image < 225)).astype("f"), (15, 15))
+    fine = lambda image: cv2.blur(cv2.absdiff(image, cv2.GaussianBlur(image, (0, 0), 1.2)).astype("f"), (15, 15))
+    worse |= (grey(page) > 0.3) & (grey(page) > 1.5 * grey(original)) & (fine(original) > 1.3 * fine(page)) & (
+        tone(page) > tone(original) - 12)
     # Soft fill of the first pass follows a soft guide well, and is still wrong.
     return worse & changed & ~(cv2.dilate(before.astype("uint8"), np.ones((9, 9), "uint8")) > 0)
 
@@ -1110,8 +1136,9 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             sources[max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))] if keep_sfx and same else None, effects)
     ref, settled = settle(ref, page, lines)
     # Only lettering which stands on the page already may be replaced.
-    lines = [row[:4] for row in settled if row[4] > 0.8]
-    report["absent"] = [row[0] for row in settled if row[4] <= 0.8]
+    there = [row[4] > 0.8 and standing(ref, page, row[:4]) is not False for row in settled]
+    lines = [row[:4] for row, k in zip(settled, there) if k]
+    report["absent"] = [row[0] for row, k in zip(settled, there) if not k]
     before, out = page.copy(), page.copy()
     # The typesetter knows black ink on white, so white lettering is set on the negative.
     white = [r for r in lines if on_black(ref, r)]

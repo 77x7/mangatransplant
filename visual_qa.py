@@ -633,8 +633,8 @@ def displaced_annotations(source, guide, output):
     return issues
 
 
-def texture_losses(source, guide, output, letters):
-    """Find washed-out, midtone patches clear of the English lettering."""
+def faded_print(source, guide, output):
+    """Washed-out, midtone patches where the source has detailed print."""
     def avg(a):
         return cv2.blur(a.astype(np.float32), (15, 15))
 
@@ -645,7 +645,12 @@ def texture_losses(source, guide, output, letters):
     tone = avg(guide)
     faded = (avg(cv2.absdiff(source, output)) > 28) & (avg((output > 40) & (output < 240)) > .30)
     faded &= (detail < 24) & (energy(source) > detail*1.45) & (avg(output) > 90)
-    faded &= (tone < 239) & (tone > 50)
+    return faded & (tone < 239) & (tone > 50)
+
+
+def texture_losses(source, guide, output, letters):
+    """Find washed-out, midtone patches clear of the English lettering."""
+    faded = faded_print(source, guide, output)
     for x, y, u, v in letters:
         faded[max(0, y-4):v+4, max(0, x-4):u+4] = False
     _, groups, stats, _ = cv2.connectedComponentsWithStats(
