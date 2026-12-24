@@ -51,7 +51,7 @@ class FontSearch:
             font = engine.fonts
             # Keep short glyphs hot without retaining hundreds of full-line
             # bitmaps per face during a chapter.
-            font.glyph = lru_cache(maxsize=64)(font._glyph)
+            font.glyph = lru_cache(maxsize=512)(font._glyph)
             # Lowercase slots in many comics fonts are alternate capitals.
             # Only genuine lowercase faces may interpret mixed-case narration.
             letters = "aehmnorst"

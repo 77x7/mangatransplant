@@ -8,6 +8,7 @@ under removed foreign lettering is rebuilt first. Everything else keeps its exac
 import argparse
 import difflib
 import json
+import os
 import sys
 import zipfile
 from pathlib import Path
@@ -1155,6 +1156,35 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     return result, report
 
 
+def share_pages(argv, workers, out):
+    """Finish the pages in several processes. Each takes the next page nobody has begun."""
+    import subprocess
+    import tempfile
+
+    # Freed page buffers go back to the system, or each process grows with every page.
+    env = dict(os.environ, MALLOC_ARENA_MAX="2", MALLOC_TRIM_THRESHOLD_="0", MALLOC_MMAP_THRESHOLD_="131072")
+    with tempfile.TemporaryDirectory(prefix="claims-", dir=out) as claims:
+        running = [subprocess.Popen([sys.executable, "-u", os.path.abspath(__file__), *argv, "--claims", claims], env=env)
+                   for _ in range(workers)]
+        try:
+            # One which was stopped leaves its page undone. The call after this one makes it up.
+            return [p.wait() for p in running]
+        finally:
+            for p in running:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+
+
+def claimed(claims, number):
+    """Whether this process may do the page: the first one to ask gets it."""
+    try:
+        os.close(os.open(Path(claims) / str(number), os.O_CREAT | os.O_EXCL))
+        return True
+    except FileExistsError:
+        return False
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("english")
@@ -1171,11 +1201,23 @@ def main(argv=None):
     ap.add_argument("--font-inventory", required=True)
     ap.add_argument("--pages", type=int, nargs="*", help="only these page numbers, from 1")
     ap.add_argument("--resume", action="store_true", help="continue an interrupted run in the same folder")
+    ap.add_argument("--workers", type=int, default=1, help="pages done at once, with --resume (about 2 GB of memory each)")
+    ap.add_argument("--claims", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
-    import vector_type
+    if a.workers > 1 and not a.resume:
+        ap.error("--workers needs --resume")
 
     out = Path(a.output)
     out.mkdir(parents=True, exist_ok=a.resume)
+    if a.workers > 1 and not a.claims:
+        share_pages(sys.argv[1:] if argv is None else argv, a.workers, out)
+        done = [out / f"{i:03}.json" for i in range(len(load(a.chapter))) if not a.pages or i + 1 in a.pages]
+        if all(f.exists() for f in done):
+            (out / "retype.json").write_text(json.dumps(
+                [json.loads(f.read_text()) for f in done], indent=1, ensure_ascii=False))
+            return
+    import vector_type
+
     folder = Path(a.english)
     paths = sorted(p for p in folder.iterdir() if p.suffix.lower() in IMAGES)
     english = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in paths]
@@ -1204,6 +1246,8 @@ def main(argv=None):
         if a.resume and done.exists():
             reports.append(json.loads(done.read_text()))
             continue
+        if a.claims and not claimed(a.claims, number):
+            continue
         image, report = retype_page(typesetter, data, english, words, sources, rows, donors, a.keep_sfx,
                                     effects.get(number - 1, ()))
         target = out / f"{number - 1:03}{'.png' if image is not None else Path(name).suffix}"
@@ -1214,9 +1258,13 @@ def main(argv=None):
             sys.exit(f"could not write {target}")
         reports.append(dict(report, page=number, source=name, retyped=image is not None))
         if a.resume:
-            done.write_text(json.dumps(reports[-1], ensure_ascii=False))
+            part = done.with_suffix(".part")  # A stopped process must not leave half a report.
+            part.write_text(json.dumps(reports[-1], ensure_ascii=False))
+            os.replace(part, done)
         print(f"page {number}: {report.get('typeset', 0)}/{report.get('lines', 0)}",
               report.get("skipped", ""), "rebuilt", report.get("rebuilt", 0), flush=True)
+    if a.claims:
+        return
     (out / "retype.json").write_text(json.dumps(reports, indent=1, ensure_ascii=False))
 
 

@@ -212,17 +212,22 @@ def refine(word, target, start, sigma, room, scale=2, rounds=2):
         near = (cv2.dilate(drawn, np.ones((9, 9), "uint8")) > 0.3)[sl]
         want = target[sl][near]
 
+        last = [None, None]
+
+        def shape(q):
+            # A step in blur alone keeps the drawing, and the solver asks twice for each point.
+            key = q[:7].tobytes()
+            if last[0] != key:
+                last[:] = key, word.draw(q[:7], target.shape, scale=scale)[sl]
+            return last[1]
+
         def error(q):
-            return (
-                blurred(word.draw(q[:7], target.shape, scale=scale)[sl], q[7])[near]
-                - want
-            )
+            return blurred(shape(q), q[7])[near] - want
 
         def jacobian(q):
             base = error(q)
-            return np.stack(
-                [(error(q + s) - base) / d for s, d in zip(np.diag(STEPS), STEPS)], 1
-            )
+            columns = [(error(q + s) - base) / d for s, d in reversed(list(zip(np.diag(STEPS), STEPS)))]
+            return np.stack(columns[::-1], 1)
 
         p = least_squares(
             error,

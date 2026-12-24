@@ -167,7 +167,7 @@ class Fonts:
                 self.plain.append(
                     not any(k in font for k in ("GSUB", "GPOS", "kern", "morx", "kerx"))
                 )
-        self.glyph = lru_cache(maxsize=512)(self._glyph)
+        self.glyph = lru_cache(maxsize=4096)(self._glyph)
 
     def _glyph(self, face, ch):
         f = self.faces[face]
