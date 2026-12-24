@@ -1126,7 +1126,8 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     if keep_sfx and sources and same:
         import page_audit
         out = with_marks(out, ref, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"), records)
-        out = without_tips(out, before, records)
+        # The repair of torn lettering can have replaced an old letter as well.
+        out = without_tips(without_tips(out, before, records), original, records)
     if sources and same:
         i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
         cleared = out.copy()
