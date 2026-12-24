@@ -156,6 +156,13 @@ def confirmed(found, ours, ref, share=0.03):
     return kept
 
 
+def named(text, labels):
+    """Whether this is one of the effects the first pass named. OCR reads them a little differently each time."""
+    want = plain(text)
+    labels = [plain(label) for label in labels]
+    return any(label and (alike(want, label) >= 0.6 or len(label) > 2 and label in want) for label in labels)
+
+
 def words(line):
     return [w.strip("'").lower() for w in re.findall(r"[A-Za-z']+", line.replace("\u2019", "'")) if w.strip("'")]
 

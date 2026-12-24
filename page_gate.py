@@ -1,0 +1,193 @@
+"""Judge a finished chapter without anyone looking at it.
+
+Compares every finished page with the English page and with the foreign page it was printed
+from. Prints and returns the findings; those final_check.blocking() accepts hold the chapter.
+"""
+
+import argparse
+import json
+import sys
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+import block_type
+import closing
+import final_check as check
+import retype
+import transplant
+import visual_qa as qa
+
+
+def untouched(ours, source, box):
+    x, y, u, v = (max(0, int(c)) for c in box)
+    here = cv2.absdiff(ours[y:v, x:u], source[y:v, x:u])
+    return bool(here.size) and float((here > 40).mean()) < 0.02
+
+
+def kept_effect(finding, ours, source, page, english, known):
+    """A sound effect which the first pass left in the foreign edition's own redraw on purpose.
+
+    Dialogue nobody translated equals the foreign page just as well. So an effect is at most two
+    words, and the first pass named it or it is lettered larger than dialogue.
+    """
+    x, y, u, v = finding["box"]
+    suppressed = page.get("suppressed_labels") or []
+    if finding["kind"] == "foreign text":
+        text = finding["text"]
+        if len(set(check.words(text))) > 2 or not untouched(ours, source, finding["box"]):
+            return False
+        near = [r["text"] for r in page.get("retained_effects") or []
+                if min(u, r["x"] + r["w"]) > max(x, r["x"]) and min(v, r["y"] + r["h"]) > max(y, r["y"])]
+        size = np.median([b[3] - b[1] for _, b in english]) if english else 0
+        return check.named(text, suppressed + near) or (
+            size and v - y > 1.5 * size and not any(w in known for w in check.words(text)))
+    if finding["kind"] == "missing text":
+        return len(set(check.words(finding["text"]))) <= 2 and check.named(finding["text"], suppressed)
+    if finding["kind"] in ("lost ink", "smudged"):  # where English letters that effect
+        return any(len(set(check.words(t))) <= 2 and check.named(t, suppressed) and x >= a - 4 and y >= b - 4
+                   and u <= c + 4 and v <= d + 4 for t, (a, b, c, d) in english)
+    return False
+
+
+def closing_plate(finding, read, rows, height):
+    """The closing plate of the foreign edition: it shows the English words now, or was cleared.
+
+    No English page has a drawing to compare with there.
+    """
+    x, y, u, v = finding["box"]
+    for r in rows:
+        if r["y"] < 0.82 * height or not transplant.SRC_END.search(r["text"]):
+            continue
+        a, b, c, d = r["x"] - 1.5 * r["h"], r["y"] - 0.8 * r["h"], r["x"] + r["w"] + 1.5 * r["h"], r["y"] + 1.8 * r["h"]
+        if not (a <= (x + u) / 2 <= c and b <= (y + v) / 2 <= d):
+            continue
+        if finding["kind"] == "foreign text":
+            return bool(transplant.END_PLATE.search(finding["text"]))
+        shown = any(transplant.END_PLATE.search(t) and min(c, k[2]) > max(a, k[0]) and min(d, k[3]) > max(b, k[1])
+                    for t, k in read)
+        return shown or finding["kind"] == "closing drawing"
+    return False
+
+
+def judge_page(job):
+    k, files = job["page"], job["files"]
+    ours, base, source = (cv2.imread(str(files[n]), 0) for n in ("ours", "base", "source"))
+    whole = lambda kind, text="": [dict(kind=kind, box=[0, 0, 9, 9], text=text, strength=9, page=k + 1)]
+    if ours is None or base is None or source is None or not ours.shape == base.shape == source.shape:
+        return whole("page size")
+    # English spreads are read from right to left.
+    pages = [(cv2.imread(str(f), 0), rows) for f, rows in reversed(job["english"])]
+    guide = np.hstack([p for p, _ in pages])
+    ref, warp, agreement = retype.register(base, guide)
+    if ref is None or agreement < 0.8:
+        return whole("not aligned", f"{agreement:.2f}")
+    height, width = ours.shape
+    seen = cv2.warpAffine(np.full(guide.shape, 255, "uint8"), warp, (width, height),
+                          flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
+    seen = cv2.erode(seen.astype("uint8"), np.ones((13, 13), "uint8"), borderValue=0) > 0
+    english, offset = [], 0
+    for page, rows in pages:
+        rows = [dict(r, x=r["x"] + offset) for r in rows]
+        for row, rect in zip(rows, transplant.word_boxes_small(rows, warp)):
+            if item := qa.line_box(rect, 1.0, ours.shape):
+                english.append((row["text"], [int(v) for v in item[0]]))
+        offset += page.shape[1]
+    plate = lambda text, box: transplant.END_PLATE.search(text) and box[1] > 0.85 * height
+    for text, (x, y, u, v) in english:
+        if plate(text, (x, y, u, v)):
+            seen[max(0, y - 45) :, max(0, x - 70) : u + 70] = False
+    # Japanese effects which the foreign edition redrew are missing on our page on purpose.
+    names = retype.effect_labels(english, job["report"].get("suppressed_labels"))
+    seen &= ~retype.redrawn_effects(ref.astype("uint8"), source, ours, [b for _, b in names],
+                                    [b for _, b in english if not any(b is k for _, k in names)])
+    read = [(r["text"], [int(r["x"]), int(r["y"]), int(r["x"] + r["w"]), int(r["y"] + r["h"])]) for r in job["read"]]
+    records = job["retype"].get("records", [])
+    found = check.art(ours, ref, source, seen)
+    found += check.confirmed(check.text(read, [e for e in english if not plate(*e)], job["known"]), ours, ref)
+    found += check.lines(ours, ref, records) + check.marks(ours, ref.astype("uint8"), records)
+    found += check.spelling(records, job["known"])
+    if job["retype"].get("skipped"):
+        found += whole("page left out", job["retype"]["skipped"])
+    rows = [(t, b, None, b[3] - b[1] - 8) for t, b in english]
+    if closing.zone(ours.shape, rows).any():
+        found += check.under_plate(ours, source, job["source_read"], rows)
+    found = [f for f in found if not closing_plate(f, read, job["source_read"], height)
+             and not kept_effect(f, ours, source, job["report"], english, job["known"])]
+    return [dict(f, page=k + 1) for f in found]
+
+
+def judge(english, source, base, finished, workers=3):
+    """Every finding of a chapter. base is the folder of the first pass, with verification.json."""
+    pages = lambda d: sorted(p for p in Path(d).iterdir() if p.suffix.lower() in transplant.IMG_EXT)
+    english, source, base, finished = pages(english), pages(source), Path(base), Path(finished)
+    report = json.loads((base / "verification.json").read_text())["pages"]
+    typeset = {r["page"]: r for r in json.loads((finished / "retype.json").read_text())}
+    ours = [finished / f"{p['first_output']:03}.png" for p in report]
+    used = [k for k, p in enumerate(report) if type(p.get("source")) is int and not p.get("reason")]
+    if not used or len(pages(finished)) != len(report) or sorted(typeset) != list(range(1, len(report) + 1)):
+        raise ValueError("finished pages do not match the first pass")
+    reads = [transplant.EnglishWords(english), transplant.EnglishWords(ours, scale=1),
+             transplant.EnglishWords(source, scale=1)]
+    words, mine, foreign = (r.result() for r in reads)
+    if not words or not mine or not foreign:
+        raise RuntimeError("OCR unavailable")
+    own = Counter(w for rows in words.values() for r in rows for w in check.words(r["text"]))
+    known = set(block_type.vocabulary()) | {w for w, n in own.items() if n > 2}
+    jobs = []
+    for k in used:
+        p = report[k]
+        src = source[p["source"]]
+        jobs.append(dict(page=k, english=[(english[i], words.get(english[i], [])) for i in p["english"]],
+                         files=dict(ours=ours[k], base=base / ours[k].name, source=src), read=mine.get(ours[k], []),
+                         source_read=foreign.get(src, []), report=p, retype=typeset[k + 1], known=known))
+    with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
+        return [f for page in pool.map(judge_page, jobs) for f in page]
+
+
+def sheet(found, source, finished, report, path):
+    """Crops of the findings, foreign page beside ours, so that a held chapter needs one look."""
+    rows = []
+    for f in found[:24]:
+        page = report[f["page"] - 1]
+        x, y, u, v = f["box"]
+        cx, cy, w, h = (x + u) // 2, (y + v) // 2, max(160, (u - x) // 2 + 40), max(80, (v - y) // 2 + 30)
+        pair = []
+        for file in (source[page["source"]], Path(finished) / f"{page['first_output']:03}.png"):
+            image = np.pad(cv2.imread(str(file), 0), ((h, h), (w, w)), constant_values=128)[cy : cy + 2 * h, cx : cx + 2 * w]
+            scale = min(600 / image.shape[1], 400 / image.shape[0], 1.5)
+            image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            tile = np.full((image.shape[0], 610), 128, "uint8")
+            tile[:, : image.shape[1]] = image
+            pair.append(tile)
+        label = np.full((24, 1220), 255, "uint8")
+        cv2.putText(label, f"p{f['page']} {f['kind']} {f.get('text', '')[:60]} {f['strength']}", (4, 17), 0, 0.55, 0, 1, cv2.LINE_AA)
+        rows += [label, np.hstack(pair)]
+    if rows:
+        cv2.imwrite(str(path), np.vstack(rows))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    for name in ("english", "source", "base", "finished", "output"):
+        ap.add_argument(name, type=Path)
+    a = ap.parse_args(argv)
+    found = judge(a.english, a.source, a.base, a.finished)
+    a.output.write_text(json.dumps(found, indent=1, ensure_ascii=False))
+    held = [f for f in found if check.blocking(f)]
+    for f in found:
+        print("HOLD" if f in held else "note", f"p{f['page']}", f["kind"], f["box"], f.get("text", ""), f["strength"])
+    pages = lambda d: sorted(p for p in d.iterdir() if p.suffix.lower() in transplant.IMG_EXT)
+    sheet(held, pages(a.source), a.finished,
+          json.loads((a.base / "verification.json").read_text())["pages"], a.output.with_suffix(".png"))
+    print("held" if held else "clean", len(held), "blocking,", len(found) - len(held), "noted")
+    return 3 if held else 0
+
+
+if __name__ == "__main__":
+    cv2.setNumThreads(1)
+    sys.exit(main())

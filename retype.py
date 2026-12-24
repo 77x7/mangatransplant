@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 import closing
+import final_check
 import margin_repair
 import other_editions
 import second_reader
@@ -359,6 +360,167 @@ def rebuild_art(page, ref, sources, lines, seen, series="", donors=None):
                      real_print=round(float(real[hole].mean()), 3) if hole.any() else 0.0)
 
 
+def removed_text(page, source, rows=(), reach=15):
+    """Where the first pass took foreign lettering away. Everywhere else the source print is right.
+
+    rows are the lines read on the source. Of a removed line no letter may stay behind.
+    """
+    removed = cv2.dilate((cv2.absdiff(page, source) > 40).astype("uint8"), np.ones((reach, reach), "uint8")) > 0
+    lines = removed.copy()
+    for r in rows:
+        x, y, u, v = (round(max(0, k)) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+        ink = source[y:v, x:u] < 128
+        if ink.any() and removed[y:v, x:u][ink].mean() > 0.5:
+            lines[max(0, y - 3) : v + 3, max(0, x - 3) : u + 3] = True
+    return lines
+
+
+def without_residue(page, ref, original):
+    """Ink or gaps which neither English nor the first pass has come from the foreign lettering."""
+    ones = np.ones((5, 5), "uint8")
+    ink = (page < 140) & (cv2.erode(ref, ones) > 190) & (original > 200)
+    gap = (page > 110) & (cv2.dilate(ref, ones) < 60) & (original < 50)
+    return np.where(qa.grow(ink, 2) & (original > 200) | qa.grow(gap, 2) & (original < 50), original, page)
+
+
+def redrawn_effects(ref, source, page, labels=(), dialogue=()):
+    """Japanese effects which English shows and the foreign edition replaced by its own drawing.
+
+    labels are the boxes of the small English names beside them. Where foreign dialogue was
+    removed the source cannot tell, so what stands around it or such a name decides.
+    dialogue are the boxes of all other English lines.
+    """
+    removed = removed_text(page, source)
+    named = np.zeros(ref.shape, bool)
+    for x, y, u, v in labels:
+        m = round(2.5 * (v - y))
+        named[max(0, y - m) : v + m, max(0, x - m) : u + m] = True
+    spoken = np.zeros(ref.shape, bool)
+    for x, y, u, v in dialogue:
+        spoken[max(0, y) : v, max(0, x) : u] = True
+    result = np.zeros(ref.shape, bool)
+    for r, s in ((ref, source), (255 - ref, 255 - source)):  # They can be white on black as well.
+        dark = (r < 110).astype("uint8")
+        thick = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+        # Without thin lines, or a stroke which touches one would belong to the drawing.
+        n, labels_, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(thick.astype("uint8"), np.ones((5, 5), "uint8")) & dark)
+        count = lambda mask: np.bincount(labels_[mask], minlength=n)
+        size, open_ = stats[:, 4], count(~removed)
+        strokes = (count(thick) > 60) & (size > 100) & (size < 0.004 * ref.size) & (
+            count(spoken) < 0.5 * size)
+        strokes[0] = False
+        others = qa.grow(strokes[labels_], 3)
+        for k in np.flatnonzero(strokes):  # Lettering stands free on paper or on black. Art does not.
+            x, y, w, h = stats[k][:4]
+            sl = np.s_[max(0, y - 8) : y + h + 8, max(0, x - 8) : x + w + 8]
+            piece = labels_[sl] == k
+            ring = qa.grow(piece, 7) & ~qa.grow(piece, 3) & ~others[sl]
+            strokes[k] = ring.sum() < 30 or (r[sl][ring] > 190).mean() > 0.75
+        # Whatever part of it the source shows decides, however small.
+        seen = open_ > np.maximum(0.05 * size, 30)
+        gone = strokes & seen & (count(~removed & (s > 200)) > 0.8 * open_)
+        near = named | (qa.grow(gone[labels_], 40) if gone.any() else False)
+        gone |= strokes & ~seen & (count(near) > 0.5 * size)
+        if gone.any():
+            result |= qa.grow(gone[labels_], 6)
+    # On black the strokes are thin and fuzzy at this size. The drawing shows there in both
+    # editions, so a mark beside a name which the source leaves black is lettering.
+    n, marks, stats, _ = cv2.connectedComponentsWithStats((ref > 90).astype("uint8"))
+    count = lambda mask: np.bincount(marks[mask], minlength=n)
+    size, open_ = stats[:, 4], count(~removed)
+    free = (size > 20) & (size < 0.001 * ref.size) & (count(named) > 0.9 * size) & (count(spoken) < 0.1 * size)
+    free[0] = False
+    shown = count(~removed & (cv2.dilate(source, np.ones((5, 5), "uint8")) > 90))
+    gone = free & (open_ > 0.5 * size) & (shown < 0.1 * open_)
+    if gone.any():
+        beside = qa.grow(gone[marks], 20)
+        gone |= free & (open_ < 0.2 * size) & (count(beside) > 0.5 * size)
+        result |= qa.grow(gone[marks], 4)
+    return result
+
+
+def effect_labels(lines, suppressed):
+    """The lines which are names of effects this chapter shows in the foreign edition's redraw.
+
+    The same word can be spoken as well. Lines of dialogue stand centred above each other.
+    """
+    names = [r for r in lines if suppressed and len(set(final_check.words(r[0]))) <= 2
+             and final_check.named(r[0], suppressed)]
+
+    def stacked(a, b):
+        x, y, u, v = a[1]
+        c, d, e, f = b[1]
+        return (max(y, d) - min(v, f) < 0.5 * min(v - y, f - d) and abs(y + v - d - f) > 0.8 * min(v - y, f - d)
+                and abs(x + u - c - e) < 0.5 * max(u - x, e - c) and max(v - y, f - d) < 1.6 * min(v - y, f - d))
+
+    others = [r for r in lines if not any(r is k for k in names)]
+    return [r for r in names if not any(stacked(r, o) for o in others)]
+
+
+def without_effects(ref, source, page, lines, suppressed):
+    """The English guide without lettering which this chapter shows in the foreign edition's redraw."""
+    guide = ref.copy()
+    names = effect_labels(lines, suppressed)
+    gone = redrawn_effects(ref, source, page, [r[1] for r in names],
+                           [r[1] for r in lines if not any(r is k for k in names)])
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((ref < 140).astype("uint8"))
+    for r in names:  # Only its letters. Lines of the drawing and dots of a screen can cross the box.
+        x, y, u, v = r[1]
+        sl = np.s_[max(0, y - 6) : v + 6, max(0, x - 6) : u + 6]
+        inside = np.bincount(labels[sl].ravel(), minlength=n)
+        letter = (inside > 0.95 * stats[:, 4]) & (stats[:, 4] > 6)
+        letter[0] = False
+        small = letter & (stats[:, 4] <= 60)
+        if small.sum() > 6:  # More than the dots of an ellipsis: that is a screen.
+            letter &= ~small
+        gone[sl] |= qa.grow(letter[labels[sl]], 3)
+    same = ~removed_text(page, source)
+    guide[gone & same] = source[gone & same]
+    crossed = np.zeros(ref.shape, bool)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((gone & ~same).astype("uint8"))
+    for k in range(1, n):
+        x, y, w, h = stats[k][:4]
+        sl = np.s_[max(0, y - 8) : y + h + 8, max(0, x - 8) : x + w + 8]
+        piece = labels[sl] == k
+        ring = qa.grow(piece, 7) & ~gone[sl]
+        around = ref[sl][ring].astype("f")
+        flat = around.size and min((around < 60).mean(), (around > 200).mean()) < 0.05 and (
+            (around < 60).mean() > 0.8 or (around > 235).mean() > 0.8)
+        if around.size:
+            dark, light = (around < 60).mean() > 0.7, (around > 200).mean() > 0.7 and (around > 235).mean() > 0.5
+            guide[sl][piece] = 0 if dark else 255 if light else round(float(around.mean()))
+            if not flat and (dark or light):  # Lines of the drawing ran on under it.
+                crossed[sl] |= piece
+        if not flat:  # Screentone is rebuilt from print, never painted over.
+            gone[sl][piece] = False
+    if crossed.any():
+        guide = closing.redraw(guide, crossed)
+    return guide, [r for r in lines if not any(r is k for k in names)], gone & ~same
+
+
+def english_drawing(ref, warp, size, lines):
+    """The English scan, made crisp, and where it shows the drawing: not at its edge or closing plate."""
+    import page_audit
+
+    height, width = ref.shape
+    seen = cv2.warpAffine(np.full(size[::-1], 255, "uint8"), warp, (width, height),
+                          flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP)
+    seen = cv2.erode(seen, np.ones((9, 9), "uint8"), borderValue=255) > 0
+    crisp = np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8")
+    return crisp, seen & ~closing.zone(ref.shape, lines)
+
+
+def foreign_plate(shape, rows):
+    """Where the source edition prints its own closing plate. The first pass sets English words in it."""
+    plate = np.zeros(shape, bool)
+    for r in rows:
+        if r["y"] > 0.82 * shape[0] and transplant.SRC_END.search(r["text"]):
+            x, y, u, v = (round(max(0, k)) for k in (
+                r["x"] - 1.6 * r["h"], r["y"] - r["h"], r["x"] + r["w"] + 1.6 * r["h"], r["y"] + 2 * r["h"]))
+            plate[y:v, x:u] = True
+    return plate
+
+
 def clear_margin(source, page, seen, ref=None):
     """Remove the rest of foreign letters which reach past the edge of the English scan.
 
@@ -649,7 +811,7 @@ def clear_ghosts(out, ref, source, records, before=None):
     return dark
 
 
-def retype_page(typesetter, data, english, words, sources=(), found=(), donors=None, keep_sfx=False):
+def retype_page(typesetter, data, english, words, sources=(), found=(), donors=None, keep_sfx=False, suppressed=()):
     """Returns (new image or None, report)."""
     image = decode(data)
     page = image if image.ndim == 2 else cv2.cvtColor(image[..., :3], cv2.COLOR_BGR2GRAY)
@@ -686,11 +848,30 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         height, width = page.shape
         seen = cv2.warpAffine(np.full(guide.shape, 255, "uint8"), warp, (width, height),
                               flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
-        page, art = rebuild_art(page, ref, list(sources), lines, cv2.erode(
+        same = [i for i, s in enumerate(sources) if s.shape == page.shape]
+        art_guide = ref
+        if keep_sfx and same:
+            i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
+            art_guide, lines, blank = without_effects(ref, sources[i], original, lines, suppressed)
+        page, art = rebuild_art(page, art_guide, list(sources), lines, cv2.erode(
             seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0, typesetter.series, donors)
         report.update(art)
-        same = [i for i, s in enumerate(sources) if s.shape == page.shape]
-        if same and found:
+        if keep_sfx and same and found:
+            i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
+            page = np.where(blank, art_guide, page)
+            page = without_residue(page, art_guide, original)
+            strip = foreign_plate(page.shape, found[i])
+            page = np.where(removed_text(original, sources[i], found[i]) & ~strip, page, original)
+            if strip.any() and donors is not None:
+                ys, xs = np.nonzero(strip)
+                cleaned = closing.without_strip(
+                    page, sources[i], (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1),
+                    [(d[0], d[1] > 0) for d in donors(sources[i], i)],
+                    english_drawing(ref, warp, guide.shape[::-1], lines))
+                report["strip"] = "kept" if cleaned is None else "removed"
+                page = page if cleaned is None else cleaned
+            lines = [r for r in lines if not transplant.END_PLATE.search(r[0])]
+        elif same and found:
             i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
             report["plate"] = clear_plate(page, ref, found[i], lines, sources[i], cv2.erode(
                 seen.astype("uint8"), np.ones((9, 9), "uint8"), borderValue=1) > 0)
@@ -721,7 +902,10 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         out = 255 - negative
     if sources and same:
         i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
-        report["ghosts"] = clear_ghosts(out, ref, sources[i], records, before)
+        cleared = out.copy()
+        report["ghosts"] = clear_ghosts(cleared, ref, sources[i], records, before)
+        # Beyond the English scan the guide is blank, which says nothing about the page.
+        out = np.where(seen & ~foreign_plate(page.shape, found[i] if found else ()), cleared, out) if keep_sfx else cleared
         before = np.where(out == 255, 255, before)  # Clearing is no stray typesetting.
     near = np.zeros(page.shape, bool)
     for _, (x, y, u, v), _, h in lines:
@@ -758,11 +942,12 @@ def main(argv=None):
     ap.add_argument("--type-model", required=True)
     ap.add_argument("--font-inventory", required=True)
     ap.add_argument("--pages", type=int, nargs="*", help="only these page numbers, from 1")
+    ap.add_argument("--resume", action="store_true", help="continue an interrupted run in the same folder")
     a = ap.parse_args(argv)
     import vector_type
 
     out = Path(a.output)
-    out.mkdir(parents=True)
+    out.mkdir(parents=True, exist_ok=a.resume)
     folder = Path(a.english)
     paths = sorted(p for p in folder.iterdir() if p.suffix.lower() in IMAGES)
     english = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in paths]
@@ -779,11 +964,20 @@ def main(argv=None):
         sources = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in files]
         read = transplant.EnglishWords(files, scale=1).result() or {}
         rows = [read.get(p, []) for p in files]
-    reports = []
+    reports, effects = [], {}
+    first_pass = Path(a.chapter) / "verification.json"
+    if a.keep_sfx and first_pass.is_file():
+        effects = {p["first_output"]: p.get("suppressed_labels") or []
+                   for p in json.loads(first_pass.read_text())["pages"]}
     for number, (name, data) in enumerate(load(a.chapter), 1):
         if a.pages and number not in a.pages:
             continue
-        image, report = retype_page(typesetter, data, english, words, sources, rows, donors, a.keep_sfx)
+        done = out / f"{number - 1:03}.json"
+        if a.resume and done.exists():
+            reports.append(json.loads(done.read_text()))
+            continue
+        image, report = retype_page(typesetter, data, english, words, sources, rows, donors, a.keep_sfx,
+                                    effects.get(number - 1, ()))
         target = out / f"{number - 1:03}{'.png' if image is not None else Path(name).suffix}"
         if image is None:
             # Not one byte of an unchanged page may differ.
@@ -791,6 +985,8 @@ def main(argv=None):
         elif not cv2.imwrite(str(target), image):
             sys.exit(f"could not write {target}")
         reports.append(dict(report, page=number, source=name, retyped=image is not None))
+        if a.resume:
+            done.write_text(json.dumps(reports[-1], ensure_ascii=False))
         print(f"page {number}: {report.get('typeset', 0)}/{report.get('lines', 0)}",
               report.get("skipped", ""), "rebuilt", report.get("rebuilt", 0), flush=True)
     (out / "retype.json").write_text(json.dumps(reports, indent=1, ensure_ascii=False))

@@ -237,3 +237,85 @@ def redraw(image, hole, pad=160):
     out[top : ys.max() + pad, left : xs.max() + pad][mask] = (
         np.where(got < 8, 0, np.where(got > 247, 255, got))[mask].round())  # Paper and ink are plain.
     return out
+
+
+def without_strip(page, source, box, prints, english=None):
+    """Take the source edition's closing strip away. Returns the page, or None if that is not safe.
+
+    The strip hides its drawing, so other editions have to show it. box is the strip's place
+    (x, y, u, v). prints are the other editions laid onto the source, as pairs of an image and
+    where it is valid. english is the English scan as such a pair, for what no print reaches.
+    """
+    import other_editions
+
+    height, width = source.shape
+    x, y, u, v = box
+    tall = v - y
+    # It runs on to the edge of the page, further than its words tell.
+    x, u = 0 if x < tall else x, width if width - u < tall else u
+    sl = np.s_[max(0, y - tall) : min(height, v + tall), max(0, x - tall) : min(width, u + tall)]
+    top, left = sl[0].start, sl[1].start
+    strip = np.zeros(source.shape, bool)
+    strip[max(0, y) : v, max(0, x) : u] = True
+    around = np.zeros(source.shape, bool)
+    around[max(0, y - 6 * tall) : v + 6 * tall, max(0, x - 6 * tall) : u + 6 * tall] = True
+    around &= ~qa.grow(strip, 15)
+    ready = []
+    for image, valid in prints:
+        valid = cv2.erode(valid.astype("uint8"), np.ones((7, 7), "uint8"), borderValue=1) > 0
+        fitted = other_editions.matched(image, source, around & valid)
+        if fitted is not None and valid[strip].any():
+            ready.append((fitted[0], valid, fitted[1], cv2.GaussianBlur(fitted[0].astype("f"), (0, 0), 3)))
+    # Closing words of two editions never stand at the same place. So a print shows the drawing
+    # where another one agrees with it, and a clean print finds such a witness everywhere.
+    votes = [(r[1], r[3]) for r in ready]
+    if english is not None:
+        votes.append((english[1], cv2.GaussianBlur(english[0].astype("f"), (0, 0), 3)))
+    inner = [cv2.erode(k.astype("uint8"), np.ones((9, 9), "uint8"), borderValue=1) > 0 for k, _ in votes]
+    # The scans fit to a few pixels only, so a difference has to hold against such a shift.
+    span = np.ones((9, 9), "uint8")
+    range_ = [(cv2.erode(soft, span), cv2.dilate(soft, span)) for _, soft in votes]
+    clean = []
+    for i, r in enumerate(ready if len(votes) > 1 else ()):
+        others = [k for k in range(len(votes)) if k != i]
+        apart = np.min([np.where(inner[k], np.maximum(range_[k][0] - r[3], r[3] - range_[k][1]), 255) for k in others], axis=0)
+        # Where no other print reaches nobody can tell. That may only be a small part.
+        heard = strip & inner[i] & np.any([inner[k] for k in others], axis=0)
+        if heard.sum() > 0.2 * strip.sum() and heard.sum() > 0.8 * (strip & inner[i]).sum() and (
+                np.percentile(apart[heard], 99.5) < 45):
+            clean.append(r)
+    if not clean:
+        return None
+    clean.sort(key=lambda r: r[2])
+    drawing, known = clean[0][:2]
+    for image, valid, *_ in clean[1:]:
+        drawing, known = np.where(known, drawing, image), known | valid
+    if english is not None:
+        drawing = np.where(known, drawing, english[0])
+        known = known | english[1]
+    # Everything which differs from the drawing and hangs together with the strip is the strip.
+    soft = cv2.GaussianBlur(np.where(known, drawing, source).astype("f"), (0, 0), 3)
+    gap = np.abs(cv2.GaussianBlur(source.astype("f"), (0, 0), 3) - soft)[sl] > 25
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(
+        cv2.morphologyEx(gap.astype("uint8"), cv2.MORPH_CLOSE, np.ones((9, 9), "uint8")))
+    size = np.bincount(labels[strip[sl]], minlength=n)
+    touching = size > 0.02 * strip.sum()
+    touching[0] = False
+    gone = touching[labels]
+    if not gone.any():
+        return None
+    ys, xs = np.nonzero(gone)
+    # A strip which reaches the edge of this window would be cut in half.
+    h, w = gone.shape
+    if ys.min() < 3 and top > 0 or xs.min() < 3 and left > 0 or xs.max() > w - 4 and left + w < width:
+        return None
+    area = strip.copy()
+    area[top + max(0, ys.min() - 6) : top + ys.max() + 7, left + max(0, xs.min() - 6) : left + xs.max() + 7] = True
+    out = np.where(area & known, drawing, page)
+    rest = area & ~known
+    if rest.any():
+        # At the very edge of the page there is not much to see. More than that is not made up.
+        if rest.sum() > 0.25 * area.sum():
+            return None
+        out = redraw(out, rest)
+    return out
