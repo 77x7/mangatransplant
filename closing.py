@@ -41,12 +41,15 @@ def plate_lines(shape, lines):
     return found
 
 
-def zone(shape, lines):
-    """The English closing plate with its frame. It reaches down to the edge of the page."""
+def zone(shape, lines, side=3.2, top=1.4):
+    """The English closing plate and a little around it, down to the edge of the page.
+
+    Its own frame is less than two letter heights beside the words.
+    """
     out = np.zeros(shape, bool)
     for i in plate_lines(shape, lines):
         (x, y, u, v), h = lines[i][1], lines[i][3]
-        out[max(0, round(y - 1.4 * h)) :, max(0, round(x - 3.2 * h)) : round(u + 3.2 * h)] = True
+        out[max(0, round(y - top * h)) :, max(0, round(x - side * h)) : round(u + side * h)] = True
     return out
 
 
@@ -66,6 +69,9 @@ def lettering(source, rows, near):
             n, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype("uint8"))
             a, b, w, h = stats[:, 0], stats[:, 1], stats[:, 2], stats[:, 3]
             inside = (a > 0) & (b > 0) & (a + w < part.shape[1]) & (b + h < part.shape[0])
+            # A dark shape of the drawing can stand right beside the word.
+            left = x - max(0, x - m)
+            inside &= (a + w / 2 > left) & (a + w / 2 < left + (u - x))
             inside[0] = False
             core |= (inside & (h > 0.15 * r["h"]))[labels].astype("uint8")
         # Drawn lines can touch a letter, so the middle of the line always counts.
@@ -86,6 +92,9 @@ def lettering(source, rows, near):
             size = np.bincount(labels.ravel(), minlength=n)
             ring = np.bincount(labels[band], minlength=n) == size
             ring &= np.bincount(labels[qa.grow(wide, 1)], minlength=n) > 0.15 * size
+            ys, xs = np.indices(labels.shape)
+            middle = np.bincount(labels.ravel(), xs.ravel(), n) / np.maximum(size, 1) + a
+            ring &= (middle > x) & (middle < u)
             ring[0] = False
             wide |= qa.grow(ring[labels], 2)
         out[b : v + 2 * m, a : u + 2 * m] |= wide
@@ -137,10 +146,12 @@ def open_plate(page, ref, source, rows, lines, seen=None):
     letters = lettering(source, rows, under | ends) & ~kept
     # Beside the plate English shows what belongs there. The repair which agrees with it stays.
     soft = [cv2.GaussianBlur(i.astype("f"), (0, 0), 2) for i in (page, ref)]
-    unknown = qa.grow(under, 12)
+    unknown = qa.grow(zone(page.shape, lines, 1.9, 0.9), 3)
     if seen is not None:
         unknown |= ~seen  # The English scan ends before the page does.
-    wrong = qa.grow(np.abs(soft[0] - soft[1]) > 40, 5) | unknown
+    wrong = qa.grow(np.abs(soft[0] - soft[1]) > 28, 5) | unknown
+    fine = grainy(source, letters)
+    wrong |= fine
     clean, rest = plain(source, letters)
     start = np.where(rest & ~wrong, page, clean).astype("uint8")
     # Plain ink or paper of the English page is known for certain.
@@ -153,7 +164,7 @@ def open_plate(page, ref, source, rows, lines, seen=None):
     import page_audit
 
     soft = [cv2.GaussianBlur(i.astype("f"), (0, 0), 2) for i in (drawn, ref)]
-    false = qa.grow(np.abs(soft[0] - soft[1]) > 45, 6) & beside & wrong
+    false = qa.grow(np.abs(soft[0] - soft[1]) > 32, 6) & beside & wrong & ~fine
     if false.any():
         clear = np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255)
         drawn[false] = clear[false]
@@ -188,6 +199,16 @@ def plain(source, letters):
             if free.sum() > 0.6 * band.sum() and ground[free].mean() > 0.99 and against[free].sum() < 12:
                 image[here], rest[here] = tone, False
     return image, rest
+
+
+def grainy(source, letters):
+    """Where the print around the letters is grain or dense hatching.
+
+    The English scan is too soft for it. A line of a sparse drawing it shows well.
+    """
+    free = (~letters).astype("f")
+    fine = (np.abs(source.astype("f") - cv2.medianBlur(source, 5)) > 50) * free
+    return cv2.blur(fine, (81, 81)) / np.maximum(cv2.blur(free, (81, 81)), 0.05) > 0.06
 
 
 def redraw(image, hole, pad=160):
