@@ -171,6 +171,10 @@ def open_plate(page, ref, source, rows, lines, seen=None):
         # What nobody shows has to go on from these lines.
         drawn = redraw(drawn, rest & unknown)
     page[under | letters] = drawn[under | letters]
+    # An older fill can reach a little further than the letters. The print itself is whole there.
+    print_ = cv2.GaussianBlur(source.astype("f"), (0, 0), 2)
+    whole = qa.grow(letters, 40) & ~letters & ~kept & ~unknown & (np.abs(print_ - soft[1]) < 28)
+    page[whole] = source[whole]
     return True
 
 
