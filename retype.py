@@ -549,6 +549,30 @@ def effect_labels(lines, suppressed):
     return [r for r in names if not any(stacked(r, o) for o in others)]
 
 
+def placed_names(ref, source, page, names):
+    """Which of these names the first pass put onto the page in English, and where they stand.
+
+    A word can name a second effect, which the foreign edition left out. page is the first pass.
+    Japanese strokes in the same box are not on it, so only what it changed is compared.
+    """
+    placed, where = [], np.zeros(ref.shape, bool)
+    for row in names:
+        x, y, u, v = (int(c) for c in row[1])
+        sl = np.s_[max(0, y - 4) : v + 4, max(0, x - 4) : u + 4]
+        changed = qa.grow(cv2.absdiff(page[sl], source[sl]) > 60, 3)
+        if changed.size == 0 or changed.mean() < 0.1:
+            continue
+        english, theirs, ours = (
+            cv2.GaussianBlur(i[sl].astype("f"), (0, 0), 1.5)[changed] for i in (ref, source, page))
+        if min(english.std(), ours.std()) < 15:
+            continue
+        like = lambda a, b: float(((a - a.mean()) * (b - b.mean())).mean() / max(a.std() * b.std(), 1.0))
+        if like(english, ours) > max(0.85, like(english, theirs) + 0.25):
+            placed.append(row)
+            where[sl] |= changed
+    return placed, where
+
+
 def print_without(ref, piece, ring, prints):
     """Another edition's print of a place where English shows a Japanese effect, if one drew it anew elsewhere.
 
@@ -579,6 +603,8 @@ def without_effects(ref, source, page, lines, suppressed, prints=()):
     names = effect_labels(lines, suppressed)
     gone = redrawn_effects(ref, source, page, [r[1] for r in names],
                            [r[1] for r in lines if not any(r is k for k in names)])
+    placed, where = placed_names(ref, source, page, names)
+    names = [r for r in names if not any(r is k for k in placed)]
     n, labels, stats, _ = cv2.connectedComponentsWithStats((ref < 140).astype("uint8"))
     for r in names:  # Only its letters. Lines of the drawing and dots of a screen can cross the box.
         x, y, u, v = r[1]
@@ -590,6 +616,7 @@ def without_effects(ref, source, page, lines, suppressed, prints=()):
         if small.sum() > 6:  # More than the dots of an ellipsis: that is a screen.
             letter &= ~small
         gone[sl] |= qa.grow(letter[labels[sl]], 3)
+    gone &= ~where
     same = ~removed_text(page, source)
     guide[gone & same] = source[gone & same]
     crossed = np.zeros(ref.shape, bool)
@@ -598,7 +625,7 @@ def without_effects(ref, source, page, lines, suppressed, prints=()):
         x, y, w, h = stats[k][:4]
         sl = np.s_[max(0, y - 8) : y + h + 8, max(0, x - 8) : x + w + 8]
         piece = labels[sl] == k
-        ring = qa.grow(piece, 7) & ~gone[sl]
+        ring = qa.grow(piece, 7) & ~gone[sl] & ~where[sl]
         around = ref[sl][ring].astype("f")
         flat = around.size and min((around < 60).mean(), (around > 200).mean()) < 0.05 and (
             (around < 60).mean() > 0.8 or (around > 235).mean() > 0.8)
@@ -860,7 +887,7 @@ def restore_lettering(page, ref, lines, scan, kept=None, effects=None):
         lost = min(float((np.roll(p, move, (0, 1))[ink] > g[ink] + 60).mean()) if ink.any() else 0.0
                    for move in [(a, b) for a in range(-2, 3) for b in range(-2, 3)])
         zones.append((sl, zone, h))
-        foreign = kept is not None and (cv2.absdiff(page[sl], kept[sl])[zone] > 40).mean() < 0.02
+        foreign = kept is not None and zone.any() and (cv2.absdiff(page[sl], kept[sl])[zone] > 40).mean() < 0.02
         broken.append(lost >= 0.05 and not foreign)
 
     def close(a, b):
@@ -986,11 +1013,17 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         if keep_sfx and same:
             i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
             prints = [(d[0], d[1] > 0) for d in donors(sources[i], i)] if donors is not None else []
+            tidy = lines
             art_guide, lines, blank = without_effects(ref, sources[i], original, lines, suppressed, prints)
             # English shows other strokes there, so close to an effect it cannot guide a repair.
             read = found[i] if found else ()
             effects = qa.grow(kept_effects(ref, sources[i], original), 14) & ~(
                 removed_text(original, sources[i], read, 1) & ~removed_text(original, sources[i], (), 1))
+            # Nor is there anything to repair around a name set onto print which had no words.
+            free = [r for r in effect_labels(tidy, suppressed) if not any(
+                min(r[1][2], w["x"] + w["w"]) > max(r[1][0], w["x"])
+                and min(r[1][3], w["y"] + w["h"]) > max(r[1][1], w["y"]) for w in read)]
+            effects |= qa.grow(placed_names(ref, sources[i], original, free)[1], 20)
             art_guide = np.where(effects, original, art_guide)
         page, art = rebuild_art(page, art_guide, list(sources), lines, cv2.erode(
             seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0, typesetter.series, donors)

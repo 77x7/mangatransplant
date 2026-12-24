@@ -29,13 +29,17 @@ def untouched(ours, source, box):
     return bool(here.size) and float((here > 40).mean()) < 0.02
 
 
-def kept_effect(finding, ours, source, page, english, known):
+def kept_effect(finding, ours, source, page, english, known, placed=()):
     """A sound effect which the first pass left in the foreign edition's own redraw on purpose.
 
     Dialogue nobody translated equals the foreign page just as well. So an effect is at most two
     words, and the first pass named it or it is lettered larger than dialogue.
+    placed are the boxes of such names which the first pass did letter in English.
     """
     x, y, u, v = finding["box"]
+    if finding["kind"] != "foreign text" and any(
+            min(u, c) > max(x, a) and min(v, d) > max(y, b) for a, b, c, d in placed):
+        return False
     suppressed = page.get("suppressed_labels") or []
     if finding["kind"] == "foreign text":
         text = finding["text"]
@@ -137,8 +141,10 @@ def judge_page(job):
             seen[max(0, y - 45) :, max(0, x - 70) : u + 70] = False
     # Japanese effects which the foreign edition redrew are missing on our page on purpose.
     names = retype.effect_labels(english, job["report"].get("suppressed_labels"))
+    # The same word can also be one which the first pass lettered in English. That has to be there.
+    placed, where = retype.placed_names(ref.astype("uint8"), source, base, names)
     seen &= ~retype.redrawn_effects(ref.astype("uint8"), source, ours, [b for _, b in names],
-                                    [b for _, b in english if not any(b is k for _, k in names)])
+                                    [b for _, b in english if not any(b is k for _, k in names)]) | where
     read = [(r["text"], [int(r["x"]), int(r["y"]), int(r["x"] + r["w"]), int(r["y"] + r["h"])]) for r in job["read"]]
     records = job["retype"].get("records", [])
     found = check.art(ours, ref, source, seen)
@@ -155,7 +161,8 @@ def judge_page(job):
     if closing.zone(ours.shape, rows).any():
         found += check.under_plate(ours, source, job["source_read"], rows)
     found = [f for f in found if not closing_plate(f, read, job["source_read"], height)
-             and not kept_effect(f, ours, source, job["report"], english, job["known"])]
+             and not kept_effect(f, ours, source, job["report"], english, job["known"],
+                                    [b for _, b in placed])]
     if any(f["kind"] in ("lost ink", "smudged") for f in found):
         effects = retype.kept_effects(ref.astype("uint8"), source, ours)
         found = [f for f in found if not beside_effect(f, effects)]
