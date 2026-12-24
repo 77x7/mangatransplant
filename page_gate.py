@@ -57,6 +57,18 @@ def kept_effect(finding, ours, source, page, english, known):
     return False
 
 
+def spoiled(ours, base, ref, seen, english, least=250):
+    """Where the finishing pass left the page worse than it was: washed out tone, flat grey, torn lines."""
+    free = seen.copy()
+    for text, (x, y, u, v) in english:  # Type which was set anew is compared letter by letter.
+        if check.words(text):
+            free[max(0, y - 12) : v + 12, max(0, x - 12) : u + 12] = False
+    worse = retype.harmed(ours, base, ref) & free
+    grey = retype.flat_grey(ours) & ~retype.flat_grey(base) & seen
+    tone = np.abs(ours.astype("f") - base)
+    return check.spots(worse, tone, least, "worse than before") + check.spots(grey, tone, 60, "flat grey")
+
+
 def printed(finding, ours, prints):
     """Whether another edition prints just what our page shows there, where English shows an effect."""
     if finding["kind"] not in ("lost ink", "smudged"):
@@ -126,6 +138,8 @@ def judge_page(job):
     found = check.art(ours, ref, source, seen)
     found += check.confirmed(check.text(read, [e for e in english if not plate(*e)], job["known"]), ours, ref)
     found += check.lines(ours, ref, records) + check.marks(ours, ref.astype("uint8"), records)
+    strip = qa.grow(retype.foreign_plate(ours.shape, job["source_read"]), 70)  # Taken away on purpose.
+    found += spoiled(ours, base, ref.astype("uint8"), seen & ~strip, english)
     found += check.torn(ours, ref.astype("uint8"), source, seen,
                         [b for t, b in english if check.words(t)])
     found += check.spelling(records, job["known"])

@@ -383,21 +383,40 @@ def without_residue(page, ref, original):
     return np.where(qa.grow(ink, 2) & (original > 200) | qa.grow(gap, 2) & (original < 50), original, page)
 
 
-def without_harm(page, original, guide):
-    """Take back every repair which fits English clearly worse than what the first pass had there.
+def flat_grey(image):
+    """Fill of one even grey. Print is made of ink and paper only."""
+    ones = np.ones((7, 7), "uint8")
+    low, high = cv2.erode(image, ones), cv2.dilate(image, ones)
+    return cv2.dilate(((low > 30) & (high < 225) & (high - low < 40)).astype("uint8"), ones) > 0
+
+
+def harmed(page, original, guide):
+    """Where a repair fits English clearly worse than what the first pass had there.
 
     The scan was laid onto the first pass, so even a ragged edge shows without any tolerance.
+    Shading is compared by its tone, since the scan does not show its dots.
     """
-    soft = lambda i: cv2.GaussianBlur(i.astype("f"), (0, 0), 1.2)
-    now, before = (np.abs(soft(i) - soft(guide)) for i in (page, original))
-    grey = lambda i: (cv2.erode(i, np.ones((5, 5), "uint8")) > 50) & (cv2.dilate(i, np.ones((5, 5), "uint8")) < 205)
-    smeared = grey(original) & ~grey(page)  # Soft fill follows a soft guide well, and is still wrong.
+    off = lambda image, sigma: np.abs(cv2.GaussianBlur(image.astype("f"), (0, 0), sigma)
+                                      - cv2.GaussianBlur(guide.astype("f"), (0, 0), sigma))
+    line = lambda image: cv2.blur(np.maximum(0, off(image, 1.2) - 12), (25, 25))
+    tone = lambda image: cv2.blur(off(image, 4), (15, 15))
+    changed = cv2.dilate((cv2.absdiff(page, original) > 40).astype("uint8"), np.ones((5, 5), "uint8")) > 0
+    before = flat_grey(original)
+    worse = (line(page) > 1.25 * line(original) + 1) | (tone(page) > tone(original) + 10)
+    worse |= flat_grey(page) & ~before
+    # Soft fill of the first pass follows a soft guide well, and is still wrong.
+    return worse & changed & ~(cv2.dilate(before.astype("uint8"), np.ones((9, 9), "uint8")) > 0)
+
+
+def without_harm(page, original, guide):
+    """Take back every repair which made the page worse, with the whole stroke or patch it belongs to."""
+    worse = harmed(page, original, guide)
     changed = (cv2.absdiff(page, original) > 40).astype("uint8")
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(changed, np.ones((5, 5), "uint8")))
-    count = lambda values: np.bincount(labels.ravel(), np.asarray(values, "f").ravel(), minlength=n)
-    worse = (count(np.maximum(0, now - 12)) > 1.25 * count(np.maximum(0, before - 12)) + 60) & (count(smeared) < 12)
-    worse[0] = False
-    return np.where(worse[labels], original, page)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(changed, np.ones((3, 3), "uint8")))
+    small = np.bincount(labels[worse], minlength=n) > 0.4 * stats[:, 4]
+    small[0] = False
+    back = small[labels] | qa.grow(worse, 6)
+    return np.where(back, original, page)
 
 
 def mended_marks(page, guide, others, seen, lines):
