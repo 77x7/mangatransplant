@@ -415,6 +415,9 @@ def harmed(page, original, guide):
     before = flat_grey(original)
     worse = (line(page) > 1.25 * line(original) + 1) | (tone(page) > tone(original) + 10)
     worse |= flat_grey(page) & ~before
+    # Dots which faded without coming closer to English.
+    spread = lambda image: np.sqrt(np.maximum(0, cv2.blur(image.astype("f") ** 2, (9, 9)) - cv2.blur(image.astype("f"), (9, 9)) ** 2))
+    worse |= (spread(original) > 40) & (spread(page) < 0.7 * spread(original)) & (tone(page) > tone(original) - 2)
     # Soft fill of the first pass follows a soft guide well, and is still wrong.
     return worse & changed & ~(cv2.dilate(before.astype("uint8"), np.ones((9, 9), "uint8")) > 0)
 
@@ -521,7 +524,7 @@ def kept_effects(ref, source, page):
     ones = lambda k: np.ones((k, k), "uint8")
     same = cv2.dilate((cv2.absdiff(page, source) > 40).astype("uint8"), ones(5)) == 0
     strokes = cv2.dilate(page, ones(5)).astype(int) - cv2.erode(page, ones(5)) > 120
-    plain = (cv2.dilate(ref, ones(7)) < 60) | (cv2.erode(ref, ones(7)) > 200)
+    plain = (cv2.dilate(ref, ones(7)) < 30) | (cv2.erode(ref, ones(7)) > 243)
     n, labels, stats, _ = cv2.connectedComponentsWithStats((same & strokes & plain).astype("uint8"))
     large = stats[:, 4] >= 40
     large[0] = False
