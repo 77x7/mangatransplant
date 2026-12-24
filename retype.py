@@ -367,10 +367,21 @@ def removed_text(page, source, rows=(), reach=15):
     """
     removed = cv2.dilate((cv2.absdiff(page, source) > 40).astype("uint8"), np.ones((reach, reach), "uint8")) > 0
     lines = removed.copy()
+    read = []
     for r in rows:
         x, y, u, v = (round(max(0, k)) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
         ink = source[y:v, x:u] < 128
-        if ink.any() and removed[y:v, x:u][ink].mean() > 0.5:
+        if ink.any():
+            read.append((r.get("text", "").split(), x, y, u, v, removed[y:v, x:u][ink].mean()))
+    # An effect repeated down the page can be read together with a line of dialogue beside it.
+    effects = {w[0] for w, *_, part in read if len(w) == 1 and len(w[0]) > 1 and part < 0.1}
+    for w, x, y, u, v, part in read:
+        if part > 0.5:
+            letter = (u - x) / max(1, len(" ".join(w)))
+            if len(w) > 1 and w[-1] in effects:
+                u = round(u - letter * (len(w[-1]) + 0.5))
+            elif len(w) > 1 and w[0] in effects:
+                x = round(x + letter * (len(w[0]) + 0.5))
             lines[max(0, y - 3) : v + 3, max(0, x - 3) : u + 3] = True
     return lines
 
@@ -419,21 +430,24 @@ def without_harm(page, original, guide):
     return np.where(back, original, page)
 
 
-def mended_marks(page, guide, others, seen, lines):
-    """Show small marks whole, such as the dots of an ellipsis, from the first of others which has them so."""
+def mended_marks(page, guide, source, others, seen, lines):
+    """Show small marks whole, such as the dots of an ellipsis, from the first of others which has them so.
+
+    What still is the print of source was never torn, however little the soft scan resembles it.
+    """
     import page_audit
 
-    out, changed = page.copy(), np.zeros_like(page)
+    out = page.copy()
     guide = guide.astype("uint8")
     scan = np.rint(page_audit.sharpened(guide, guide, guide < 0)).clip(0, 255).astype("uint8")
-    for f in final_check.torn(page, guide, changed + 128, seen, lines):
+    for f in final_check.torn(page, guide, source, seen, lines):
         x, y, u, v = f["box"]
         near = np.s_[max(0, y - 25) : v + 25, max(0, x - 25) : u + 25]
         spot = np.zeros(page.shape, bool)
         spot[max(0, y - 3) : v + 3, max(0, x - 3) : u + 3] = True
         for other in (*others, scan):
             tried = np.where(spot, other, out)
-            left = final_check.torn(tried[near], guide[near], changed[near] + 128)
+            left = final_check.torn(tried[near], guide[near], 255 - tried[near])
             if not any(k["box"] == [x - near[1].start, y - near[0].start, u - near[1].start, v - near[0].start] for k in left):
                 out = tried
                 break
@@ -496,6 +510,22 @@ def redrawn_effects(ref, source, page, labels=(), dialogue=()):
         gone |= free & (open_ < 0.2 * size) & (count(beside) > 0.5 * size)
         result |= qa.grow(gone[marks], 4)
     return result
+
+
+def kept_effects(ref, source, page):
+    """Where our page still is the print of the source and shows strokes which English does not have.
+
+    Those are effects of the foreign edition, left in on purpose. English is plain black or white
+    there, so that neither tone nor a letter which is missing on our page looks like one.
+    """
+    ones = lambda k: np.ones((k, k), "uint8")
+    same = cv2.dilate((cv2.absdiff(page, source) > 40).astype("uint8"), ones(5)) == 0
+    strokes = cv2.dilate(page, ones(5)).astype(int) - cv2.erode(page, ones(5)) > 120
+    plain = (cv2.dilate(ref, ones(7)) < 60) | (cv2.erode(ref, ones(7)) > 200)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((same & strokes & plain).astype("uint8"))
+    large = stats[:, 4] >= 40
+    large[0] = False
+    return same & qa.grow(large[labels], 12)
 
 
 def effect_labels(lines, suppressed):
@@ -793,12 +823,23 @@ def clear_plate(page, ref, rows, lines=(), source=None, seen=None):
     return done
 
 
-def restore_lettering(page, ref, lines, scan, kept=None):
+def with_marks(page, ref, scan, records):
+    """Bring back small marks of the drawing which stood between or inside typeset letters."""
+    out = page.copy()
+    for f in final_check.marks(page, ref, records):
+        x, y, u, v = f["box"]
+        sl = np.s_[max(0, y - 2) : v + 2, max(0, x - 2) : u + 2]
+        out[sl] = np.minimum(out[sl], scan[sl])
+    return out
+
+
+def restore_lettering(page, ref, lines, scan, kept=None, effects=None):
     """Show small lettering which the transplant broke as English prints it.
 
     Without this a line which cannot be typeset stays unreadable.
     kept is the foreign page whose own sound effects were left in on purpose. Where our page
-    still shows it, English lettering was never meant to stand.
+    still shows it, English lettering was never meant to stand. effects marks their strokes:
+    a Japanese one read together with a line of English is not part of that line.
     """
     out, zones, broken = page.copy(), [], []
     for text, (x, y, u, v), poly, h in lines:
@@ -808,6 +849,8 @@ def restore_lettering(page, ref, lines, scan, kept=None):
         zone = np.zeros((v - y, u - x), "uint8")
         cv2.fillConvexPoly(zone, np.asarray(poly, "int32"), 1)
         zone = qa.grow(zone > 0, 1)
+        if effects is not None:
+            zone &= ~effects[sl]
         p, g = (cv2.GaussianBlur(i[sl], (0, 0), 1).astype(int) for i in (page, ref))
         ink = zone & (ref[sl] < 128)
         # Best agreement over small moves, since lettering may stand a little beside the guide.
@@ -936,11 +979,16 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         seen = cv2.warpAffine(np.full(guide.shape, 255, "uint8"), warp, (width, height),
                               flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
         same = [i for i, s in enumerate(sources) if s.shape == page.shape]
-        art_guide = ref
+        art_guide, effects = ref, None
         if keep_sfx and same:
             i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
             prints = [(d[0], d[1] > 0) for d in donors(sources[i], i)] if donors is not None else []
             art_guide, lines, blank = without_effects(ref, sources[i], original, lines, suppressed, prints)
+            # English shows other strokes there, so close to an effect it cannot guide a repair.
+            read = found[i] if found else ()
+            effects = qa.grow(kept_effects(ref, sources[i], original), 14) & ~(
+                removed_text(original, sources[i], read, 1) & ~removed_text(original, sources[i], (), 1))
+            art_guide = np.where(effects, original, art_guide)
         page, art = rebuild_art(page, art_guide, list(sources), lines, cv2.erode(
             seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0, typesetter.series, donors)
         report.update(art)
@@ -951,7 +999,8 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             strip = foreign_plate(page.shape, found[i])
             page = np.where(removed_text(original, sources[i], found[i]) & ~strip, page, original)
             page = without_harm(page, original, art_guide)
-            page = mended_marks(page, art_guide, (original, sources[i]), seen, [r[1] for r in lines if final_check.words(r[0])])
+            page = np.where(effects & ~strip, original, page)
+            page = mended_marks(page, art_guide, sources[i], (original, sources[i]), seen, [r[1] for r in lines if final_check.words(r[0])])
             if strip.any() and donors is not None:
                 ys, xs = np.nonzero(strip)
                 cleaned = closing.without_strip(
@@ -973,7 +1022,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         import page_audit
         page, report["restored"] = restore_lettering(
             page, ref, lines, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"),
-            sources[max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))] if keep_sfx and same else None)
+            sources[max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))] if keep_sfx and same else None, effects)
     ref, settled = settle(ref, page, lines)
     # Only lettering which stands on the page already may be replaced.
     lines = [row[:4] for row in settled if row[4] > 0.8]
@@ -990,6 +1039,9 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             255 - ref, negative, white, np.ones(page.shape, bool), contours=[],
             reader=lambda g, l: second_reader.check(g, l, 2))]
         out = 255 - negative
+    if keep_sfx and sources and same:
+        import page_audit
+        out = with_marks(out, ref, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"), records)
     if sources and same:
         i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
         cleared = out.copy()

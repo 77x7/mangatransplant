@@ -82,6 +82,12 @@ def printed(finding, ours, prints):
                for image, valid in prints)
 
 
+def beside_effect(finding, effects):
+    """Whether a loss lies on a whole effect of the foreign edition, where English shows its own."""
+    x, y, u, v = finding["box"]
+    return finding["kind"] in ("lost ink", "smudged") and float(effects[y:v, x:u].mean()) > 0.7
+
+
 def closing_plate(finding, read, rows, height):
     """The closing plate of the foreign edition: it shows the English words now, or was cleared.
 
@@ -150,6 +156,9 @@ def judge_page(job):
         found += check.under_plate(ours, source, job["source_read"], rows)
     found = [f for f in found if not closing_plate(f, read, job["source_read"], height)
              and not kept_effect(f, ours, source, job["report"], english, job["known"])]
+    if any(f["kind"] in ("lost ink", "smudged") for f in found):
+        effects = retype.kept_effects(ref.astype("uint8"), source, ours)
+        found = [f for f in found if not beside_effect(f, effects)]
     if job["donors"] and any(f["kind"] in ("lost ink", "smudged") for f in found):
         prints = [(d[0], d[1] > 0) for d in transplant.Donors(job["donors"]).for_page(source, job["report"]["source"])]
         found = [f for f in found if not printed(f, ours, prints)]
