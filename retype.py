@@ -863,6 +863,54 @@ def with_marks(page, ref, scan, records):
     return out
 
 
+def letter_tips(page, before, records):
+    """Ends of old letters which a new, narrower one left standing on plain paper, as (slice, mask, text).
+
+    The ink is still that of before, but cut off from the letter it belonged to.
+    """
+    tips, known = [], set()
+    n, was, stats, _ = cv2.connectedComponentsWithStats((before < 200).astype("uint8"))
+    for r in records:
+        if not r.get("accepted") or r.get("white"):
+            continue
+        x, y, u, v = (int(c) for c in r["box"])
+        m = (v - y) // 2
+        sl = np.s_[max(0, y - m) : v + m, max(0, x - m) : u + m]
+        new, old, owner = page[sl], before[sl], was[sl]
+        kept = cv2.absdiff(new, old) < 9
+        count, labels, sizes, _ = cv2.connectedComponentsWithStats((new < 200).astype("uint8"))
+        for k in range(1, count):
+            piece = labels == k
+            if sizes[k, 4] > 30 or new[piece].min() > 170 or not kept[piece].all():
+                continue
+            c = int(np.bincount(owner[piece]).argmax())
+            left, top, wide, high, size = stats[c]
+            inside = min(u, left + wide) - max(x, left) > 0.7 * wide and min(v, top + high) - max(y, top) > 0.7 * high
+            if c == 0 or size < 4 * sizes[k, 4] or high > 1.3 * (v - y) or not inside:
+                continue
+            whole = owner == c
+            if not (whole & qa.grow(piece, 2) & (new > old.astype(int) + 20)).any():
+                continue  # Nothing was taken away beside it.
+            around = qa.grow(piece, 8) & ~qa.grow(piece, 1)
+            drawing = around & (new < 235) & kept & ~whole
+            if drawing.sum() > 0.02 * around.sum() or (new[around] > 235).mean() < 0.5:
+                continue
+            place = (int(sizes[k, 0]) + sl[1].start, int(sizes[k, 1]) + sl[0].start)
+            if place not in known:
+                known.add(place)
+                tips.append((sl, qa.grow(piece, 1) & whole | piece, r["text"]))
+                # Its soft edge goes with it, but no pixel of the new letters.
+                tips[-1][1][:] |= qa.grow(piece, 1) & kept & (new > 200)
+    return tips
+
+
+def without_tips(page, before, records):
+    out = page.copy()
+    for sl, piece, _ in letter_tips(page, before, records):
+        out[sl][piece & (cv2.absdiff(page[sl], before[sl]) < 9)] = 255
+    return out
+
+
 def restore_lettering(page, ref, lines, scan, kept=None, effects=None):
     """Show small lettering which the transplant broke as English prints it.
 
@@ -1078,6 +1126,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     if keep_sfx and sources and same:
         import page_audit
         out = with_marks(out, ref, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"), records)
+        out = without_tips(out, before, records)
     if sources and same:
         i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
         cleared = out.copy()

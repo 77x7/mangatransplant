@@ -155,6 +155,11 @@ def judge_page(job):
     found += check.torn(ours, ref.astype("uint8"), source, seen,
                         [b for t, b in english if check.words(t)])
     found += check.spelling(records, job["known"])
+    for sl, piece, text in retype.letter_tips(ours, base, records):
+        ys, xs = np.nonzero(piece)
+        x, y = int(xs.min()) + sl[1].start, int(ys.min()) + sl[0].start
+        found.append(dict(kind="letter tip", box=[x, y, x + int(np.ptp(xs)) + 1, y + int(np.ptp(ys)) + 1],
+                          text=text, strength=int(piece.sum())))
     if job["retype"].get("skipped"):
         found += whole("page left out", job["retype"]["skipped"])
     rows = [(t, b, None, b[3] - b[1] - 8) for t, b in english]
