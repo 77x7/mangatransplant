@@ -44,7 +44,10 @@ def kept_effect(finding, ours, source, page, english, known):
         near = [r["text"] for r in page.get("retained_effects") or []
                 if min(u, r["x"] + r["w"]) > max(x, r["x"]) and min(v, r["y"] + r["h"]) > max(y, r["y"])]
         size = np.median([b[3] - b[1] for _, b in english]) if english else 0
-        return check.named(text, suppressed + near) or (
+        # Read once more, the same strokes can give another word. Their place says it is that effect.
+        covered = any((min(u, r["x"] + r["w"]) - max(x, r["x"])) * (min(v, r["y"] + r["h"]) - max(y, r["y"]))
+                      > 0.6 * r["w"] * r["h"] for r in page.get("retained_effects") or [] if r["text"] in near)
+        return covered or check.named(text, suppressed + near) or (
             size and v - y > 1.5 * size and not any(w in known for w in check.words(text)))
     if finding["kind"] == "missing text":
         return len(set(check.words(finding["text"]))) <= 2 and check.named(finding["text"], suppressed)
@@ -52,6 +55,19 @@ def kept_effect(finding, ours, source, page, english, known):
         return any(len(set(check.words(t))) <= 2 and check.named(t, suppressed) and x >= a - 4 and y >= b - 4
                    and u <= c + 4 and v <= d + 4 for t, (a, b, c, d) in english)
     return False
+
+
+def printed(finding, ours, prints):
+    """Whether another edition prints just what our page shows there, where English shows an effect."""
+    if finding["kind"] not in ("lost ink", "smudged"):
+        return False
+    import page_audit
+
+    x, y, u, v = finding["box"]
+    sl = np.s_[max(0, y - 12) : v + 12, max(0, x - 12) : u + 12]
+    here = np.s_[y - sl[0].start : v - sl[0].start, x - sl[1].start : u - sl[1].start]
+    return any(valid[sl].all() and np.percentile(np.abs(page_audit.excess(ours[sl], image[sl]))[here], 99) < 30
+               for image, valid in prints)
 
 
 def closing_plate(finding, read, rows, height):
@@ -110,6 +126,8 @@ def judge_page(job):
     found = check.art(ours, ref, source, seen)
     found += check.confirmed(check.text(read, [e for e in english if not plate(*e)], job["known"]), ours, ref)
     found += check.lines(ours, ref, records) + check.marks(ours, ref.astype("uint8"), records)
+    found += check.torn(ours, ref.astype("uint8"), source, seen,
+                        [b for t, b in english if check.words(t)])
     found += check.spelling(records, job["known"])
     if job["retype"].get("skipped"):
         found += whole("page left out", job["retype"]["skipped"])
@@ -118,10 +136,13 @@ def judge_page(job):
         found += check.under_plate(ours, source, job["source_read"], rows)
     found = [f for f in found if not closing_plate(f, read, job["source_read"], height)
              and not kept_effect(f, ours, source, job["report"], english, job["known"])]
+    if job["donors"] and any(f["kind"] in ("lost ink", "smudged") for f in found):
+        prints = [(d[0], d[1] > 0) for d in transplant.Donors(job["donors"]).for_page(source, job["report"]["source"])]
+        found = [f for f in found if not printed(f, ours, prints)]
     return [dict(f, page=k + 1) for f in found]
 
 
-def judge(english, source, base, finished, workers=3):
+def judge(english, source, base, finished, workers=3, donors=()):
     """Every finding of a chapter. base is the folder of the first pass, with verification.json."""
     pages = lambda d: sorted(p for p in Path(d).iterdir() if p.suffix.lower() in transplant.IMG_EXT)
     english, source, base, finished = pages(english), pages(source), Path(base), Path(finished)
@@ -144,7 +165,8 @@ def judge(english, source, base, finished, workers=3):
         src = source[p["source"]]
         jobs.append(dict(page=k, english=[(english[i], words.get(english[i], [])) for i in p["english"]],
                          files=dict(ours=ours[k], base=base / ours[k].name, source=src), read=mine.get(ours[k], []),
-                         source_read=foreign.get(src, []), report=p, retype=typeset[k + 1], known=known))
+                         source_read=foreign.get(src, []), report=p, retype=typeset[k + 1], known=known,
+                         donors=[str(d) for d in donors]))
     with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
         return [f for page in pool.map(judge_page, jobs) for f in page]
 
@@ -175,8 +197,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     for name in ("english", "source", "base", "finished", "output"):
         ap.add_argument(name, type=Path)
+    ap.add_argument("--donor", type=Path, action="append", default=[], help="another edition of the chapter")
     a = ap.parse_args(argv)
-    found = judge(a.english, a.source, a.base, a.finished)
+    found = judge(a.english, a.source, a.base, a.finished, donors=a.donor)
     a.output.write_text(json.dumps(found, indent=1, ensure_ascii=False))
     held = [f for f in found if check.blocking(f)]
     for f in found:

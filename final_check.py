@@ -130,6 +130,41 @@ def marks(ours, ref, records):
     return found
 
 
+def torn(ours, ref, source, seen=None, lines=()):
+    """Small marks on paper, such as the dots of an ellipsis, which we show broken or not at all.
+
+    lines are boxes of typeset text. Its dots are compared elsewhere.
+    """
+    ink = ours < 140
+    changed = cv2.dilate((cv2.absdiff(ours, source) > 40).astype("uint8"), np.ones((9, 9), "uint8")) > 0
+    n, labels, stats, middle = cv2.connectedComponentsWithStats((ref < 130).astype("uint8"))
+    size = stats[:, 4]
+    small = np.flatnonzero((size >= 12) & (size < 200) & (np.maximum(stats[:, 2], stats[:, 3]) < 20))
+    found = []
+    for k in small:
+        x, y, w, h, area = (int(i) for i in stats[k])
+        if area < 0.6 * w * h or max(w, h) > 1.6 * min(w, h) or x < 9 or y < 9:
+            continue
+        sl = np.s_[y - 7 : y + h + 7, x - 7 : x + w + 7]
+        dot = labels[sl] == k
+        around = qa.grow(dot, 6) & ~qa.grow(dot, 3)
+        if (ref[sl][dot].min() > 50 or ref[sl][around].mean() < 215 or not changed[sl][dot].any()
+                or seen is not None and not seen[sl][dot].all()):
+            continue
+        if (np.abs(middle[small] - middle[k]).max(1) < 45).sum() > 9:  # Dots of a screen have many neighbours.
+            continue
+        if any(a - 2 <= x and x + w <= c + 2 and b - 2 <= y and y + h <= d + 2 for a, b, c, d in lines):
+            continue
+        ys, xs = np.nonzero(dot)
+        ys, xs = ys + sl[0].start, xs + sl[1].start
+        # The scan can lie a little beside the print.
+        shown = max(float(ink[np.minimum(ys + a, len(ink) - 1), np.minimum(xs + b, ink.shape[1] - 1)].mean())
+                    for a in range(-2, 3) for b in range(-2, 3))
+        if shown < 0.75:
+            found.append(dict(kind="torn mark", box=[x, y, x + w, y + h], area=area, strength=round(100 * (1 - shown), 1)))
+    return found
+
+
 def blocking(finding):
     """Faint disagreements and unknown words are only noted. Anything else holds the chapter."""
     return not (finding["kind"] == "unknown word"

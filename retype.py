@@ -383,6 +383,44 @@ def without_residue(page, ref, original):
     return np.where(qa.grow(ink, 2) & (original > 200) | qa.grow(gap, 2) & (original < 50), original, page)
 
 
+def without_harm(page, original, guide):
+    """Take back every repair which fits English clearly worse than what the first pass had there.
+
+    The scan was laid onto the first pass, so even a ragged edge shows without any tolerance.
+    """
+    soft = lambda i: cv2.GaussianBlur(i.astype("f"), (0, 0), 1.2)
+    now, before = (np.abs(soft(i) - soft(guide)) for i in (page, original))
+    grey = lambda i: (cv2.erode(i, np.ones((5, 5), "uint8")) > 50) & (cv2.dilate(i, np.ones((5, 5), "uint8")) < 205)
+    smeared = grey(original) & ~grey(page)  # Soft fill follows a soft guide well, and is still wrong.
+    changed = (cv2.absdiff(page, original) > 40).astype("uint8")
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(changed, np.ones((5, 5), "uint8")))
+    count = lambda values: np.bincount(labels.ravel(), np.asarray(values, "f").ravel(), minlength=n)
+    worse = (count(np.maximum(0, now - 12)) > 1.25 * count(np.maximum(0, before - 12)) + 60) & (count(smeared) < 12)
+    worse[0] = False
+    return np.where(worse[labels], original, page)
+
+
+def mended_marks(page, guide, others, seen, lines):
+    """Show small marks whole, such as the dots of an ellipsis, from the first of others which has them so."""
+    import page_audit
+
+    out, changed = page.copy(), np.zeros_like(page)
+    guide = guide.astype("uint8")
+    scan = np.rint(page_audit.sharpened(guide, guide, guide < 0)).clip(0, 255).astype("uint8")
+    for f in final_check.torn(page, guide, changed + 128, seen, lines):
+        x, y, u, v = f["box"]
+        near = np.s_[max(0, y - 25) : v + 25, max(0, x - 25) : u + 25]
+        spot = np.zeros(page.shape, bool)
+        spot[max(0, y - 3) : v + 3, max(0, x - 3) : u + 3] = True
+        for other in (*others, scan):
+            tried = np.where(spot, other, out)
+            left = final_check.torn(tried[near], guide[near], changed[near] + 128)
+            if not any(k["box"] == [x - near[1].start, y - near[0].start, u - near[1].start, v - near[0].start] for k in left):
+                out = tried
+                break
+    return out
+
+
 def redrawn_effects(ref, source, page, labels=(), dialogue=()):
     """Japanese effects which English shows and the foreign edition replaced by its own drawing.
 
@@ -420,7 +458,9 @@ def redrawn_effects(ref, source, page, labels=(), dialogue=()):
         seen = open_ > np.maximum(0.05 * size, 30)
         gone = strokes & seen & (count(~removed & (s > 200)) > 0.8 * open_)
         near = named | (qa.grow(gone[labels_], 40) if gone.any() else False)
-        gone |= strokes & ~seen & (count(near) > 0.5 * size)
+        # What both editions print at the same place is the drawing, whatever was removed around it.
+        shared = count(cv2.dilate((s < 110).astype("uint8"), np.ones((3, 3), "uint8")) > 0) > 0.8 * size
+        gone |= strokes & ~seen & ~shared & (count(near) > 0.5 * size)
         if gone.any():
             result |= qa.grow(gone[labels_], 6)
     # On black the strokes are thin and fuzzy at this size. The drawing shows there in both
@@ -457,8 +497,32 @@ def effect_labels(lines, suppressed):
     return [r for r in names if not any(stacked(r, o) for o in others)]
 
 
-def without_effects(ref, source, page, lines, suppressed):
-    """The English guide without lettering which this chapter shows in the foreign edition's redraw."""
+def print_without(ref, piece, ring, prints):
+    """Another edition's print of a place where English shows a Japanese effect, if one drew it anew elsewhere.
+
+    It has to show the drawing around the place, and not the strokes of the effect.
+    """
+    best = None
+    wide = cv2.dilate(piece.astype("uint8"), np.ones((3, 3), "uint8")) > 0
+    for image, valid in prints:
+        if not valid[wide].all() or not ring.any():
+            continue
+        off = np.abs(cv2.GaussianBlur(image.astype("f"), (0, 0), 2) - cv2.GaussianBlur(ref.astype("f"), (0, 0), 2))
+        dark, light = piece & (ref < 90), piece & (ref > 200)
+        ink = dark if (ref[ring] > 128).mean() > 0.5 else light
+        if ink.any() and (np.abs(image[ink].astype("f") - ref[ink]) > 90).mean() < 0.7:
+            continue  # It shows the effect as well.
+        error = float(np.percentile(off[ring], 90))
+        if error < 40 and (best is None or error < best[0]):
+            best = error, image
+    return None if best is None else best[1]
+
+
+def without_effects(ref, source, page, lines, suppressed, prints=()):
+    """The English guide without lettering which this chapter shows in the foreign edition's redraw.
+
+    prints are the other editions laid onto the page, as pairs of an image and where it is valid.
+    """
     guide = ref.copy()
     names = effect_labels(lines, suppressed)
     gone = redrawn_effects(ref, source, page, [r[1] for r in names],
@@ -490,7 +554,11 @@ def without_effects(ref, source, page, lines, suppressed):
             dark, light = (around < 60).mean() > 0.7, (around > 200).mean() > 0.7 and (around > 235).mean() > 0.5
             guide[sl][piece] = 0 if dark else 255 if light else round(float(around.mean()))
             if not flat and (dark or light):  # Lines of the drawing ran on under it.
-                crossed[sl] |= piece
+                shown = print_without(ref[sl], piece, ring, [(i[sl], v[sl]) for i, v in prints])
+                if shown is None:
+                    crossed[sl] |= piece
+                else:
+                    guide[sl][piece] = shown[piece]
         if not flat:  # Screentone is rebuilt from print, never painted over.
             gone[sl][piece] = False
     if crossed.any():
@@ -852,7 +920,8 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         art_guide = ref
         if keep_sfx and same:
             i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
-            art_guide, lines, blank = without_effects(ref, sources[i], original, lines, suppressed)
+            prints = [(d[0], d[1] > 0) for d in donors(sources[i], i)] if donors is not None else []
+            art_guide, lines, blank = without_effects(ref, sources[i], original, lines, suppressed, prints)
         page, art = rebuild_art(page, art_guide, list(sources), lines, cv2.erode(
             seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0, typesetter.series, donors)
         report.update(art)
@@ -862,11 +931,13 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             page = without_residue(page, art_guide, original)
             strip = foreign_plate(page.shape, found[i])
             page = np.where(removed_text(original, sources[i], found[i]) & ~strip, page, original)
+            page = without_harm(page, original, art_guide)
+            page = mended_marks(page, art_guide, (original, sources[i]), seen, [r[1] for r in lines if final_check.words(r[0])])
             if strip.any() and donors is not None:
                 ys, xs = np.nonzero(strip)
                 cleaned = closing.without_strip(
                     page, sources[i], (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1),
-                    [(d[0], d[1] > 0) for d in donors(sources[i], i)],
+                    prints,
                     english_drawing(ref, warp, guide.shape[::-1], lines))
                 report["strip"] = "kept" if cleaned is None else "removed"
                 page = page if cleaned is None else cleaned
