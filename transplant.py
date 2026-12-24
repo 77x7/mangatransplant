@@ -10,6 +10,7 @@ import hashlib
 from itertools import groupby
 import json
 import os
+import pickle
 import re
 import shutil
 import subprocess
@@ -8750,6 +8751,32 @@ def write_page(path, image):
         raise OSError(f"cannot write {path}")
 
 
+class PageStates:
+    """Finished pages of an interrupted run, with all which the closing checks need of them.
+
+    The PNG is part of the state: the closing repairs change the file in the output folder.
+    """
+
+    def __init__(self, folder, stamp):
+        self.folder, self.stamp = Path(folder), stamp
+        self.folder.mkdir(exist_ok=True)
+
+    def path(self, k):
+        return self.folder / f"{k:03d}.pkl"
+
+    def load(self, k):
+        try:
+            stamp, state = pickle.loads(self.path(k).read_bytes())
+        except (OSError, EOFError, ValueError, pickle.UnpicklingError):
+            return None
+        return state if stamp == self.stamp else None
+
+    def save(self, k, state):
+        part = self.path(k).with_suffix(".part")
+        part.write_bytes(pickle.dumps((self.stamp, state)))
+        os.replace(part, self.path(k))
+
+
 def copy_english(path, dest, decoded=None):
     if path.suffix.lower() == ".png":
         shutil.copyfile(path, dest)
@@ -9109,6 +9136,9 @@ def main(argv=None):
                          f"Recommended: anime6b. One of {', '.join(MODELS)}, or a spandrel "
                          f".pth/.safetensors path; weights download to {MODEL_DIR} on first use. "
                          f"Needs spandrel (+ torch for a GPU)")
+    ap.add_argument("--resume", action="store_true",
+                    help="keep the state of each finished page in the output folder and continue there. "
+                         "The caller must use a new folder for other inputs, options or code")
     a = ap.parse_args(argv)
     if a.strict_chapter:
         a.verify = True
@@ -9310,6 +9340,11 @@ def main(argv=None):
     # OpenCV both release the GIL), so a chapter takes about as long as its upscaling alone.
     sr_pages = {}
     sr_stats = {"time": 0.0, "peak": 0}
+    # Found here already: a finished page needs no upscaling.
+    states = PageStates(out / "state", [str(p) for p in (*en_pages, *th_pages)]) if a.resume else None
+    kept = {k: state for k in prep if (state := states.load(k)) is not None} if states else {}
+    if kept:
+        print(f"resumed {len(kept)} finished page(s)")
     if sr:
         from concurrent.futures import ThreadPoolExecutor
 
@@ -9322,7 +9357,7 @@ def main(argv=None):
             return cv2.resize(up, None, fx=shrink, fy=shrink, interpolation=cv2.INTER_AREA)
 
         sr_pool = ThreadPoolExecutor(max_workers=1)
-        for k in sorted(prep):
+        for k in sorted(set(prep) - set(kept)):
             for i, en, Wf, Ws, S, asc in prep[k]:
                 if i not in sr_pages:
                     sr_pages[i] = sr_pool.submit(upscale_one, i, en, S)
@@ -9355,6 +9390,37 @@ def main(argv=None):
     if src_lines is not None:
         print(f"lens source lines: {sum(len(v) for v in src_found.values())} on {len(src_found)} page(s)")
     clip_num = clip_den = 0
+    # Pages made without all reading results must not outlive this run.
+    if states and not (words and words_complete and len(src_found) == len(prep)):
+        states = None
+    page_values = dict(results=results, proofs=proofs, vision_data=vision_data, badges=badges,
+                       footer_masks=footer_masks, footer_effects=footer_effects, sfx_heights=sfx_heights,
+                       effect_lines=effect_lines, effect_probes=effect_probes, suppressed=suppressed,
+                       end_fill=end_fill)
+    page_sets = dict(badge_conflicts=badge_conflicts, unresolved_end=unresolved_end)
+
+    def page_state(k):
+        """The page from the last run, or a new one which the next run can take over."""
+        state = kept.pop(k, None)
+        if state is None:
+            counts = page_job(k)
+            if states:
+                # One dump keeps lists shared which several of these hold.
+                states.save(k, dict(counts=counts, png=(out / f"{k:03d}.png").read_bytes(),
+                                    sharp=donors.sharp if donors else None,
+                                    values={n: d[k] for n, d in page_values.items() if k in d},
+                                    sets=[n for n, d in page_sets.items() if k in d]))
+            return counts
+        for n, value in state["values"].items():
+            page_values[n][k] = value
+        for n in state["sets"]:
+            page_sets[n].add(k)
+        if donors:
+            donors.sharp[:] = state["sharp"]
+        (out / f"{k:03d}.png").write_bytes(state["png"])
+        prep[k] = [(i, None, None, None, None, None) for i, *_ in prep[k]]
+        del source_images[k]
+        return state["counts"]
 
     def page_job(k):
         """One source page composited and written; returns its clip counts."""
@@ -9372,7 +9438,6 @@ def main(argv=None):
             en_sr = sr_pages.pop(i).result() if sr else None
             items.append((en, en_sr, Wf, Ws, S, cv2.LUT(asc, page_lut)))
         if os.environ.get("MT_DUMP"):  # dev: save one page's compositing inputs
-            import pickle
             with open(Path(os.environ["MT_DUMP"]) / f"page_{k:03d}.pkl", "wb") as fh:
                 pickle.dump((th_l, items, [words[i] for i, *_ in prep[k]] if words else None,
                              regular, source_pages[k].name, src_found.get(source_pages[k], []),
@@ -9722,9 +9787,9 @@ def main(argv=None):
     # pages side by side (OpenCV, numpy and torch release the GIL); the first two alone, as
     # they measure each donor edition's sharpness that decides which later pages align
     order = list(prep)
-    counts = [page_job(k) for k in order[:2]]
+    counts = [page_state(k) for k in order[:2]]
     with ThreadPoolExecutor(max_workers=PAGE_WORKERS) as ex:
-        counts += list(ex.map(page_job, order[2:]))
+        counts += list(ex.map(page_state, order[2:]))
     clip_num, clip_den = sum(c for c, _ in counts), sum(d for _, d in counts)
 
     clip = 100.0 * clip_num / clip_den if clip_den else 0.0
