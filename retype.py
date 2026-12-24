@@ -1156,24 +1156,27 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     return result, report
 
 
-def share_pages(argv, workers, out):
-    """Finish the pages in several processes. Each takes the next page nobody has begun."""
-    import subprocess
+def share_pages(work, workers, out):
+    """Run work(claims) in several processes, which take the next page nobody has begun.
+
+    They are split off after everything is loaded, so that they share it.
+    """
+    import multiprocessing
     import tempfile
 
-    # Freed page buffers go back to the system, or each process grows with every page.
-    env = dict(os.environ, MALLOC_ARENA_MAX="2", MALLOC_TRIM_THRESHOLD_="0", MALLOC_MMAP_THRESHOLD_="131072")
+    cv2.setNumThreads(1)  # Threads would not outlive the split, and cost more than they give on lines of text.
+    context = multiprocessing.get_context("fork")
     with tempfile.TemporaryDirectory(prefix="claims-", dir=out) as claims:
-        running = [subprocess.Popen([sys.executable, "-u", os.path.abspath(__file__), *argv, "--claims", claims], env=env)
-                   for _ in range(workers)]
+        running = [context.Process(target=work, args=(claims,)) for _ in range(workers)]
         try:
-            # One which was stopped leaves its page undone. The call after this one makes it up.
-            return [p.wait() for p in running]
+            for p in running:
+                p.start()
+            for p in running:
+                p.join()
         finally:
             for p in running:
-                if p.poll() is None:
+                if p.is_alive():
                     p.kill()
-                    p.wait()
 
 
 def claimed(claims, number):
@@ -1201,21 +1204,13 @@ def main(argv=None):
     ap.add_argument("--font-inventory", required=True)
     ap.add_argument("--pages", type=int, nargs="*", help="only these page numbers, from 1")
     ap.add_argument("--resume", action="store_true", help="continue an interrupted run in the same folder")
-    ap.add_argument("--workers", type=int, default=1, help="pages done at once, with --resume (about 2 GB of memory each)")
-    ap.add_argument("--claims", help=argparse.SUPPRESS)
+    ap.add_argument("--workers", type=int, default=1, help="pages done at once, with --resume (about 1.5 GB of memory each)")
     a = ap.parse_args(argv)
     if a.workers > 1 and not a.resume:
         ap.error("--workers needs --resume")
 
     out = Path(a.output)
     out.mkdir(parents=True, exist_ok=a.resume)
-    if a.workers > 1 and not a.claims:
-        share_pages(sys.argv[1:] if argv is None else argv, a.workers, out)
-        done = [out / f"{i:03}.json" for i in range(len(load(a.chapter))) if not a.pages or i + 1 in a.pages]
-        if all(f.exists() for f in done):
-            (out / "retype.json").write_text(json.dumps(
-                [json.loads(f.read_text()) for f in done], indent=1, ensure_ascii=False))
-            return
     import vector_type
 
     folder = Path(a.english)
@@ -1234,37 +1229,43 @@ def main(argv=None):
         sources = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in files]
         read = transplant.EnglishWords(files, scale=1).result() or {}
         rows = [read.get(p, []) for p in files]
-    reports, effects = [], {}
+    effects = {}
     first_pass = Path(a.chapter) / "verification.json"
     if a.keep_sfx and first_pass.is_file():
         effects = {p["first_output"]: p.get("suppressed_labels") or []
                    for p in json.loads(first_pass.read_text())["pages"]}
-    for number, (name, data) in enumerate(load(a.chapter), 1):
-        if a.pages and number not in a.pages:
-            continue
-        done = out / f"{number - 1:03}.json"
-        if a.resume and done.exists():
-            reports.append(json.loads(done.read_text()))
-            continue
-        if a.claims and not claimed(a.claims, number):
-            continue
-        image, report = retype_page(typesetter, data, english, words, sources, rows, donors, a.keep_sfx,
-                                    effects.get(number - 1, ()))
-        target = out / f"{number - 1:03}{'.png' if image is not None else Path(name).suffix}"
-        if image is None:
-            # Not one byte of an unchanged page may differ.
-            target.write_bytes(data)
-        elif not cv2.imwrite(str(target), image):
-            sys.exit(f"could not write {target}")
-        reports.append(dict(report, page=number, source=name, retyped=image is not None))
-        if a.resume:
-            part = done.with_suffix(".part")  # A stopped process must not leave half a report.
-            part.write_text(json.dumps(reports[-1], ensure_ascii=False))
-            os.replace(part, done)
-        print(f"page {number}: {report.get('typeset', 0)}/{report.get('lines', 0)}",
-              report.get("skipped", ""), "rebuilt", report.get("rebuilt", 0), flush=True)
-    if a.claims:
-        return
+    pages = [(n, *page) for n, page in enumerate(load(a.chapter), 1) if not a.pages or n in a.pages]
+
+    def work(claims=None):
+        """The reports of all pages. With claims, only do pages which no other process does."""
+        reports = []
+        for number, name, data in pages:
+            done = out / f"{number - 1:03}.json"
+            if a.resume and done.exists():
+                reports.append(json.loads(done.read_text()))
+                continue
+            if claims and not claimed(claims, number):
+                continue
+            image, report = retype_page(typesetter, data, english, words, sources, rows, donors, a.keep_sfx,
+                                        effects.get(number - 1, ()))
+            target = out / f"{number - 1:03}{'.png' if image is not None else Path(name).suffix}"
+            if image is None:
+                # Not one byte of an unchanged page may differ.
+                target.write_bytes(data)
+            elif not cv2.imwrite(str(target), image):
+                sys.exit(f"could not write {target}")
+            reports.append(dict(report, page=number, source=name, retyped=image is not None))
+            if a.resume:
+                part = done.with_suffix(".part")  # A stopped process must not leave half a report.
+                part.write_text(json.dumps(reports[-1], ensure_ascii=False))
+                os.replace(part, done)
+            print(f"page {number}: {report.get('typeset', 0)}/{report.get('lines', 0)}",
+                  report.get("skipped", ""), "rebuilt", report.get("rebuilt", 0), flush=True)
+        return reports
+
+    if a.workers > 1:
+        share_pages(work, a.workers, out)
+    reports = work()  # What a stopped worker left undone is made up here.
     (out / "retype.json").write_text(json.dumps(reports, indent=1, ensure_ascii=False))
 
 
