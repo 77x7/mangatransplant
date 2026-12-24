@@ -1543,6 +1543,7 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
         rival = next((s for s, f, _ in ranked if f.family != fonts.family), 0)
         if best - rival < 0.008:
             continue
+        decided = fonts, face  # The loops below use other fonts for one line each.
         for item, guide, box, target, slope in prepared:
             if taken(item):
                 continue
@@ -1557,9 +1558,9 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
             fits, rigid = [], {}
             # Emphasis changes per line. With the family known, each line may
             # still choose between its weights and slants.
-            styles = [(fonts, face)]
+            styles = [decided]
             if family:
-                styles += [i for i in options if i != (fonts, face)]
+                styles += [i for i in options if i != decided]
             offered = item["readings"][:3]
             for reading in offered + [shorter for r in offered[:1] for shorter in without_stroke(r)]:
                 if reading not in offered and max((f[0] for f in fits), default=0) >= 0.96:
