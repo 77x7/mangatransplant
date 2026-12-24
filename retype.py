@@ -491,12 +491,12 @@ def clear_drawn_caption(page, ref, source, marks, lines):
     return done
 
 
-def clear_plate(page, ref, rows, lines=(), source=None):
+def clear_plate(page, ref, rows, lines=(), source=None, seen=None):
     """Remove the source edition's closing caption. English has bare paper or its own plate there.
 
     A last drawing or balloon can stand beside the caption. English shows it too, so it stays.
     """
-    if closing.open_plate(page, ref, source, rows, lines):
+    if closing.open_plate(page, ref, source, rows, lines, seen):
         return 1
     done = 0
     height, width = page.shape
@@ -692,7 +692,8 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         same = [i for i, s in enumerate(sources) if s.shape == page.shape]
         if same and found:
             i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
-            report["plate"] = clear_plate(page, ref, found[i], lines, sources[i])
+            report["plate"] = clear_plate(page, ref, found[i], lines, sources[i], cv2.erode(
+                seen.astype("uint8"), np.ones((9, 9), "uint8"), borderValue=1) > 0)
             if report["plate"]:
                 gone = closing.plate_lines(page.shape, lines)
                 lines = [r for i, r in enumerate(lines)

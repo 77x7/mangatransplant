@@ -74,7 +74,7 @@ def lettering(source, rows, near):
             [m + round(0.1 * r["h"]) : -m - round(0.1 * r["h"]), m : -m])
         k = max(3, round(0.35 * r["h"]))
         whole = cv2.morphologyEx(core, cv2.MORPH_CLOSE, np.ones((k, k), "uint8"))
-        hole = qa.grow(whole > 0, max(4, round(0.16 * r["h"])))
+        hole = qa.grow(whole > 0, max(5, round(0.25 * r["h"])))
         # A wider keyline leaves a thin ring around that.
         a, b = max(0, x - 2 * m), max(0, y - 2 * m)
         wide = np.zeros(source[b : v + 2 * m, a : u + 2 * m].shape, bool)
@@ -115,7 +115,7 @@ def own_plate(source, rows):
     return False
 
 
-def open_plate(page, ref, source, rows, lines):
+def open_plate(page, ref, source, rows, lines, seen=None):
     """Show the drawing under the English closing plate. Returns whether that was possible."""
     import transplant
 
@@ -137,15 +137,28 @@ def open_plate(page, ref, source, rows, lines):
     letters = lettering(source, rows, under | ends) & ~kept
     # Beside the plate English shows what belongs there. The repair which agrees with it stays.
     soft = [cv2.GaussianBlur(i.astype("f"), (0, 0), 2) for i in (page, ref)]
-    wrong = qa.grow(np.abs(soft[0] - soft[1]) > 40, 5) | qa.grow(under, 12)
+    unknown = qa.grow(under, 12)
+    if seen is not None:
+        unknown |= ~seen  # The English scan ends before the page does.
+    wrong = qa.grow(np.abs(soft[0] - soft[1]) > 40, 5) | unknown
     clean, rest = plain(source, letters)
     start = np.where(rest & ~wrong, page, clean).astype("uint8")
     # Plain ink or paper of the English page is known for certain.
-    beside, nine = rest & ~qa.grow(under, 12), np.ones((9, 9), "uint8")
+    beside, nine = rest & ~unknown, np.ones((9, 9), "uint8")
     for tone, flat in ((0, cv2.dilate(ref, nine) < 12), (255, cv2.erode(ref, nine) > 246)):
         start[beside & flat] = tone
         wrong &= ~(beside & flat)
     drawn = redraw(start, rest & wrong)
+    # A line which the model led elsewhere is taken from the English page itself.
+    import page_audit
+
+    soft = [cv2.GaussianBlur(i.astype("f"), (0, 0), 2) for i in (drawn, ref)]
+    false = qa.grow(np.abs(soft[0] - soft[1]) > 45, 6) & beside & wrong
+    if false.any():
+        clear = np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255)
+        drawn[false] = clear[false]
+        # What nobody shows has to go on from these lines.
+        drawn = redraw(drawn, rest & unknown)
     page[under | letters] = drawn[under | letters]
     return True
 
@@ -170,7 +183,9 @@ def plain(source, letters):
             # A balloon or a black shape close by is not the ground. A thin line can go on under them.
             other = cv2.morphologyEx((~ground & ~letters).astype("uint8"), cv2.MORPH_OPEN, big) > 0
             free = band & ~qa.grow(other, 4)
-            if free.sum() > 0.6 * band.sum() and ground[free].mean() > 0.99:
+            # A single thin line which goes on under the letters is a drawing already.
+            against = (source > 128) if tone == 0 else (source < 128)
+            if free.sum() > 0.6 * band.sum() and ground[free].mean() > 0.99 and against[free].sum() < 12:
                 image[here], rest[here] = tone, False
     return image, rest
 
