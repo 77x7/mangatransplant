@@ -11,7 +11,9 @@ import re
 import cv2
 import numpy as np
 
+import closing
 import page_audit
+import visual_qa as qa
 
 STRONG = 45
 TONE = 14
@@ -65,6 +67,24 @@ def plate(ours, ref, source, box, height):
     new = ((ours > 60) & (source < 40)).astype("uint8")
     thick = cv2.morphologyEx(new, cv2.MORPH_OPEN, np.ones((5, 5), "uint8")) > 0
     return spots(thick & here & ~page_audit.beside_plate(ref, here), ours.astype("f"), 60, "left in plate")
+
+
+def under_plate(ours, source, rows, lines):
+    """Where English prints its closing plate, our page has to show the drawing of the source.
+
+    rows are the lines read on the source page, lines those of the English page on ours.
+    """
+    here = closing.zone(ours.shape, lines)
+    if not here.any() or closing.own_plate(source, rows):
+        return []
+    here &= ~qa.grow(closing.lettering(source, rows, here), 3)
+    plate = closing.plate_lines(ours.shape, lines)
+    for i, (_, (x, y, u, v), _, h) in enumerate(lines):
+        if i not in plate:
+            m = round(0.4 * h)
+            here[max(0, y - m) : v + m, max(0, x - m) : u + m] = False
+    gap = np.abs(ours.astype("f") - source)
+    return spots((gap > 60) & here, gap, 40, "closing drawing")
 
 
 def detail(a, sigma=9):

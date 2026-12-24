@@ -15,6 +15,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import closing
 import margin_repair
 import other_editions
 import second_reader
@@ -495,6 +496,8 @@ def clear_plate(page, ref, rows, lines=(), source=None):
 
     A last drawing or balloon can stand beside the caption. English shows it too, so it stays.
     """
+    if closing.open_plate(page, ref, source, rows, lines):
+        return 1
     done = 0
     height, width = page.shape
     marks = [r for r in rows if transplant.SRC_END.search(r["text"]) and r["y"] > 0.85 * height]
@@ -691,7 +694,9 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
             report["plate"] = clear_plate(page, ref, found[i], lines, sources[i])
             if report["plate"]:
-                lines = [r for r in lines if not transplant.END_PLATE.search(r[0])]
+                gone = closing.plate_lines(page.shape, lines)
+                lines = [r for i, r in enumerate(lines)
+                         if i not in gone and not transplant.END_PLATE.search(r[0])]
     if sources:
         import page_audit
         page, report["restored"] = restore_lettering(
