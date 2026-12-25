@@ -671,10 +671,12 @@ def without_remains(page, source, boxes, read):
         theirs = np.zeros(page.shape, bool)
         for w in read:
             theirs[max(0, int(w["y"])) : int(w["y"] + w["h"]), max(0, int(w["x"])) : int(w["x"] + w["w"])] = True
-        if theirs[int(y) : int(v), int(x) : int(u)].mean() > 0.1:
-            continue
         sl = np.s_[max(0, int(y) - 6) : int(v) + 6, max(0, int(x) - 6) : int(u) + 6]
-        changed = qa.grow(cv2.absdiff(page[sl], source[sl]) > 24, 2) & ~theirs[sl]
+        changed = cv2.absdiff(page[sl], source[sl]) > 24
+        # Where more than a sliver differs, the name can stand there after all, tilted or on black.
+        if theirs[sl].mean() > 0.1 or changed.mean() > 0.06:
+            continue
+        changed = qa.grow(changed, 2) & ~theirs[sl]
         out[sl][changed] = source[sl][changed]
     return out
 
