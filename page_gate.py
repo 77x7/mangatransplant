@@ -73,6 +73,24 @@ def printed_shades(ours, ref, source):
     return qa.grow(logo, len(ref) // 200) & (cv2.blur(np.abs(soft(ours) - soft(ref)), (15, 15)) < 14)
 
 
+def small_print(ours, ref, report):
+    """Print too small to read again, wherever our page shows it otherwise than English does."""
+    if not transplant.uncertain_small_print(report, len(ours)):
+        return []
+    skipped = {tuple(line["box"]) for line in report["lines"] if line.get("skipped") == "no isolated dark type"}
+    found = []
+    for text, box in {(line["text"], tuple(line["box"])) for line in report["ocr_disagreements"]}:
+        x, y, u, v = box
+        if box not in skipped or y < 0 or x < 0 or min(ours[y:v, x:u].shape) < 5:
+            continue
+        # Compared as coarsely as the scan is, since our print is sharper on purpose.
+        a, b = (cv2.GaussianBlur(i.astype("f"), (0, 0), 1.2)[y:v, x:u].ravel() for i in (ours, ref))
+        like = float(np.corrcoef(a, b)[0, 1]) if a.std() and b.std() else 0.0
+        if like < 0.9:
+            found.append(dict(kind="small print", box=list(box), text=text, strength=round(100 * (1 - like), 1)))
+    return found
+
+
 def spoiled(ours, base, ref, seen, english, least=250, shades=None):
     """Where the finishing pass left the page worse than it was: washed out tone, flat grey, torn lines."""
     free = seen.copy()
@@ -204,6 +222,7 @@ def judge_page(job):
     odd = check.spelling(records, job["known"])
     slips = [f["box"] for f in odd if letter_check.slip(f["text"].split(" in ")[0], job["known"])]
     found += odd + letter_check.wrong(ours, ref, records, slips)
+    found += small_print(ours, ref.astype("uint8"), job["report"])
     editions = functools.cache(lambda: transplant.Donors(job["donors"]).for_page(source, job["report"]["source"])
                                if job["donors"] else [])
     found += lost_print(ours, base, source, ref.astype("uint8"), english, editions if job["donors"] else None)
