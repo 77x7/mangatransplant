@@ -29,15 +29,16 @@ def matched(print_, source, shared):
     want = source[ys, xs].astype("f")
     weights = np.linalg.solve(rows.T @ rows + 30.0 * len(ys) * np.eye(size * size + 1) * 0.1, rows.T @ want)
     out = cv2.filter2D(print_.astype("f"), -1, weights[:-1].reshape(size, size).astype("f"),
-                       borderType=cv2.BORDER_REPLICATE) + 255 * weights[-1]
+                       delta=float(255 * weights[-1]), borderType=cv2.BORDER_REPLICATE)
     # Print is black or white almost everywhere. A linear filter alone leaves it grey.
+    crisp = lambda image, gain: np.clip((image - 128) * gain + 128, 0, 255)
     best = None
     for gain in (1.0, 1.2, 1.45, 1.75):
-        crisp = np.clip((out - 128) * gain + 128, 0, 255)
-        error = float(np.abs(crisp[ys, xs] - want).mean())
+        error = float(np.abs(crisp(out[ys, xs], gain) - want).mean())
         if best is None or error < best[1] + 0.4:
-            best = crisp, error
-    return np.rint(best[0]).astype("uint8"), best[1]
+            best = gain, error
+    out = cv2.addWeighted(out, best[0], out, 0, 128 - 128 * best[0], dtype=cv2.CV_8U)  # crisp(), rounded
+    return out, best[1]
 
 
 def plain_screen(guide):

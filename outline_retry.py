@@ -5,6 +5,8 @@ import re
 import cv2
 import numpy as np
 
+import bounded_fit
+import native
 import visual_qa as qa
 from dialogue_type import horizontal
 from scan_contours import isolate
@@ -12,8 +14,6 @@ from vector_type import check_fit, cosine, normalize, partial_word
 
 
 def fit(tile, target, box):
-    from scipy.optimize import least_squares
-
     a, b, w, h = box
     rw, rh = tile.shape[::-1]
 
@@ -22,26 +22,7 @@ def fit(tile, target, box):
         sx, sy = sx / rw, sy / rh
         mat = np.float32([[sx, skew / rh, x - skew * 0.5], [0, sy, y]]) * scale
         mat[:, 2] += (scale - 1) / 2
-        return cv2.resize(
-            np.clip(
-                (
-                    cv2.warpAffine(
-                        field,
-                        mat,
-                        (target.shape[1] * scale, target.shape[0] * scale),
-                        borderValue=-10,
-                    )
-                    * sy
-                    + weight
-                )
-                * scale
-                + 0.5,
-                0,
-                1,
-            ),
-            target.shape[::-1],
-            interpolation=cv2.INTER_AREA,
-        )
+        return native.draw_field(field, mat, target.shape, scale, -10, sy * scale, weight * scale + 0.5)
 
     binary = (tile >= 128).astype("uint8")
     field = cv2.distanceTransform(binary, 2, 5) - cv2.distanceTransform(
@@ -62,15 +43,7 @@ def fit(tile, target, box):
 
     start = np.array([a, b, w, h, 0.0, 0.0, 1.0])
     bounds = np.array([2.0, 1.5, min(w * 0.23, 3), 1.8, h * 0.27, 0.6, 0.55])
-    p = least_squares(
-        err,
-        start,
-        jac=jac,
-        bounds=(start - bounds, start + bounds),
-        max_nfev=12,
-        loss="soft_l1",
-        f_scale=0.15,
-    ).x
+    p = bounded_fit.solve(err, start, jac, start - bounds, start + bounds, scale=1.0, f_scale=0.15, most=12)
     out = stamp(p, 6)
     return cosine(cv2.GaussianBlur(out, (9, 9), p[-1]), target.astype("f")), out, p
 

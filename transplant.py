@@ -23,6 +23,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))  # Also with python -P.
+import native
+import page_workers
+
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 WORK_W = 900  # width used for feature matching
 
@@ -1537,6 +1542,7 @@ def fill_patches(th, tg, eg, hole, forbid, lat=None, allow=None, occluded=None):
     tk = cv2.GaussianBlur(tg, (0, 0), 1.0)  # continuity on lightly blurred pixels: lines, not single dots
     cur = tk.copy()
     P, B, R = SY_PATCH, SY_STEP, SY_SEARCH
+    fast = native.library() and tk.dtype == tl.dtype == gl.dtype == np.float32
     n, lab, stats, _ = cv2.connectedComponentsWithStats(hole.astype(np.uint8))
     for c in range(1, n):
         x, y, w, h, _ = stats[c]
@@ -1556,14 +1562,23 @@ def fill_patches(th, tg, eg, hole, forbid, lat=None, allow=None, occluded=None):
                     continue
                 kn = known[win].astype(np.float32)
                 ho = hole[win].astype(np.float32)
-                cost = np.zeros((sy1 - sy0 - P + 1, sx1 - sx0 - P + 1), np.float32)
-                if kn.sum() >= 8:
-                    cost += cv2.matchTemplate(tk[sy0:sy1, sx0:sx1], cur[win], cv2.TM_SQDIFF, mask=kn) / kn.sum()
-                cost += SY_GUIDE * cv2.matchTemplate(tl[sy0:sy1, sx0:sx1], gl[win], cv2.TM_SQDIFF, mask=ho) / max(ho.sum(), 1)
-                cost[~eligible] = np.inf
-                if not np.isfinite(cost).any():
-                    continue
-                cy, cx = np.unravel_index(int(np.argmin(cost)), cost.shape)
+                if fast:
+                    seen = kn.sum()
+                    found = native.best_patch(
+                        (tk[sy0:sy1, sx0:sx1], cur[win], kn / seen if seen >= 8 else np.zeros_like(kn)),
+                        (tl[sy0:sy1, sx0:sx1], gl[win], SY_GUIDE * ho / max(ho.sum(), 1)), eligible)
+                    if found is None:
+                        continue
+                    cy, cx = found[:2]
+                else:
+                    cost = np.zeros((sy1 - sy0 - P + 1, sx1 - sx0 - P + 1), np.float32)
+                    if kn.sum() >= 8:
+                        cost += cv2.matchTemplate(tk[sy0:sy1, sx0:sx1], cur[win], cv2.TM_SQDIFF, mask=kn) / kn.sum()
+                    cost += SY_GUIDE * cv2.matchTemplate(tl[sy0:sy1, sx0:sx1], gl[win], cv2.TM_SQDIFF, mask=ho) / max(ho.sum(), 1)
+                    cost[~eligible] = np.inf
+                    if not np.isfinite(cost).any():
+                        continue
+                    cy, cx = np.unravel_index(int(np.argmin(cost)), cost.shape)
                 src = np.s_[sy0 + cy:sy0 + cy + P, sx0 + cx:sx0 + cx + P]
                 out[win][todo] = th[src][todo]
                 cur[win][todo] = tk[src][todo]
@@ -1756,6 +1771,21 @@ class Donors:
         self.eds = [list_pages(d) for d in dirs]
         self.feat = {}
         self.sharp = [[] for _ in dirs]  # measured sharpness per edition: soft ones are dropped early
+        self.measured = False
+
+    def measure(self, pages):
+        """Judge every edition by two pages from the middle, before pages are done in any order.
+
+        Its sharpness decides whether it is used on other pages. Judged by whatever a worker did
+        before, a page would come out differently each time. pages holds pairs of a grey
+        source page and its index.
+        """
+        usual = sorted(g.size for g, _ in pages)[len(pages) // 2] if pages else 0
+        pages = [p for p in pages if p[0].size < 1.5 * usual]
+        middle = len(pages) // 2
+        for grey, k in pages[max(0, middle - 1):middle + 1]:
+            self.for_page(grey, k)
+        self.measured = True
 
     def _feat(self, p):
         if p not in self.feat:
@@ -1784,10 +1814,8 @@ class Donors:
                 # a softer print than the source is only a voter (see donor_usable); with three
                 # sharp editions those vote among themselves, so it is not aligned at all
                 return None
-            # a known-soft edition only votes (3 px blur): ECC at half resolution is enough for it
-            f = 0.5 if len(sh) >= 2 and max(sh) < DN_SHARP - 0.03 else 1.0
             near = sorted(range(len(pages)), key=lambda i: abs(i - k))[:6]
-            key = _align_key("donor1", src_key, f, *[f"{pages[i]}:{os.path.getsize(pages[i])}" for i in near])
+            key = _align_key("donor1", src_key, 1.0, *[f"{pages[i]}:{os.path.getsize(pages[i])}" for i in near])
             hit = _align_get(key)
             if hit is not None:
                 if hit.get("none"):
@@ -1824,15 +1852,12 @@ class Donors:
             if isinstance(warp, str):
                 try:
                     warp = np.eye(3, dtype=np.float32)
-                    rs = (lambda a: cv2.resize(a, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)) if f < 1 else (lambda a: a)
-                    _, warp = cv2.findTransformECC(rs(cv2.GaussianBlur(src_g, (0, 0), 2)).astype(np.float32),
-                                                   rs(cv2.GaussianBlur(w, (0, 0), 2)).astype(np.float32), warp,
+                    # Soft editions as well: laid on at half resolution they once gave torn hatching.
+                    _, warp = cv2.findTransformECC(cv2.GaussianBlur(src_g, (0, 0), 2).astype(np.float32),
+                                                   cv2.GaussianBlur(w, (0, 0), 2).astype(np.float32), warp,
                                                    cv2.MOTION_HOMOGRAPHY,
                                                    (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-5),
-                                                   rs(valid.astype(np.uint8)), 5)
-                    if f < 1:
-                        S_ = np.diag([f, f, 1]).astype(np.float32)
-                        warp = np.linalg.inv(S_) @ warp @ S_
+                                                   valid.astype(np.uint8), 5)
                 except cv2.error:
                     warp = None
                 _align_put(key, {"page": str(best[0]), "H": np.asarray(best[1]).tolist(),
@@ -1850,7 +1875,7 @@ class Donors:
                 if cur is not None and not cur.get("none"):
                     cur["q"] = float(q)
                     _align_put(key, cur)
-            if q > 0:
+            if q > 0 and not self.measured:
                 sh.append(q)
             return w, valid
 
@@ -1947,17 +1972,29 @@ def ginp_model():
     return _GINP[SY_MODEL]
 
 
+def inpainting():
+    """Whether there is a guided inpainter."""
+    return page_workers.ask("inpainting") if page_workers.asking() else ginp_model() is not None
+
+
+def inpaint(eg, tg, hole):
+    """One crop of the source page as the guided inpainter draws it."""
+    if page_workers.asking():
+        return page_workers.ask("inpaint", eg, tg, hole)
+    torch, G, dev = ginp_model()
+    t = lambda a: torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32)).to(dev)[None, None]
+    with torch.no_grad():
+        return G(t(eg) / 255, t(tg) / 255, t(hole))[0, 0].float().cpu().numpy() * 255
+
+
 def model_fill(tg, eg, hole, pad=SY_MODEL_PAD):
     """Grey source page with `hole` filled by the guided inpainter, one crop per group of holes;
     None without the model."""
-    m = ginp_model()
-    if m is None:
+    if not inpainting():
         return None
-    torch, G, dev = m
     out = tg.copy()
     H, W = hole.shape
     n, lab, st, _ = cv2.connectedComponentsWithStats(cv2.dilate(hole.astype(np.uint8), np.ones((49, 49), np.uint8)))
-    t = lambda a: torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32)).to(dev)[None, None]
     for c in range(1, n):
         x, y, w, h, _ = st[c]
         # big groups go in tiles of at most SY_MODEL_TILE px, each seeing `pad` px of print round
@@ -1975,8 +2012,7 @@ def model_fill(tg, eg, hole, pad=SY_MODEL_PAD):
                 core[ty - y0:cy1 - y0, tx - x0:cx1 - x0] = True
                 if not (hm & core).any():
                     continue
-                with torch.no_grad():
-                    p = G(t(eg[sl]) / 255, t(tg[sl]) / 255, t(hm))[0, 0].float().cpu().numpy() * 255
+                p = inpaint(eg[sl], tg[sl], hm)
                 # the network's grey level drifts a little: move its low frequencies onto the
                 # English page's (blurred offset spread over the hole only); fine detail stays its own
                 hf = hm.astype(np.float32)
@@ -2236,6 +2272,15 @@ def hatch_detail(gray):
     return xx - yy, 2 * xy, xx + yy, energy
 
 
+def least_squares(rows, wanted):
+    """np.linalg.lstsq for very many rows of few columns, by way of the small matrix of their products."""
+    rows, wanted = rows.astype(np.float64), wanted.astype(np.float64)
+    products = rows.T @ rows
+    if np.linalg.cond(products) < 1e10:
+        return np.linalg.solve(products, rows.T @ wanted)
+    return np.linalg.lstsq(rows, wanted, rcond=None)[0]
+
+
 def match_caption_print(gray, source, sample):
     """Match a registered edition's tone and detail against the exposed source print."""
     tone = cv2.GaussianBlur(gray, (0, 0), 1)
@@ -2257,7 +2302,7 @@ def match_caption_print(gray, source, sample):
     if min(fit.sum(), check.sum()) < 100:
         return gray, corr
     target_samples = source[sample]
-    coefficients = np.linalg.lstsq(features[fit], target_samples[fit], rcond=None)[0]
+    coefficients = least_squares(features[fit], target_samples[fit])
     matched = (coefficients[0] + coefficients[1] * tone +
                cv2.filter2D(detail, -1, coefficients[2:].reshape(3, 3))).clip(0, 255)
     actual = target_samples[check]
@@ -2846,7 +2891,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     # (round the letters of Lens's English lines only, and only where the source print is a dot
     # screen: small separate specks, not the strokes of its own lettering on paper)
     txt = eink & words.astype(np.uint8) if words is not None else np.zeros_like(eink)
-    near = cv2.dilate(txt, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_GLOW + 1,) * 2)) > 0
+    near = native.grow_round(txt, SY_GLOW)
     # (the English letters: its ink, and inside its text boxes any dark pixel, a letter lying
     # over a source letter is not "ink on light print")
     eltr = eink | ((words > 0) & (eb < 120)).astype(np.uint8) if words is not None else eink
@@ -2867,7 +2912,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     # a gap narrower than a bubble, closed)
     screen = cv2.morphologyEx(screen, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (51, 51))) > 0
     if SY_GLOW_LIT >= 0:
-        near_n = cv2.dilate(txt, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * SY_GLOW_NEAR + 1,) * 2)) > 0
+        near_n = native.grow_round(txt, SY_GLOW_NEAR)
         glow = (near_n | (near & (e3 - t3 > SY_GLOW_LIT))) & ~core & (e3 - t3 > SY_GLOW_GAP) & screen
     else:
         glow = near & ~core & (e3 - t3 > SY_GLOW_GAP) & screen
@@ -3143,7 +3188,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     # strokes), not within 6 px of an English letter
     mkeep &= ~flat & ~plain
     mkeep &= ~(cv2.dilate(eletter.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))) > 0)
-    if SY_MODEL_KEEP and ginp_model() is not None and mkeep.any():
+    if SY_MODEL_KEEP and inpainting() and mkeep.any():
         pass
     else:
         mkeep[:] = False
@@ -4932,6 +4977,13 @@ def _text_model(name="mangajanai"):
     return SuperRes(path)
 
 
+def upscale_lettering(tile, name):
+    """A crop enlarged by a lettering model, and by how much. None without the model."""
+    with _text_model_lock:
+        model = _text_model(name)
+        return None if model is None else (model.upscale(tile), model.scale)
+
+
 def _sample_print(en, Wf, shifts, x, y, w, h, name):
     """Sample one crop directly from the original, with a single subpixel alignment."""
     sl = np.s_[y:y + h, x:x + w]
@@ -4945,14 +4997,13 @@ def _sample_print(en, Wf, shifts, x, y, w, h, name):
     tile = en[y0:int(v.max()) + 18, x0:int(u.max()) + 18]
     if min(tile.shape[:2]) < 16:
         return None
-    with _text_model_lock:
-        model = _text_model(name)
-        if model is None:
-            return None
-        hi = model.upscale(tile)
+    sample = page_workers.ask("upscale lettering", tile, name) if page_workers.asking() else upscale_lettering(tile, name)
+    if sample is None:
+        return None
+    hi, scale = sample
     # Map pixel centres through both scales. Leave the rest of the panel alone.
     hi = cv2.GaussianBlur(hi, (0, 0), 0.35)
-    return cv2.remap(hi, (u - x0 + 0.5) * model.scale - 0.5, (v - y0 + 0.5) * model.scale - 0.5,
+    return cv2.remap(hi, (u - x0 + 0.5) * scale - 0.5, (v - y0 + 0.5) * scale - 0.5,
                      cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
 
@@ -8340,6 +8391,11 @@ def shared_art(img, en_all, en_valid, seg):
     return float(d[v].mean()) < ART_MIN_FRAC
 
 
+def read_ahead(pages):
+    """OCR finished pages already now. Whoever needs the lines later finds them in the cache."""
+    EnglishWords(pages, scale=1).result()
+
+
 def lens_residue(paths, latin=None, reads=None):
     """OCR pages with Google Lens; return {path: [boxes of lines that are still source text]}.
 
@@ -9172,8 +9228,11 @@ def main(argv=None):
     out = Path(a.out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
-    en_feats = [Feat(read(p)) for p in en_pages]
-    th_feats = [Feat(read(p)) for p in th_pages]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as ex:  # OpenCV works outside the interpreter lock.
+        feats = list(ex.map(lambda p: Feat(read(p)), [*en_pages, *th_pages]))
+    en_feats, th_feats = feats[:len(en_pages)], feats[len(en_pages):]
+    del feats
     pairs = pair_pages(en_feats, th_feats)
 
     for i, k, M, n in pairs:
@@ -9245,8 +9304,7 @@ def main(argv=None):
 
     # Each worker loads its own models. Asking whether there is a card must not start a session here.
     split = a.workers > 1
-    sys.path.insert(0, str(Path(__file__).resolve().parent))  # Also with python -P.
-    from page_workers import Later, claimed, share_pages
+    from page_workers import Ahead, Later, ask, asking, share_pages, tidy, turns, wide_pages
     if split:
         os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] = "1"
         sr = Later(lambda: SuperRes(a.sr), screentone="mangajanai" in str(a.sr).lower()) if a.sr else None
@@ -9364,10 +9422,12 @@ def main(argv=None):
         from concurrent.futures import ThreadPoolExecutor
 
         def upscale_one(i, en, S):
+            if asking():
+                return ask("upscale", i, en, S)
             up = sr.upscale(en)
             sr_stats["time"] += sr.last_time
             sr_stats["peak"] = max(sr_stats["peak"], sr.peak)
-            print(f"sr: page {i:03d} upscaled in {sr.last_time:.2f}s, peak {sr.peak / 2**20:.0f} MiB")
+            print(f"sr: page {i:03d} upscaled in {sr.last_time:.2f}s, peak {sr.peak / 2**20:.0f} MiB", flush=True)
             shrink = en.shape[1] / up.shape[1] / S
             return cv2.resize(up, None, fx=shrink, fy=shrink, interpolation=cv2.INTER_AREA)
 
@@ -9413,6 +9473,10 @@ def main(argv=None):
                        effect_lines=effect_lines, effect_probes=effect_probes, suppressed=suppressed,
                        end_fill=end_fill)
     page_sets = dict(badge_conflicts=badge_conflicts, unresolved_end=unresolved_end)
+
+    def detected(view):
+        """Boxes of lettering which the vision model finds."""
+        return ask("detect", view) if asking() else detector.page(view)
 
     def page_state(k):
         """The page from the last run, or a new one which the next run can take over."""
@@ -9503,7 +9567,7 @@ def main(argv=None):
                 import caption_layers
                 editions = donors.for_page(visual_qa.gray(th_l), source_index[k]) if donors else []
                 registration_masks.extend(valid for _, valid in editions)
-                reference_cache = [caption_layers.unlettered(d, valid, detector.page(d))
+                reference_cache = [caption_layers.unlettered(d, valid, detected(d))
                                    for d, valid in editions]
             return reference_cache
 
@@ -9531,7 +9595,7 @@ def main(argv=None):
             if sfx_masks is not None:
                 comic_vision.restore_effect_contours(gray, src, effect_lines.get(k, []),
                                                      src_found[source_pages[k]], [line[1] for line in proof.lines])
-            detections = [detector.page(view) for view in (src, gray, en_sfx)]
+            detections = [detected(view) for view in (src, gray, en_sfx)]
             protected = (proof.flags & 5) != 1
             if sfx_masks is not None:
                 protected |= core
@@ -9801,17 +9865,28 @@ def main(argv=None):
             return int(np.count_nonzero(dark)), int(np.count_nonzero(outside))
         return 0, 0
 
-    # pages side by side (OpenCV, numpy and torch release the GIL); the first two alone, as
-    # they measure each donor edition's sharpness that decides which later pages align
     order = list(prep)
+    if donors:
+        donors.measure([(cv2.cvtColor(source_images[k], cv2.COLOR_BGR2GRAY), source_index[k]) for k in order])
+    # pages side by side (OpenCV, numpy and torch release the GIL)
     if split and states and len(kept) < len(order):
+        sizes = {k: source_images[k].size for k in order if k not in kept}
+        wide = wide_pages(sizes)
+
         def make_pages(claims):
-            for k in order:
-                if k not in kept and claimed(claims, k):
-                    page_state(k)
+            # A double page takes longest. Begun last, it would keep everybody waiting.
+            for k in turns(claims, sorted(sizes, key=lambda k: -sizes[k]), wide):
+                page_state(k)
+                for values in page_values.values():
+                    values.pop(k, None)  # Its state is on the disk.
+                tidy()
 
         sys.stdout.flush()
-        share_pages(make_pages, min(a.workers, len(order) - len(kept)), out)
+        made = {out / f"{k:03d}.png": states.path(k) for k in sizes}
+        with Ahead(read_ahead, made if LENS_CACHE and not a.no_lens else (), lambda p: made[p].exists()) as ahead:
+            share_pages(make_pages, min(a.workers, len(sizes)), out, {
+                "upscale": lambda *args: upscale_one(*args), "detect": lambda view: detector.page(view),
+                "inpainting": inpainting, "inpaint": inpaint, "upscale lettering": upscale_lettering}, ahead)
         # From here on they are finished pages of an earlier run. A missing one is made up below.
         kept.update((k, state) for k in order if k not in kept and (state := states.load(k)) is not None)
     counts = [page_state(k) for k in order[:2]]

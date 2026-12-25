@@ -6,6 +6,7 @@ ours may differ from English only where it is an untouched piece of the source's
 such as a redrawn sound effect.
 """
 
+import hashlib
 import re
 
 import cv2
@@ -14,6 +15,7 @@ import numpy as np
 import visual_qa as qa
 
 TOLERANCE = 30
+_span = {}  # The last whole page seen by excess().
 
 
 def soft(a, sigma=1.8):
@@ -22,9 +24,18 @@ def soft(a, sigma=1.8):
 
 def excess(art, guide):
     """How much darker (positive) or lighter (negative) art is than English within 3 pixels."""
-    kernel = np.ones((7, 7), "uint8")
-    a, g = soft(art), soft(guide)
-    low, high = cv2.erode(g, kernel), cv2.dilate(g, kernel)
+    # One page is compared many times. Patches are small, and differ.
+    whole = guide.size > 500_000
+    key = whole and (guide.shape, guide.dtype.str, hashlib.sha1(np.ascontiguousarray(guide)).digest())
+    if whole and key in _span:
+        low, high = _span[key]
+    else:
+        g, kernel = soft(guide), np.ones((7, 7), "uint8")
+        low, high = cv2.erode(g, kernel), cv2.dilate(g, kernel)
+        if whole:
+            _span.clear()
+            _span[key] = low, high
+    a = soft(art)
     return np.maximum(0, low - a) - np.maximum(0, a - high)
 
 

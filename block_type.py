@@ -8,12 +8,14 @@ fitted as a unit, and one face must explain every line of the block together.
 import gzip
 import copy
 import re
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+import bounded_fit
+import native
 import visual_qa as qa
 from dialogue_type import horizontal
 from vector_type import cosine, partial_word
@@ -42,12 +44,8 @@ def outline(fonts, face, ch):
     return d.clip(-99, 99), x - PAD, y - PAD, advance, a.shape
 
 
-@lru_cache(maxsize=512)
-def shaped_parts(fonts, face, text):
-    """Split a shaped word into letters, so contextual alternates survive.
-
-    Only possible when every character prints as one separate island.
-    """
+def cut_word(fonts, face, text):
+    """The letters of a shaped word in their order: one function for each, which measures it."""
     if len(text) < 2 or " " in text or set(text) & set("!?:;%\"ij") - (
         {"i"} if plain_i(fonts, face) else set()
     ):
@@ -57,15 +55,26 @@ def shaped_parts(fonts, face, text):
     ids = [k for k in range(1, n) if stats[k, 4] > 12]
     if len(ids) != len(text):
         return None
-    parts = []
-    for k in sorted(ids, key=lambda k: stats[k, 0] + stats[k, 2] / 2):
+
+    def measured(k):
         l, t, w, h = stats[k][:4]
         tile = np.where(labels[t : t + h, l : l + w] == k, a[t : t + h, l : l + w], 0)
-        m = (np.pad(tile, PAD) >= 128).astype("uint8")
+        m = cv2.copyMakeBorder((tile >= 128).astype("uint8"), *[PAD] * 4, cv2.BORDER_CONSTANT, value=0)
         d = cv2.distanceTransform(m, cv2.DIST_L2, 5)
         d -= cv2.distanceTransform(1 - m, cv2.DIST_L2, 5)
-        parts.append((d.clip(-99, 99), float(x + l - PAD), float(y + t - PAD)))
-    return parts
+        return d.clip(-99, 99), float(x + l - PAD), float(y + t - PAD)
+
+    return [partial(measured, k) for k in sorted(ids, key=lambda k: stats[k, 0] + stats[k, 2] / 2)]
+
+
+@lru_cache(maxsize=512)
+def shaped_parts(fonts, face, text):
+    """Split a shaped word into letters, so contextual alternates survive.
+
+    Only possible when every character prints as one separate island.
+    """
+    letters = cut_word(fonts, face, text)
+    return letters and [measured() for measured in letters]
 
 
 @lru_cache(maxsize=4096)
@@ -74,9 +83,9 @@ def contextual(fonts, face, before, ch, after):
     before, after = (c if c.isalpha() else "" for c in (before, after))
     for l, n in ((before, after), ("N" if before else "", "N" if after else "")):
         context = l + ch + n
-        parts = shaped_parts(fonts, face, context) if len(context) > 1 else None
-        if parts:
-            field, x, y = parts[len(l)]
+        letters = cut_word(fonts, face, context)
+        if letters:
+            field, x, y = letters[len(l)]()
             # A lone I can be wider than the I inside a word.
             length = fonts.faces[face].getlength
             return field, x - (length(l + "N") - length("N") if l else 0), y
@@ -88,6 +97,7 @@ class Word:
 
     def __init__(self, fonts, face, text):
         self.fonts, self.face, self.text = fonts, face, text
+        self.glyphs = None  # The same letters for the compiled drawing.
         self.parts, self.pens = [], []
         pen = 0.0
         for i, ch in enumerate(text):
@@ -124,8 +134,15 @@ class Word:
         self.top = min(y for _, _, y in self.parts) + PAD
         self.bottom = max(y + len(f) for f, _, y in self.parts) - PAD
 
-    def draw(self, p, shape, shifts=None, scale=2, only=None):
-        """p holds x, y, x scale, y scale, slant, extra weight and baseline slope."""
+    def draw(self, p, shape, shifts=None, scale=2, only=None, window=None):
+        """p holds x, y, x scale, y scale, slant, extra weight and baseline slope.
+
+        window (top, left, bottom, right) limits the drawing to a part of the picture.
+        """
+        if native.library():
+            if self.glyphs is None or self.glyphs.parts is not self.parts:
+                self.glyphs = native.Glyphs(self.parts)
+            return self.glyphs.draw(p, shape, shifts, scale, only, window, PAD)
         x, y, wide, high, skew, weight, slope = p
         out = np.zeros((shape[0] * scale, shape[1] * scale), "f")
         for i, (field, left, top) in enumerate(self.parts):
@@ -155,7 +172,8 @@ class Word:
             cover = np.clip((tile * min(sx, sy) + weight) * scale + 0.5, 0, 1)
             view = out[t * scale : d * scale, l * scale : r * scale]
             np.maximum(view, cover, out=view)
-        return cv2.resize(out, shape[::-1], interpolation=cv2.INTER_AREA)
+        out = cv2.resize(out, shape[::-1], interpolation=cv2.INTER_AREA)
+        return out if window is None else out[window[0] : window[2], window[1] : window[3]]
 
 
 def barred(word):
@@ -192,8 +210,6 @@ STEPS = np.array([0.1, 0.1, 0.002, 0.002, 0.02, 0.06, 0.01, 0.06])
 
 def refine(word, target, start, sigma, room, scale=2, rounds=2):
     """Register one word against the blurred English print, scan blur included."""
-    from scipy.optimize import least_squares
-
     p = np.array([*start, sigma], "f8")
     low, high = p - room, p + room
     low[2:4] = np.maximum(low[2:4], 0.4 * p[2:4])
@@ -209,6 +225,7 @@ def refine(word, target, start, sigma, room, scale=2, rounds=2):
         if not len(y):
             return None
         sl = np.s_[max(0, y.min()) : y.max() + 1, max(0, x.min()) : x.max() + 1]
+        window = [int(k) for k in (sl[0].start, sl[1].start, sl[0].stop, sl[1].stop)]
         near = (cv2.dilate(drawn, np.ones((9, 9), "uint8")) > 0.3)[sl]
         want = target[sl][near]
 
@@ -218,7 +235,7 @@ def refine(word, target, start, sigma, room, scale=2, rounds=2):
             # A step in blur alone keeps the drawing, and the solver asks twice for each point.
             key = q[:7].tobytes()
             if last[0] != key:
-                last[:] = key, word.draw(q[:7], target.shape, scale=scale)[sl]
+                last[:] = key, word.draw(q[:7], target.shape, scale=scale, window=window)
             return last[1]
 
         def error(q):
@@ -229,16 +246,8 @@ def refine(word, target, start, sigma, room, scale=2, rounds=2):
             columns = [(error(q + s) - base) / d for s, d in reversed(list(zip(np.diag(STEPS), STEPS)))]
             return np.stack(columns[::-1], 1)
 
-        p = least_squares(
-            error,
-            p,
-            jac=jacobian,
-            bounds=(low, high),
-            x_scale=STEPS * 8,
-            max_nfev=10 if scale > 1 else 5,
-            loss="soft_l1",
-            f_scale=0.2,
-        ).x
+        p = bounded_fit.solve(error, p, jacobian, low, high, scale=STEPS * 8, f_scale=0.2,
+                              most=10 if scale > 1 else 5)
     return p
 
 

@@ -8,6 +8,7 @@ small pieces of real print are copied from them and joined where they agree best
 import cv2
 import numpy as np
 
+import native
 import visual_qa as qa
 
 SIZE, LAP, REACH = 26, 9, 300
@@ -82,23 +83,33 @@ def rebuild(source, guide, image, hole, clean, limit=20.0, lines=None):
                     continue  # Mixed sources would show inside one drawn stroke.
                 a, b = max(0, t - REACH), max(0, l - REACH)
                 c, d = min(height, t + SIZE + REACH), min(width, l + SIZE + REACH)
-                look = cv2.matchTemplate(page[a:c, b:d], page[cell], cv2.TM_SQDIFF) / SIZE ** 2
                 # Real print which stands around the piece must continue in it.
                 known = (done[cell] & (clean[cell] | real[cell])).astype("f")
-                share = known.mean()
-                cost = look.copy()
-                if share > 0.05:
-                    edge = cv2.matchTemplate(print_[a:c, b:d], out[cell], cv2.TM_SQDIFF, mask=known)
-                    cost += 0.12 * edge / max(1.0, known.sum())
-                ys, xs = np.indices(cost.shape)
-                ys, xs = ys + a, xs + b
-                bad = (dirty[ys + SIZE, xs + SIZE] - dirty[ys, xs + SIZE]
-                       - dirty[ys + SIZE, xs] + dirty[ys, xs])
-                cost[bad > 0] = np.inf
-                i, j = divmod(int(np.argmin(cost)), cost.shape[1])
+                rows, cols = c - a - SIZE + 1, d - b - SIZE + 1
+                free = (dirty[a + SIZE : a + SIZE + rows, b + SIZE : b + SIZE + cols] - dirty[a : a + rows, b + SIZE : b + SIZE + cols]
+                        - dirty[a + SIZE : a + SIZE + rows, b : b + cols] + dirty[a : a + rows, b : b + cols]) == 0
+                if native.library():
+                    weight = 0.12 * known / max(1.0, known.sum()) if known.mean() > 0.05 else np.zeros_like(known)
+                    found = native.best_patch(
+                        (page[a:c, b:d], page[cell], np.full_like(known, 1 / SIZE ** 2)),
+                        (print_[a:c, b:d], out[cell], weight), free)
+                    if found is None:
+                        continue
+                    i, j, _, look = found
+                else:
+                    look = cv2.matchTemplate(page[a:c, b:d], page[cell], cv2.TM_SQDIFF) / SIZE ** 2
+                    cost = look.copy()
+                    if known.mean() > 0.05:
+                        edge = cv2.matchTemplate(print_[a:c, b:d], out[cell], cv2.TM_SQDIFF, mask=known)
+                        cost += 0.12 * edge / max(1.0, known.sum())
+                    cost[~free] = np.inf
+                    i, j = divmod(int(np.argmin(cost)), cost.shape[1])
+                    if not np.isfinite(cost[i, j]):
+                        continue
+                    look = look[i, j]
                 # Foliage or rock never repeats exactly. There a piece may differ more, as long
                 # as it is much closer than chance.
-                if not np.isfinite(cost[i, j]) or np.sqrt(look[i, j]) > max(limit, 0.62 * page[cell].std()):
+                if np.sqrt(look) > max(limit, 0.62 * page[cell].std()):
                     continue
                 tone = np.abs(level[a + i : a + i + SIZE, b + j : b + j + SIZE] - level[cell])
                 if tone[want].max() > 40:
@@ -135,10 +146,11 @@ def damaged_texture(source, guide, image, letters):
     middle = ((guide > 22) & (guide < 232) & ~qa.grow(letters, 3)).astype("f")
     room = (~qa.grow(letters, 3)).astype("f")
     texture = cv2.blur(middle, (45, 45)) / (cv2.blur(room, (45, 45)) + 1e-3)
-    wrong = qa.grow(np.abs(excess(image, guide)) > 30, 6)
+    gap = np.abs(excess(image, guide))
+    wrong = qa.grow(gap > 30, 6)
     hole = replaced & ~plain & ((texture > 0.42) | (wrong & (texture > 0.2)))
     # The old fill can stop short of a stroke which English shows beside it.
-    short = qa.grow(np.abs(excess(image, guide)) > 34, 5) & qa.grow(replaced, 26) & ~letters
+    short = qa.grow(gap > 34, 5) & qa.grow(replaced, 26) & ~letters
     # Panel borders, balloon outlines, effects and logos were crossed by the same lettering.
     # No other place on the page shows those, so they come from the English scan.
     paper = cv2.blur((guide > 240).astype("f"), (45, 45))

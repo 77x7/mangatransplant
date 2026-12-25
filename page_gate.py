@@ -263,8 +263,9 @@ def main(argv=None):
     for name in ("english", "source", "base", "finished", "output"):
         ap.add_argument(name, type=Path)
     ap.add_argument("--donor", type=Path, action="append", default=[], help="another edition of the chapter")
+    ap.add_argument("--workers", type=int, default=3, help="pages judged at once (about 0.7 GB of memory each)")
     a = ap.parse_args(argv)
-    found = judge(a.english, a.source, a.base, a.finished, donors=a.donor)
+    found = judge(a.english, a.source, a.base, a.finished, a.workers, donors=a.donor)
     a.output.write_text(json.dumps(found, indent=1, ensure_ascii=False))
     held = [f for f in found if check.blocking(f)]
     for f in found:

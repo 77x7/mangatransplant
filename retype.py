@@ -7,6 +7,7 @@ under removed foreign lettering is rebuilt first. Everything else keeps its exac
 
 import argparse
 import difflib
+import functools
 import json
 import os
 import sys
@@ -19,7 +20,8 @@ import numpy as np
 import closing
 import final_check
 import margin_repair
-from page_workers import claimed, share_pages
+import native
+from page_workers import Ahead, share_pages, tidy, turns
 import other_editions
 import second_reader
 import transplant
@@ -229,11 +231,13 @@ def beside(source, ref, reach=2):
     Redrawn balloons and pasted art stand a pixel or two off between the editions.
     """
     soft = cv2.GaussianBlur(source, (0, 0), 1)
+    order = sorted(np.ndindex(2 * reach + 1, 2 * reach + 1), key=lambda o: abs(o[0] - reach) + abs(o[1] - reach))
+    if native.library() and (found := native.best_move(soft, ref, reach, order)):
+        return np.where(found[1] < 25 * 15 * 15, found[0], ref)
     padded = cv2.copyMakeBorder(ref, reach, reach, reach, reach, cv2.BORDER_REPLICATE)
     height, width = ref.shape
     best, moved = None, None
-    for i, j in sorted(np.ndindex(2 * reach + 1, 2 * reach + 1),
-                       key=lambda o: abs(o[0] - reach) + abs(o[1] - reach)):
+    for i, j in order:
         guide = padded[i : i + height, j : j + width]
         # Foreign lettering differs everywhere. It must not decide the move.
         cost = cv2.blur(np.minimum(cv2.absdiff(soft, guide), 120).astype("f"), (15, 15))
@@ -430,24 +434,38 @@ def harmed(page, original, guide):
     The scan was laid onto the first pass, so even a ragged edge shows without any tolerance.
     Shading is compared by its tone, since the scan does not show its dots.
     """
-    off = lambda image, sigma: np.abs(cv2.GaussianBlur(image.astype("f"), (0, 0), sigma)
-                                      - cv2.GaussianBlur(guide.astype("f"), (0, 0), sigma))
-    line = lambda image: cv2.blur(np.maximum(0, off(image, 1.2) - 12), (25, 25))
-    tone = lambda image: cv2.blur(off(image, 4), (15, 15))
-    changed = cv2.dilate((cv2.absdiff(page, original) > 40).astype("uint8"), np.ones((5, 5), "uint8")) > 0
+    out = np.zeros(page.shape, bool)
+    changed = cv2.dilate((cv2.absdiff(page, original) > 40).astype("uint8"), np.ones((5, 5), "uint8"))
+    x, y, w, h = cv2.boundingRect(changed)
+    if not w:
+        return out
+    # Nothing further away than this has a part in what is asked here.
+    sl = np.s_[max(0, y - 48) : y + h + 48, max(0, x - 48) : x + w + 48]
+    page, original, guide = page[sl], original[sl], guide[sl]
+    soft = lambda image, sigma: cv2.GaussianBlur(image.astype("f"), (0, 0), sigma)
+    fine_guide, wide_guide = soft(guide, 1.2), soft(guide, 4)
+
+    def look(image):
+        """Its distance from English in lines and in tone, how much its dots differ, its share of grey, and its detail."""
+        a = image.astype("f")
+        line = cv2.blur(np.maximum(0, np.abs(soft(image, 1.2) - fine_guide) - 12), (25, 25))
+        tone = cv2.blur(np.abs(soft(image, 4) - wide_guide), (15, 15))
+        spread = np.sqrt(np.maximum(0, cv2.blur(a * a, (9, 9)) - cv2.blur(a, (9, 9)) ** 2))
+        grey = cv2.blur(((image > 40) & (image < 225)).astype("f"), (15, 15))
+        fine = cv2.blur(cv2.absdiff(image, cv2.GaussianBlur(image, (0, 0), 1.2)).astype("f"), (15, 15))
+        return line, tone, spread, grey, fine
+
+    (line, tone, spread, grey, fine), (line0, tone0, spread0, grey0, fine0) = look(page), look(original)
     before = flat_grey(original)
-    worse = (line(page) > 1.25 * line(original) + 1) | (tone(page) > tone(original) + 10)
+    worse = (line > 1.25 * line0 + 1) | (tone > tone0 + 10)
     worse |= flat_grey(page) & ~before
     # Dots which faded without coming closer to English.
-    spread = lambda image: np.sqrt(np.maximum(0, cv2.blur(image.astype("f") ** 2, (9, 9)) - cv2.blur(image.astype("f"), (9, 9)) ** 2))
-    worse |= (spread(original) > 40) & (spread(page) < 0.7 * spread(original)) & (tone(page) > tone(original) - 2)
+    worse |= (spread0 > 40) & (spread < 0.7 * spread0) & (tone > tone0 - 2)
     # A soft copy of a crisp line follows the soft scan better, and is still worse print.
-    grey = lambda image: cv2.blur(((image > 40) & (image < 225)).astype("f"), (15, 15))
-    fine = lambda image: cv2.blur(cv2.absdiff(image, cv2.GaussianBlur(image, (0, 0), 1.2)).astype("f"), (15, 15))
-    worse |= (grey(page) > 0.3) & (grey(page) > 1.5 * grey(original)) & (fine(original) > 1.3 * fine(page)) & (
-        tone(page) > tone(original) - 12)
+    worse |= (grey > 0.3) & (grey > 1.5 * grey0) & (fine0 > 1.3 * fine) & (tone > tone0 - 12)
     # Soft fill of the first pass follows a soft guide well, and is still wrong.
-    return worse & changed & ~(cv2.dilate(before.astype("uint8"), np.ones((9, 9), "uint8")) > 0)
+    out[sl] = worse & (changed[sl] > 0) & ~(cv2.dilate(before.astype("uint8"), np.ones((9, 9), "uint8")) > 0)
+    return out
 
 
 def without_harm(page, original, guide):
@@ -1085,9 +1103,12 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         seen = cv2.warpAffine(np.full(guide.shape, 255, "uint8"), warp, (width, height),
                               flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
         same = [i for i, s in enumerate(sources) if s.shape == page.shape]
+        if same:
+            seen_as = thumb(original)
+            own = max(same, key=lambda i: alike(seen_as, thumb(sources[i])))
         art_guide, effects = ref, None
         if keep_sfx and same:
-            i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
+            i = own
             prints = [(d[0], d[1] > 0) for d in donors(sources[i], i)] if donors is not None else []
             tidy = lines
             art_guide, lines, blank = without_effects(ref, sources[i], original, lines, suppressed, prints)
@@ -1105,7 +1126,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0, typesetter.series, donors)
         report.update(art)
         if keep_sfx and same and found:
-            i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
+            i = own
             page = np.where(blank, art_guide, page)
             page = without_residue(page, art_guide, original)
             strip = foreign_plate(page.shape, found[i])
@@ -1123,7 +1144,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
                 page = page if cleaned is None else cleaned
             lines = [r for r in lines if not transplant.END_PLATE.search(r[0])]
         elif same and found:
-            i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
+            i = own
             report["plate"] = clear_plate(page, ref, found[i], lines, sources[i], cv2.erode(
                 seen.astype("uint8"), np.ones((9, 9), "uint8"), borderValue=1) > 0)
             if report["plate"]:
@@ -1134,7 +1155,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         import page_audit
         page, report["restored"] = restore_lettering(
             page, ref, lines, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"),
-            sources[max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))] if keep_sfx and same else None, effects)
+            sources[own] if keep_sfx and same else None, effects)
     ref, settled = settle(ref, page, lines)
     # Only lettering which stands on the page already may be replaced.
     there = [row[4] > 0.8 and standing(ref, page, row[:4]) is not False for row in settled]
@@ -1158,7 +1179,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         # The repair of torn lettering can have replaced an old letter as well.
         out = without_tips(without_tips(out, before, records), original, records)
     if sources and same:
-        i = max(same, key=lambda i: alike(thumb(original), thumb(sources[i])))
+        i = own
         cleared = out.copy()
         report["ghosts"] = clear_ghosts(cleared, ref, sources[i], records, before)
         # Beyond the English scan the guide is blank, which says nothing about the page.
@@ -1219,28 +1240,38 @@ def main(argv=None):
     typesetter = vector_type.Typesetter(a.vector_fonts, a.type_model, series=a.series,
                                         inventory=a.font_inventory, device="cpu")
     sources, rows = [], []
-    donors = transplant.Donors(a.donor).for_page if a.donor else None
+    # Several repairs of a page ask for its other editions, one page after the other.
+    editions = transplant.Donors(a.donor) if a.donor else None
+    laid = functools.lru_cache(maxsize=1)(lambda i: editions.for_page(sources[i], i))
+    donors = (lambda source, i: laid(i)) if editions else None
+    if editions:
+        editions.measure([(s, i) for i, s in enumerate(sources)])
     if a.source:
         files = sorted(p for p in Path(a.source).iterdir() if p.suffix.lower() in IMAGES)
         sources = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in files]
         read = transplant.EnglishWords(files, scale=1).result() or {}
         rows = [read.get(p, []) for p in files]
-    effects = {}
+    effects, busy = {}, {}
     first_pass = Path(a.chapter) / "verification.json"
-    if a.keep_sfx and first_pass.is_file():
-        effects = {p["first_output"]: p.get("suppressed_labels") or []
-                   for p in json.loads(first_pass.read_text())["pages"]}
+    if first_pass.is_file():
+        for p in json.loads(first_pass.read_text())["pages"]:
+            if a.keep_sfx:
+                effects[p["first_output"]] = p.get("suppressed_labels") or []
+            busy[p["first_output"] + 1] = sum(len(words[i]) for i in p.get("english") or () if i < len(words))
     pages = [(n, *page) for n, page in enumerate(load(a.chapter), 1) if not a.pages or n in a.pages]
+
+    def own(claims):
+        # A page full of words takes longest. Begun last, it would keep everybody waiting.
+        for number in turns(claims, sorted((p[0] for p in pages), key=lambda n: -busy.get(n, 0))):
+            yield next(p for p in pages if p[0] == number)
 
     def work(claims=None):
         """The reports of all pages. With claims, only do pages which no other process does."""
         reports = []
-        for number, name, data in pages:
+        for number, name, data in own(claims) if claims else pages:
             done = out / f"{number - 1:03}.json"
             if a.resume and done.exists():
                 reports.append(json.loads(done.read_text()))
-                continue
-            if claims and not claimed(claims, number):
                 continue
             image, report = retype_page(typesetter, data, english, words, sources, rows, donors, a.keep_sfx,
                                         effects.get(number - 1, ()))
@@ -1257,10 +1288,15 @@ def main(argv=None):
                 os.replace(part, done)
             print(f"page {number}: {report.get('typeset', 0)}/{report.get('lines', 0)}",
                   report.get("skipped", ""), "rebuilt", report.get("rebuilt", 0), flush=True)
+            tidy()
         return reports
 
     if a.workers > 1:
-        share_pages(work, a.workers, out)
+        # The check reads every finished page. Its text can be fetched meanwhile.
+        made = {out / f"{number - 1:03}.png": out / f"{number - 1:03}.json" for number, *_ in pages}
+        with Ahead(transplant.read_ahead, made if transplant.LENS_CACHE else (),
+                   lambda p: made[p].exists() and p.exists()) as ahead:
+            share_pages(work, a.workers, out, ahead=ahead)
     reports = work()  # What a stopped worker left undone is made up here.
     (out / "retype.json").write_text(json.dumps(reports, indent=1, ensure_ascii=False))
 

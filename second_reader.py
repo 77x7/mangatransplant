@@ -9,7 +9,9 @@ import difflib
 import re
 import shutil
 import subprocess
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -34,14 +36,26 @@ def crop(guide, poly, scale):
     return cv2.copyMakeBorder(a, 30, 30, 30, 30, cv2.BORDER_CONSTANT, value=255)
 
 
-def tesseract(image):
-    data = cv2.imencode(".png", image)[1].tobytes()
-    result = subprocess.run(
-        ["tesseract", "stdin", "stdout", "--psm", "7", "-l", "eng"],
-        input=data, capture_output=True, timeout=30, check=True,
-        env={"OMP_THREAD_LIMIT": "1", "PATH": "/usr/local/bin:/usr/bin:/bin"},
-    )
-    return " ".join(result.stdout.decode("utf8", "replace").split())
+def tesseract(images):
+    """The text of each image. One call for all of them, since starting takes longer than reading."""
+    with tempfile.TemporaryDirectory(prefix="lines-") as folder:
+        names = []
+        for i, image in enumerate(images):
+            names.append(str(Path(folder) / f"{i}.png"))
+            cv2.imwrite(names[-1], image, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        listed = Path(folder) / "all.txt"
+        listed.write_text("".join(n + "\n" for n in names))
+        result = subprocess.run(
+            ["tesseract", str(listed), "stdout", "--psm", "7", "-l", "eng"],
+            capture_output=True, timeout=30 + 5 * len(images), check=True,
+            env={"OMP_THREAD_LIMIT": "1", "PATH": "/usr/local/bin:/usr/bin:/bin"},
+        )
+    reads = result.stdout.decode("utf8", "replace").split("\f")
+    if len(reads) == len(images) + 1 and not reads[-1].strip():
+        reads.pop()  # Every text ends with the sign, or it only stands between them.
+    if len(reads) != len(images):
+        raise RuntimeError(f"tesseract read {len(reads)} of {len(images)} lines")
+    return [" ".join(text.split()) for text in reads]
 
 
 def judge(text, reads):
@@ -103,14 +117,20 @@ def check(guide, lines, workers=4):
         if sum(c.isalpha() for c in text) >= 3 and 9 <= height <= 95:
             jobs[(text, *box)] = poly
 
-    def one(item):
-        key, poly = item
+    found, crops = {}, {}
+    for key, poly in jobs.items():
         x, y, u, v = key[1:]
         height = np.ptp(np.asarray(poly)[:, 1])
         if hidden_question(guide[y:v, x:u], key[0], poly, height):
-            return key, ("disputed", key[0][:-1] + "?")
-        reads = [tesseract(crop(guide[y:v, x:u], poly, s)) for s in (3, 2)]
-        return key, (judge(key[0], reads), reads[0])
-
+            found[key] = "disputed", key[0][:-1] + "?"
+        else:
+            crops[key] = [crop(guide[y:v, x:u], poly, s) for s in (3, 2)]
+    images = [image for pair in crops.values() for image in pair]
+    part = -(-len(images) // workers) or 1
     with ThreadPoolExecutor(workers) as pool:
-        return dict(pool.map(one, jobs.items()))
+        reads = [t for texts in pool.map(tesseract, [images[i : i + part] for i in range(0, len(images), part)])
+                 for t in texts]
+    for i, key in enumerate(crops):
+        pair = reads[2 * i : 2 * i + 2]
+        found[key] = judge(key[0], pair), pair[0]
+    return {key: found[key] for key in jobs}

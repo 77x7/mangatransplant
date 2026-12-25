@@ -6,6 +6,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw
 
+import bounded_fit
+import native
 import visual_qa as qa
 
 
@@ -70,8 +72,6 @@ def shape(font, text, gap=0):
 
 def fit(font, line, guide, gap=0):
     """Fit one shaped outline, estimating print weight separately from scan blur."""
-    from scipy.optimize import least_squares
-
     bitmap = shape(font, line.text, gap)
     x, y, w, h = cv2.boundingRect(bitmap)
     if not w or not h or not .56 < line.width*h/(line.height*w) < 1.48:
@@ -91,8 +91,7 @@ def fit(font, line, guide, gap=0):
                           [slope/w, sy, dy-height/2-10*sy-slope*(.5+10/w)], [0, 0, 1]])
         matrix = (rot @ local) * scale
         matrix[:, 2] += (scale-1)/2
-        z = cv2.warpAffine(field, matrix, (size[0]*scale, size[1]*scale), borderValue=-10)
-        return cv2.resize(np.clip((z*sy-trim)*scale+.5, 0, 1), size, interpolation=cv2.INTER_AREA)
+        return native.draw_field(field, matrix[:2], guide.shape, scale, -10, sy*scale, .5-trim*scale)
 
     start = np.array([0., 0., line.width-5, line.height*.84, 0., .12, 1.])
     target = (255-guide).astype('f')/255
@@ -108,9 +107,7 @@ def fit(font, line, guide, gap=0):
         return np.stack([(error(params+v)-base)/d for v, d in zip(np.diag(steps), steps)], 1)
 
     bounds = np.array([5, 5, 8, min(6, line.height*.32), 5, .52, .52])
-    result = least_squares(error, start, jac=jac, bounds=(start-bounds, start+bounds),
-                           loss='soft_l1', f_scale=.16, max_nfev=24)
-    p = result.x
+    p = bounded_fit.solve(error, start, jac, start-bounds, start+bounds, scale=1., f_scale=.16, most=24)
     alpha = stamp(p, 8)
     zone = qa.grow(alpha > .1, 2)
     predicted = cv2.GaussianBlur(alpha, (9, 9), p[-1])

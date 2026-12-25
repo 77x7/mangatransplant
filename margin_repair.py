@@ -835,7 +835,7 @@ def read_row(crop, poly):
 
     if not second_reader.available():
         return ""
-    reads = {" ".join(second_reader.tesseract(second_reader.crop(crop, poly, s)).split()) for s in (3, 2)}
+    reads = set(second_reader.tesseract([second_reader.crop(crop, poly, s) for s in (3, 2)]))
     plain = {second_reader.plain(r) for r in reads}
     text = min(reads, key=len)
     words = re.findall(r"[A-Za-z']+", text)

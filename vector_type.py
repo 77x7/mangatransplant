@@ -10,7 +10,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import ImageFont
+from PIL import Image, ImageFont
 
 FACES = ("Roman", "Italic", "Bold Italic")
 SIZE = 96
@@ -173,7 +173,8 @@ class Fonts:
         f = self.faces[face]
         mask, (x, y) = f.getmask2(ch, mode="L", anchor="ls")
         return (
-            np.asarray(mask, dtype=np.uint8).reshape(mask.size[::-1]),
+            # As an image it is copied in one go, and not pixel by pixel.
+            np.array(Image.Image()._new(mask)) if all(mask.size) else np.zeros(mask.size[::-1], "uint8"),
             x,
             y,
             f.getlength(ch),
