@@ -844,8 +844,10 @@ class Typesetter:
         }
 
     def closer(self, result, target, box, blur, ink):
-        """The same type fitted from another box, where a line fits a bit loosely and that is much better.
+        """The same font typed another way or fitted from another box, where a line fits a bit loosely
+        and that is much better.
 
+        A series prefers one form of each letter, but its names and shouts can start with the other.
         The box around the print can be off by more than a fit moves.
         """
         info, best = result[1], result
@@ -855,6 +857,14 @@ class Typesetter:
         if not found or not .9 <= info["score"] < TYPED_LOOSELY:
             return None
         engine, face = found[0]
+        if engine.try_forms or engine.preferences[face]:
+            text = "".join(c if c == "i" else c.upper() for c in info["glyphs"])
+            for typed in typed_forms(text):
+                option = typed != info["glyphs"] and engine.fit(
+                    text, target, box, face, blur, ink, only_face=face, variant=typed)
+                if option and option[1]["score"] > max(best[1]["score"], info["score"] + .003):
+                    best = option
+        typed = best[1]["glyphs"]
         x, y, w, h = box
         for dx, dy, dw, dh in ((0, -2, 0, 2), (0, 0, 0, 2), (0, 2, 0, -2), (0, 0, 0, -2),
                                (-3, 0, 3, 0), (0, 0, 3, 0), (3, 0, -3, 0), (0, 0, -3, 0)):
@@ -862,7 +872,7 @@ class Typesetter:
             if (min(start[2:]) < 8 or start[0] + start[2] > target.shape[1]
                     or start[1] + start[3] > target.shape[0]):
                 continue
-            option = engine.fit(info["glyphs"], target, start, face, blur, ink, only_face=face, variant=info["glyphs"])
+            option = engine.fit(typed, target, start, face, blur, ink, only_face=face, variant=typed)
             if option and option[1]["score"] > max(best[1]["score"], info["score"] + .003):
                 best = option
         return best if best is not result else None
