@@ -9088,6 +9088,8 @@ def main(argv=None):
                     help="retain identified source sound effects and suppress their English counterparts")
     ap.add_argument("--vector-fonts", type=Path, metavar="FILE",
                     help="fit verified dialogue using a local TTF, OTF, Wild Words ZIP or Meanwhile ZIP")
+    ap.add_argument("--keep-scan", action="store_true",
+                    help="use --vector-fonts only to read lines. retype.py sets the type of the finished pages")
     ap.add_argument("--font-inventory", type=Path, metavar="JSON",
                     help="compare local inventory faces per line against the --vector-fonts baseline")
     ap.add_argument("--type-series", help="lettering profile name, inferred from English page names by default")
@@ -9139,7 +9141,11 @@ def main(argv=None):
     ap.add_argument("--resume", action="store_true",
                     help="keep the state of each finished page in the output folder and continue there. "
                          "The caller must use a new folder for other inputs, options or code")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="processes which make pages at once, with --resume (about 3 GB of memory each)")
     a = ap.parse_args(argv)
+    if a.workers > 1 and not a.resume:
+        ap.error("--workers needs --resume")
     if a.strict_chapter:
         a.verify = True
     if a.font_inventory and not a.vector_fonts:
@@ -9237,7 +9243,15 @@ def main(argv=None):
     scales = [np.hypot(M[0, 0], M[1, 0]) for entries in inputs.values() for _, _, M in entries]
     print(f"resolution gain: {np.median(scales):.2f}x")
 
-    sr = SuperRes(a.sr) if a.sr else None
+    # Each worker loads its own models. Asking whether there is a card must not start a session here.
+    split = a.workers > 1
+    sys.path.insert(0, str(Path(__file__).resolve().parent))  # Also with python -P.
+    from page_workers import Later, claimed, share_pages
+    if split:
+        os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] = "1"
+        sr = Later(lambda: SuperRes(a.sr), screentone="mangajanai" in str(a.sr).lower()) if a.sr else None
+    else:
+        sr = SuperRes(a.sr) if a.sr else None
     donors = Donors(a.donor) if a.donor and not a.no_rebuild else None
     detector = None
     vision_data = {}
@@ -9245,12 +9259,13 @@ def main(argv=None):
     if a.vector_fonts:
         import vector_type
         series = a.type_series or vector_type.infer_series(en_pages[0])
-        typesetter = vector_type.Typesetter(a.vector_fonts, a.type_model, series=series,
+        typesetter = vector_type.Typesetter(a.vector_fonts, a.type_model, "cpu" if split else None, series=series,
                                             inventory=a.font_inventory)
     if a.comic_vision:
         import comic_vision
-        detector = comic_vision.Detector(a.comic_vision, a.comic_vision.parent / "vision-cache")
-        print(f"comic vision: {detector.device} {detector.dtype}")
+        detector = Later(lambda: comic_vision.Detector(a.comic_vision, a.comic_vision.parent / "vision-cache"))
+        if not split:
+            print(f"comic vision: {detector.device} {detector.dtype}")
     if donors:
         print(f"donor editions: {len(a.donor)} ({', '.join(str(len(e)) for e in donors.eds)} pages)")
 
@@ -9357,7 +9372,7 @@ def main(argv=None):
             return cv2.resize(up, None, fx=shrink, fy=shrink, interpolation=cv2.INTER_AREA)
 
         sr_pool = ThreadPoolExecutor(max_workers=1)
-        for k in sorted(set(prep) - set(kept)):
+        for k in sorted(set(prep) - set(kept)) if not split else ():
             for i, en, Wf, Ws, S, asc in prep[k]:
                 if i not in sr_pages:
                     sr_pages[i] = sr_pool.submit(upscale_one, i, en, S)
@@ -9435,7 +9450,9 @@ def main(argv=None):
         src_end = False
         items = []
         for i, en, Wf, Ws, S, asc in prep[k]:
-            en_sr = sr_pages.pop(i).result() if sr else None
+            en_sr = None
+            if sr:
+                en_sr = sr_pages.pop(i).result() if i in sr_pages else upscale_one(i, en, S)
             items.append((en, en_sr, Wf, Ws, S, cv2.LUT(asc, page_lut)))
         if os.environ.get("MT_DUMP"):  # dev: save one page's compositing inputs
             with open(Path(os.environ["MT_DUMP"]) / f"page_{k:03d}.pkl", "wb") as fh:
@@ -9668,7 +9685,7 @@ def main(argv=None):
                     gray[y:v, x:u] = print_
                 proof.reopened |= mended | cleaned
                 proof.mark_reference_art(mended)
-            if typesetter is not None:
+            if typesetter is not None and not a.keep_scan:
                 info["scan_contours"] = []
                 import second_reader
                 info["vector_type"] = typesetter.apply(
@@ -9787,6 +9804,16 @@ def main(argv=None):
     # pages side by side (OpenCV, numpy and torch release the GIL); the first two alone, as
     # they measure each donor edition's sharpness that decides which later pages align
     order = list(prep)
+    if split and states and len(kept) < len(order):
+        def make_pages(claims):
+            for k in order:
+                if k not in kept and claimed(claims, k):
+                    page_state(k)
+
+        sys.stdout.flush()
+        share_pages(make_pages, min(a.workers, len(order) - len(kept)), out)
+        # From here on they are finished pages of an earlier run. A missing one is made up below.
+        kept.update((k, state) for k in order if k not in kept and (state := states.load(k)) is not None)
     counts = [page_state(k) for k in order[:2]]
     with ThreadPoolExecutor(max_workers=PAGE_WORKERS) as ex:
         counts += list(ex.map(page_state, order[2:]))
@@ -9976,10 +10003,10 @@ def main(argv=None):
                           f'{r["x"]},{r["y"]},{r["w"]},{r["h"]}')
                 print(f"verify: ignored {ignored} tiny detection(s)")
     print(f"wrote {len(plan)} pages to {out}")
-    if detector:
+    if detector and not split:
         print(f"comic vision: {detector.inferred} views on {detector.device} in "
               f"{detector.seconds:.2f}s, {detector.hits} cache hits")
-    if sr:
+    if sr and not split:
         print(f"sr: {sr.name} on {'cuda' if sr.cuda else 'cpu'}: {sr_stats['time']:.1f}s of upscaling "
               f"for {sum(len(v) for v in prep.values())} pages, peak {sr_stats['peak'] / 2**20:.0f} MiB VRAM")
     return plan if verified else None

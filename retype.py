@@ -19,6 +19,7 @@ import numpy as np
 import closing
 import final_check
 import margin_repair
+from page_workers import claimed, share_pages
 import other_editions
 import second_reader
 import transplant
@@ -1181,38 +1182,6 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     result = image.copy()
     result[..., :3][total] = out[total][:, None]
     return result, report
-
-
-def share_pages(work, workers, out):
-    """Run work(claims) in several processes, which take the next page nobody has begun.
-
-    They are split off after everything is loaded, so that they share it.
-    """
-    import multiprocessing
-    import tempfile
-
-    cv2.setNumThreads(1)  # Threads would not outlive the split, and cost more than they give on lines of text.
-    context = multiprocessing.get_context("fork")
-    with tempfile.TemporaryDirectory(prefix="claims-", dir=out) as claims:
-        running = [context.Process(target=work, args=(claims,)) for _ in range(workers)]
-        try:
-            for p in running:
-                p.start()
-            for p in running:
-                p.join()
-        finally:
-            for p in running:
-                if p.is_alive():
-                    p.kill()
-
-
-def claimed(claims, number):
-    """Whether this process may do the page: the first one to ask gets it."""
-    try:
-        os.close(os.open(Path(claims) / str(number), os.O_CREAT | os.O_EXCL))
-        return True
-    except FileExistsError:
-        return False
 
 
 def main(argv=None):
