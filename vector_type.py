@@ -848,23 +848,29 @@ class Typesetter:
         and that is much better.
 
         A series prefers one form of each letter, but its names and shouts can start with the other.
-        The box around the print can be off by more than a fit moves.
+        A short line can have been taken for another weight of the font. The box around the print
+        can be off by more than a fit moves.
         """
         info, best = result[1], result
         engines = [self, *(e for e, _ in self.search.faces)] if self.search else [self]
-        found = [(e, e.fonts.styles.index(info["face"])) for e in engines
-                 if e.fonts.family == info["family"] and info["face"] in e.fonts.styles]
-        if not found or not .9 <= info["score"] < TYPED_LOOSELY:
+        styles = [(e, k) for e in engines if e.fonts.family == info["family"] for k in range(len(e.fonts.styles))]
+        own = next(((e, k) for e, k in styles if e.fonts.styles[k] == info["face"]), None)
+        if not own or not .9 <= info["score"] < TYPED_LOOSELY:
             return None
-        engine, face = found[0]
-        if engine.try_forms or engine.preferences[face]:
-            text = "".join(c if c == "i" else c.upper() for c in info["glyphs"])
+        text = "".join(c if c == "i" else c.upper() for c in info["glyphs"])
+        taken = own
+        for style in [own, *(k for k in styles if k != own)]:
+            engine, face = style
+            if not engine.try_forms and not engine.preferences[face]:
+                continue
+            margin = .003 if style == own else .006
             for typed in typed_forms(text):
-                option = typed != info["glyphs"] and engine.fit(
-                    text, target, box, face, blur, ink, only_face=face, variant=typed)
-                if option and option[1]["score"] > max(best[1]["score"], info["score"] + .003):
-                    best = option
-        typed = best[1]["glyphs"]
+                if style == own and typed == info["glyphs"]:
+                    continue
+                option = engine.fit(text, target, box, face, blur, ink, only_face=face, variant=typed)
+                if option and option[1]["score"] > max(best[1]["score"], info["score"]) + margin:
+                    best, taken = option, style
+        (engine, face), typed = taken, best[1]["glyphs"]
         x, y, w, h = box
         for dx, dy, dw, dh in ((0, -2, 0, 2), (0, 0, 0, 2), (0, 2, 0, -2), (0, 0, 0, -2),
                                (-3, 0, 3, 0), (0, 0, 3, 0), (3, 0, -3, 0), (0, 0, -3, 0)):
