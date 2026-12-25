@@ -87,10 +87,10 @@ def printed(finding, ours, prints):
                for image, valid in prints)
 
 
-def beside_effect(finding, effects):
+def beside_effect(finding, effects, share=0.7):
     """Whether a loss lies on a whole effect of the foreign edition, where English shows its own."""
     x, y, u, v = finding["box"]
-    return finding["kind"] in ("lost ink", "smudged") and float(effects[y:v, x:u].mean()) > 0.7
+    return finding["kind"] in ("lost ink", "smudged") and float(effects[y:v, x:u].mean()) > share
 
 
 def closing_plate(finding, read, rows, height):
@@ -170,8 +170,11 @@ def judge_page(job):
     names = retype.effect_labels(english, job["report"].get("suppressed_labels"))
     # The same word can also be one which the first pass lettered in English. That has to be there.
     placed, where = retype.placed_names(ref.astype("uint8"), source, base, names)
-    seen &= ~retype.redrawn_effects(ref.astype("uint8"), source, ours, [b for _, b in names],
-                                    [b for _, b in english if not any(b is k for _, k in names)]) | where
+    # The lettering pass went by the same look. What the first pass shows is no missing effect.
+    others = [b for _, b in english if not any(b is k for _, k in names)]
+    missing = np.logical_and(*(retype.redrawn_effects(ref.astype("uint8"), source, image, [b for _, b in names], others)
+                               for image in (ours, base)))
+    seen &= ~missing | where
     read = [(r["text"], [int(r["x"]), int(r["y"]), int(r["x"] + r["w"]), int(r["y"] + r["h"])]) for r in job["read"]]
     records = job["retype"].get("records", [])
     found = check.art(ours, ref, source, seen)
@@ -200,7 +203,11 @@ def judge_page(job):
                                     [b for _, b in placed])]
     if any(f["kind"] in ("lost ink", "smudged") for f in found):
         effects = retype.kept_effects(ref.astype("uint8"), source, ours)
-        found = [f for f in found if not beside_effect(f, effects)]
+        # What an effect left of an English letter beside it was taken away on purpose.
+        rest, count = retype.without_torn_letters(base, source, ref.astype("uint8"), qa.grow(effects, 14))
+        gone = rest != base if count else np.zeros(base.shape, bool)
+        found = [f for f in found if not beside_effect(f, effects)
+                 and not (f["kind"] == "lost ink" and beside_effect(f, gone, 0.35))]
     if job["donors"] and any(f["kind"] in ("lost ink", "smudged") for f in found):
         prints = [(d[0], d[1] > 0) for d in editions()]
         found = [f for f in found if not printed(f, ours, prints)]

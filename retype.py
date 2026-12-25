@@ -375,15 +375,20 @@ def rebuild_art(page, ref, sources, lines, seen, series="", donors=None):
     if not (hole | drawn).any():
         return page, dict(rebuilt=0)
     size, given = int((hole | drawn).sum()), None
+    # A thin line over a screen is drawn last, on real print of that screen.
+    plain, ink, own = print_quilt.thin_lines(ref, hole | drawn)
+    own &= hole | drawn
+    hole, drawn = hole & ~own, drawn & ~own
     if donors is not None:
         # What another edition shows needs no rebuilding. Even drawn lines come from print.
         page, given = other_editions.fill(
             source, ref, page, hole, letters, donors(source, max(pairs)[1]), lines=drawn)
         hole, drawn = hole & ~given, drawn & ~given
-        if not (hole | drawn).any():
+        if not (hole | drawn | own).any():
             return page, dict(rebuilt=size, donated=1.0, real_print=1.0)
-    out, real = print_quilt.rebuild(source, ref, page, hole, bare,
-                                    lines=drawn)
+    hole |= own
+    out, real = print_quilt.rebuild(source, plain, page, hole, bare, lines=drawn)
+    out = np.where(own, np.rint(out * (1 - ink)), out).astype("uint8")
     return out, dict(rebuilt=size, **({} if given is None else dict(donated=round(float(given.sum()) / size, 3))),
                      real_print=round(float(real[hole].mean()), 3) if hole.any() else 0.0)
 
@@ -417,7 +422,10 @@ def removed_text(page, source, rows=(), reach=15):
 def without_residue(page, ref, original):
     """Ink or gaps which neither English nor the first pass has come from the foreign lettering."""
     ones = np.ones((5, 5), "uint8")
-    ink = (page < 140) & (cv2.erode(ref, ones) > 190) & (original > 200)
+    ink = (page < 140) & (cv2.erode(ref, ones) > 190)
+    # New dots of a screen stand elsewhere than the old ones. No pen draws as fine as they are.
+    drawn = cv2.dilate(cv2.morphologyEx(ink.astype("uint8"), cv2.MORPH_OPEN, np.ones((3, 3), "uint8")), ones) > 0
+    ink &= (drawn | (cv2.erode(ref, ones) > 240)) & (original > 200)
     gap = (page > 110) & (cv2.dilate(ref, ones) < 60) & (original < 50)
     return np.where(qa.grow(ink, 2) & (original > 200) | qa.grow(gap, 2) & (original < 50), original, page)
 
@@ -512,6 +520,7 @@ def redrawn_effects(ref, source, page, labels=(), dialogue=()):
     dialogue are the boxes of all other English lines.
     """
     removed = removed_text(page, source)
+    changed = cv2.absdiff(page, source) > 60
     named = np.zeros(ref.shape, bool)
     for x, y, u, v in labels:
         m = round(2.5 * (v - y))
@@ -544,6 +553,11 @@ def redrawn_effects(ref, source, page, labels=(), dialogue=()):
         # What both editions print at the same place is the drawing, whatever was removed around it.
         shared = count(cv2.dilate((s < 110).astype("uint8"), np.ones((3, 3), "uint8")) > 0) > 0.8 * size
         gone |= strokes & ~seen & ~shared & (count(near) > 0.5 * size)
+        if r is not ref:
+            # The hole in a letter of the logo looks like this too. The first pass took it from
+            # the English page as a whole, which it never does with an effect.
+            shown = count((255 - page < 110) & changed) > 0.2 * size
+            gone &= ~(shown & (count(cv2.dilate((page > 145).astype("uint8"), np.ones((3, 3), "uint8")) > 0) > 0.95 * size))
         if gone.any():
             result |= qa.grow(gone[labels_], 6)
     # On black the strokes are thin and fuzzy at this size. The drawing shows there in both
@@ -576,6 +590,39 @@ def kept_effects(ref, source, page):
     large = stats[:, 4] >= 40
     large[0] = False
     return same & qa.grow(large[labels], 12)
+
+
+def without_torn_letters(page, source, ref, effects):
+    """Remove strokes of English letters whose other strokes gave way to a kept effect.
+
+    An effect which stays in the foreign edition's redraw can be narrower than the English one.
+    """
+    ink = page < 170
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype("uint8"))
+    _, letters, _, _ = cv2.connectedComponentsWithStats((ref < 130).astype("uint8"))
+    touched = np.bincount(labels[effects], minlength=n)
+    printed = np.bincount(labels[source < 200], minlength=n)
+    out, count = page.copy(), 0
+    for k in np.flatnonzero((touched > 0) & (printed == 0) & (stats[:, 4] >= 25)):
+        x, y, w, h, _ = stats[k]
+        if not k or max(w, h) > 90:
+            continue
+        sl = np.s_[max(0, y - 90) : y + h + 90, max(0, x - 90) : x + w + 90]
+        mine = labels[sl] == k
+        # Only on plain paper, where nothing but lettering can be cut into pieces.
+        if source[sl][qa.grow(mine, 2)].min() < 170 or np.median(ref[sl][qa.grow(mine, 5) & ~qa.grow(mine, 2)]) < 230:
+            continue
+        hit = letters[sl][mine]
+        if (hit > 0).mean() < 0.4:
+            continue
+        # Its letter in the scan, and how much of that is there at all.
+        letter = letters[sl] == np.bincount(hit[hit > 0]).argmax()
+        if letter.sum() > 4000 or ink[sl][letter].mean() > 0.75:
+            continue
+        gone = qa.grow(mine, 2)
+        out[sl][gone] = source[sl][gone]
+        count += 1
+    return out, count
 
 
 def effect_labels(lines, suppressed):
@@ -1005,6 +1052,74 @@ def restore_lettering(page, ref, lines, scan, kept=None, effects=None):
     return out, sum(broken)
 
 
+def crisp(page, ref, lines, fixed, source=None):
+    """Give solid shapes beside lettering their hard edges back.
+
+    What only the small English scan shows, such as black cloth between two words or a line
+    which no font fits, is soft. Ink and paper have no greys between them, so the outline can be
+    drawn harder. Only shapes with a black core count: a screen is grey in that scan, and faint
+    strokes would be lost. fixed marks type, and what equals the foreign source is print already.
+    """
+    zone = np.zeros(page.shape, bool)
+    for _, (x, y, u, v), poly, h in lines:
+        q = np.asarray(poly) + (x, y)
+        m = round(0.5 * h)
+        zone[max(0, q[:, 1].min() - m) : q[:, 1].max() + m, max(0, q[:, 0].min() - m) : q[:, 0].max() + m] = True
+    zone &= type_area(page.shape, lines) & ~fixed & (cv2.blur(((ref < 60) | (ref > 205)).astype("f"), (25, 25)) > 0.55)
+    # The grey of a soft edge lies between black and white. Other grey is texture, such as
+    # foliage, which would turn into black blots.
+    texture = (ref > 70) & (ref < 195) & ~(qa.grow(ref < 60, 3) & qa.grow(ref > 205, 3))
+    texture |= (ref > 30) & (ref <= 70) & ~qa.grow(ref > 170, 4)
+    zone &= cv2.blur(texture.astype("f"), (15, 15)) < 0.1
+    if source is not None:
+        zone &= qa.grow(cv2.absdiff(page, source) > 24, 1)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(((page < 200) & zone).astype("uint8"))
+    grey = cv2.erode(((page > 45) & (page < 215)).astype("uint8"), np.ones((2, 2), "uint8")) > 0
+    core = np.bincount(labels[page < 70], minlength=n)
+    soft = np.bincount(labels[grey], minlength=n)
+    pen = np.bincount(labels[cv2.erode((page < 110).astype("uint8"), np.ones((3, 3), "uint8")) > 0], minlength=n)
+    good = (stats[:, 4] >= 80) & (core >= 9) & (soft >= 3) & (pen > 0)
+    good[0] = False
+    take = zone & qa.grow(good[labels], 2)
+    level = page.astype("f")
+    # A gap too small for that scan never got black in it. It is as black as the cloth around.
+    # A full stop stands alone on paper. Dots of a screen have neither beside them.
+    cloth = cv2.dilate(cv2.erode((page < 60).astype("uint8"), np.ones((7, 7), "uint8")), np.ones((41, 41), "uint8")) > 0
+    low = np.full(n, 255.0)
+    np.minimum.at(low, labels.ravel(), page.ravel())
+    speck = (stats[:, 4] < 80) & (low < 165)
+    speck[0] = False
+    for k in np.flatnonzero(speck):
+        x, y, w, h = stats[k][:4]
+        sl = np.s_[max(0, y - 6) : y + h + 6, max(0, x - 6) : x + w + 6]
+        mark = labels[sl] == k
+        if not grey[sl][mark].any():
+            continue
+        # The English scan has no dots of a screen, so a dark spot on paper there is a mark.
+        ring = np.median(ref[sl][qa.grow(mark, 5) & ~qa.grow(mark, 2)])
+        spot = ref[sl][mark].min()
+        alone = low[k] < 110 and spot < 110 and ring > 215
+        if not alone and not (cloth[sl][mark].all() and spot < min(130, max(ring - 40, 90))):
+            continue
+        around = qa.grow(mark, 2) & zone[sl]
+        level[sl][around] = 255 - (255 - level[sl][around]) * 255 / (255 - low[k])
+        take[sl] |= around
+    # Edges of real print are hard already, and dots of a screen beside a shape are no part of it.
+    take &= qa.grow(grey, 3) & qa.grow(ref < 150, 3)
+    out = page.copy()
+    out[take] = np.rint(((level[take] - 125) * 2.6 + 125).clip(0, 255)).astype("uint8")
+    return out
+
+
+def type_area(shape, lines):
+    """Where setting these lines may change the page. A change elsewhere is a mistake."""
+    near = np.zeros(shape, bool)
+    for _, (x, y, u, v), _, h in lines:
+        m = round(1.7 * h)
+        near[max(0, y - 6) : v + 6, max(0, x - m) : u + m] = True
+    return near
+
+
 def on_black(ref, line):
     """Whether a line is white lettering on solid black. A white keyline does not count."""
     text, (x, y, u, v), poly, height = line
@@ -1157,6 +1272,8 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         page, report["restored"] = restore_lettering(
             page, ref, lines, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"),
             sources[own] if keep_sfx and same else None, effects)
+    if keep_sfx and sources and effects is not None:
+        page, report["torn"] = without_torn_letters(page, sources[own], ref, effects)
     ref, settled = settle(ref, page, lines)
     # Only lettering which stands on the page already may be replaced.
     there = [row[4] > 0.8 and standing(ref, page, row[:4]) is not False for row in settled]
@@ -1174,6 +1291,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             255 - ref, negative, white, np.ones(page.shape, bool), contours=[],
             reader=lambda g, l: second_reader.check(g, l, 2))]
         out = 255 - negative
+    out = crisp(out, ref, lines, out != before, sources[own] if sources and same else None)
     if keep_sfx and sources and same:
         import page_audit
         out = with_marks(out, ref, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"), records)
@@ -1186,17 +1304,15 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         # Beyond the English scan the guide is blank, which says nothing about the page.
         out = np.where(seen & ~foreign_plate(page.shape, found[i] if found else ()), cleared, out) if keep_sfx else cleared
         before = np.where(out == 255, 255, before)  # Clearing is no stray typesetting.
-    near = np.zeros(page.shape, bool)
-    for _, (x, y, u, v), _, h in lines:
-        m = round(1.7 * h)
-        near[max(0, y - 6) : v + 6, max(0, x - m) : u + m] = True
+    near = type_area(page.shape, lines)
     changed = out != before
     total = out != original
     report.update(
         lines=len(lines), typeset=sum(bool(r["accepted"]) for r in records),
         stray=int((changed & ~near).sum()), changed=int(changed.sum()),
         records=[{k: r.get(k) for k in ("text", "box", "accepted", "family", "face", "score", "reason",
-                                        "reading", "glyphs", "second_reader", "white")} for r in records])
+                                        "reading", "glyphs", "second_reader", "white", "neighbour_fit")} | dict(
+            decision=(r.get("search") or {}).get("decision")) for r in records])
     if not total.any() or report["stray"]:
         return None, report
     if image.ndim == 2:

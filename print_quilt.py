@@ -21,6 +21,70 @@ def toned(guide, source, clean):
     return sharpened(guide, source, clean)
 
 
+def thin_lines(guide, hole):
+    """Thin lines drawn across an even screen: the guide without them, their ink and their place.
+
+    No other place on the page repeats such a line, but its screen repeats everywhere. So the
+    screen can be real print, and only the line itself has to be drawn after the soft scan.
+    """
+    whole = guide.shape
+    if not hole.any():
+        return guide, np.zeros(whole, "f"), np.zeros(whole, bool)
+    x, y, w, h = cv2.boundingRect(hole.astype("uint8"))
+    box = np.s_[max(0, y - 60) : y + h + 60, max(0, x - 60) : x + w + 60]
+    full, guide, hole = guide, guide[box], hole[box]
+    tone = cv2.medianBlur(guide, 25)
+    depth = cv2.subtract(tone, guide)
+    # Averaged along the line, noise of the scan does not cut it into dashes.
+    along = np.zeros_like(guide)
+    for angle in np.arange(0, np.pi, np.pi / 12):
+        kernel = np.zeros((11, 11), "uint8")
+        dx, dy = round(5 * 16 * np.cos(angle)), round(5 * 16 * np.sin(angle))
+        cv2.line(kernel, (80 - dx, 80 - dy), (80 + dx, 80 + dy), 255, 1, cv2.LINE_AA, 4)
+        cv2.max(along, cv2.filter2D(depth, -1, kernel / kernel.astype("f").sum()), along)
+    rest = guide.astype("f") - tone
+    stroke = np.zeros(guide.shape, bool)
+    # A faint line shows only at a low level, where a darker one already runs into its neighbour.
+    for image, low, high in ((depth, 22, 45), (along, 26, 40), (along, 16, 30)):
+        n, labels, stats, _ = cv2.connectedComponentsWithStats((image > low).astype("uint8"))
+        peak = np.zeros(n, "f")
+        np.maximum.at(peak, labels.ravel(), image.ravel())
+        # A pen line: long, narrow all along, and clearly darker than the screen.
+        side = np.maximum(stats[:, 2], stats[:, 3])
+        keep = (side >= 14) & (peak > high) & (stats[:, 4] < 6.5 * np.hypot(stats[:, 2], stats[:, 3]))
+        keep[0] = False
+        # Without the lines the place must be an even screen.
+        calm = (~qa.grow(keep[labels] | stroke, 3)).astype("f")
+        share = cv2.blur(calm, (25, 25)) + 1e-3
+        mean = cv2.blur(rest * calm, (25, 25)) / share
+        spread = np.sqrt(np.maximum(0, cv2.blur(rest * rest * calm, (25, 25)) / share - mean * mean))
+        even = (spread < 9) & (share > 0.2) & (tone > 90) & (tone < 243)
+        # Each line is judged as a whole, or it would get gaps.
+        good = np.bincount(labels[even], minlength=n) > 0.7 * stats[:, 4]
+        stroke |= (keep & good & (np.bincount(labels[hole], minlength=n) > 0))[labels]
+    # Another drawing beside it stays as it is.
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(((depth > 22) & ~qa.grow(stroke, 1)).astype("uint8"))
+    other = ((stats[:, 4] >= 12) & (np.arange(n) > 0))[labels]
+    near = qa.grow(stroke, 3) & ~(qa.grow(other, 2) & ~qa.grow(stroke, 1))
+    plain = np.where(near, tone, guide)
+    # Print is solid black. The soft line holds as much ink, only spread out.
+    soft = np.where(near, along, 0).astype("f")
+    top = np.maximum(cv2.GaussianBlur(cv2.dilate(soft, np.ones((5, 5), "uint8")), (0, 0), 1.5), 30)
+    mass = cv2.blur(np.where(near, depth, 0) / np.maximum(tone, 1), (9, 9))
+    ink, miss = np.zeros_like(soft), np.full(soft.shape, np.inf, "f")
+    for cut in np.arange(0.45, 1.0, 0.05):
+        trial = np.where(near, np.clip((soft / top - cut) * 3.5 + 0.5, 0, 1), 0).astype("f")
+        off = np.abs(cv2.blur(trial, (9, 9)) - mass)
+        better = off < miss
+        ink[better], miss[better] = trial[better], off[better]
+    if not stroke.any():
+        return full, np.zeros(whole, "f"), np.zeros(whole, bool)
+    result = full.copy(), np.zeros(whole, "f"), np.zeros(whole, bool)
+    for page, part in zip(result, (plain, ink, near)):
+        page[box] = part
+    return result
+
+
 def seam(cost, side):
     """Weights of the new piece across one overlap, cut where both pieces agree best."""
     c = cost if side == "top" else cost.T
