@@ -8,6 +8,7 @@ under removed foreign lettering is rebuilt first. Everything else keeps its exac
 import argparse
 import difflib
 import functools
+import hashlib
 import json
 import os
 import sys
@@ -1205,6 +1206,35 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     return result, report
 
 
+def chapter_pages(a):
+    """(number, name, encoded bytes) of the pages to do, their removed effects, and the English pages on them."""
+    folder = Path(a.chapter)
+    report = folder / ("ahead.json" if a.ahead else "verification.json")
+    rows = json.loads(report.read_text()) if report.is_file() else []
+    if a.ahead:
+        pages = []
+        for row in rows:
+            file = folder / f"{row['page']:03}.png"
+            data = file.read_bytes()
+            if hashlib.sha256(data).hexdigest() == row["sha256"]:  # Or it is being changed right now.
+                pages.append((row["page"] + 1, file.name, data))
+    else:
+        rows = [dict(p, page=p["first_output"]) for p in rows["pages"]] if rows else []
+        pages = [(n, *page) for n, page in enumerate(load(folder), 1)]
+    return ([p for p in pages if not a.pages or p[0] in a.pages],
+            {r["page"]: r.get("suppressed_labels") or [] for r in rows} if a.keep_sfx else {},
+            {r["page"]: r.get("english") or () for r in rows})
+
+
+def digest(number, data, effects, keep_sfx):
+    """What the result of a page depends on, apart from what is the same for the whole chapter."""
+    return hashlib.sha256(json.dumps([number, hashlib.sha256(data).hexdigest(), list(effects), keep_sfx]).encode()).hexdigest()
+
+
+def collect(out, reports):
+    (out / "retype.json").write_text(json.dumps(reports, indent=1, ensure_ascii=False))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("english")
@@ -1222,12 +1252,25 @@ def main(argv=None):
     ap.add_argument("--pages", type=int, nargs="*", help="only these page numbers, from 1")
     ap.add_argument("--resume", action="store_true", help="continue an interrupted run in the same folder")
     ap.add_argument("--workers", type=int, default=1, help="pages done at once, with --resume (about 1.5 GB of memory each)")
+    ap.add_argument("--ahead", action="store_true",
+                    help="only the pages in the chapter's ahead.json, whose first pass is still being checked")
     a = ap.parse_args(argv)
-    if a.workers > 1 and not a.resume:
-        ap.error("--workers needs --resume")
+    if (a.workers > 1 or a.ahead) and not a.resume:
+        ap.error("--workers and --ahead need --resume")
 
     out = Path(a.output)
     out.mkdir(parents=True, exist_ok=a.resume)
+    pages, effects, readers = chapter_pages(a)
+    done = lambda number: out / f"{number - 1:03}.json"
+    digests = {n: digest(n, data, effects.get(n - 1, ()), a.keep_sfx) for n, _, data in pages}
+    if a.resume:
+        for n in digests:
+            if done(n).exists() and json.loads(done(n).read_text()).get("input") != digests[n]:
+                done(n).unlink()  # It was made from another page.
+        if all(done(n).exists() for n in digests):
+            if not a.ahead:
+                collect(out, [json.loads(done(n).read_text()) for n in digests])
+            return
     import vector_type
 
     folder = Path(a.english)
@@ -1251,14 +1294,7 @@ def main(argv=None):
         sources = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in files]
         read = transplant.EnglishWords(files, scale=1).result() or {}
         rows = [read.get(p, []) for p in files]
-    effects, busy = {}, {}
-    first_pass = Path(a.chapter) / "verification.json"
-    if first_pass.is_file():
-        for p in json.loads(first_pass.read_text())["pages"]:
-            if a.keep_sfx:
-                effects[p["first_output"]] = p.get("suppressed_labels") or []
-            busy[p["first_output"] + 1] = sum(len(words[i]) for i in p.get("english") or () if i < len(words))
-    pages = [(n, *page) for n, page in enumerate(load(a.chapter), 1) if not a.pages or n in a.pages]
+    busy = {k + 1: sum(len(words[i]) for i in read if i < len(words)) for k, read in readers.items()}
 
     def own(claims):
         # A page full of words takes longest. Begun last, it would keep everybody waiting.
@@ -1269,9 +1305,8 @@ def main(argv=None):
         """The reports of all pages. With claims, only do pages which no other process does."""
         reports = []
         for number, name, data in own(claims) if claims else pages:
-            done = out / f"{number - 1:03}.json"
-            if a.resume and done.exists():
-                reports.append(json.loads(done.read_text()))
+            if a.resume and done(number).exists():
+                reports.append(json.loads(done(number).read_text()))
                 continue
             image, report = retype_page(typesetter, data, english, words, sources, rows, donors, a.keep_sfx,
                                         effects.get(number - 1, ()))
@@ -1281,11 +1316,12 @@ def main(argv=None):
                 target.write_bytes(data)
             elif not cv2.imwrite(str(target), image):
                 sys.exit(f"could not write {target}")
-            reports.append(dict(report, page=number, source=name, retyped=image is not None))
+            reports.append(dict(report, page=number, source=name, retyped=image is not None,
+                                input=digests[number]))
             if a.resume:
-                part = done.with_suffix(".part")  # A stopped process must not leave half a report.
+                part = done(number).with_suffix(".part")  # A stopped process must not leave half a report.
                 part.write_text(json.dumps(reports[-1], ensure_ascii=False))
-                os.replace(part, done)
+                os.replace(part, done(number))
             print(f"page {number}: {report.get('typeset', 0)}/{report.get('lines', 0)}",
                   report.get("skipped", ""), "rebuilt", report.get("rebuilt", 0), flush=True)
             tidy()
@@ -1298,7 +1334,8 @@ def main(argv=None):
                    lambda p: made[p].exists() and p.exists()) as ahead:
             share_pages(work, a.workers, out, ahead=ahead)
     reports = work()  # What a stopped worker left undone is made up here.
-    (out / "retype.json").write_text(json.dumps(reports, indent=1, ensure_ascii=False))
+    if not a.ahead:
+        collect(out, reports)
 
 
 if __name__ == "__main__":

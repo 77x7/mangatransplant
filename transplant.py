@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -280,17 +281,23 @@ def _split_source_match(en, sources, min_inliers):
     return None
 
 
-def pair_pages(en_feats, th_feats, min_inliers=40):
+def pair_pages(en_feats, th_feats, min_inliers=40, pool=None):
     """Return (English index, source index, transform, inliers) in reading order.
 
     Only adjacent pages on opposite sides may share a source. An English
     spread printed separately gets a pair of source indices. It and sparse
     titles have no single usable transform and retain the English original.
+    With a pool, the most likely matches of the next pages are made meanwhile.
     """
     pairs = []
     halves = {}
     start = 0
+    likely = {}
     for i, ef in enumerate(en_feats):
+        for n in range(4) if pool and pairs else ():
+            pair = i + n, start + n
+            if pair not in likely and pair[0] < len(en_feats) and pair[1] < len(th_feats):
+                likely[pair] = pool.submit(match, en_feats[pair[0]], th_feats[pair[1]])
         best = (None, 0, None, None)
         # Try the expected page first, allowing for source-only inserts.
         h, w = ef.img.shape[:2]
@@ -308,7 +315,7 @@ def pair_pages(en_feats, th_feats, min_inliers=40):
             else:
                 regions = ((0, tf),)
             for xoff, region in regions:
-                M, n = match(ef, region)
+                M, n = likely[i, k].result() if region is tf and (i, k) in likely else match(ef, region)
                 if M is None or n <= best[1]:
                     continue
                 M = M.copy()
@@ -1908,7 +1915,6 @@ class Donors:
 
         # editions in parallel threads: SIFT matching and ECC release the GIL (each page's
         # features are cached per path, so threads never race on the same entry's creation result)
-        from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=max(1, min(4, len(self.eds)))) as ex:
             return [r for r in ex.map(one, range(len(self.eds))) if r is not None]
 
@@ -7693,8 +7699,9 @@ class EnglishWords:
         self.hits, self.keys = {}, {}
         cache = Path(LENS_CACHE) if LENS_CACHE else None
         tag = bytes.fromhex(LENS_VERSION)
-        todo = []
-        for i, p in enumerate(paths):
+
+        def prepare(i, p):
+            """Whether the page has to be read, or its text is known."""
             up = str(Path(self.dir.name) / f"{i:03d}.png")
             img = read(p)
             if scale != 1:
@@ -7704,11 +7711,19 @@ class EnglishWords:
                 key = cache / (hashlib.sha1(tag + str(img.shape).encode() + img.tobytes()).hexdigest() + ".json")
                 try:
                     self.hits[up] = json.loads(key.read_text())
-                    continue
+                    return
                 except (OSError, ValueError):
                     self.keys[up] = key
             cv2.imwrite(up, img)
             todo.append(up)
+
+        todo = []
+        paths = list(paths)
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            list(ex.map(prepare, range(len(paths)), paths))
+        # In the order of the pages again.
+        todo.sort()
+        self.ups, self.hits, self.keys = (dict(sorted(d.items())) for d in (self.ups, self.hits, self.keys))
         self.out = open(Path(self.dir.name) / "words.json", "w+")
         self.proc = subprocess.Popen(["node", str(LENS), *todo], stdout=self.out,
                                      stderr=subprocess.PIPE, text=True, cwd=LENS.parent) if todo else None
@@ -8859,6 +8874,18 @@ def patch_residue(out, en_all, en_valid, boxes, pad=8, *, labels=()):
         out[y0:y1, x0:x1][sel] = en_all[y0:y1, x0:x1][sel]
 
 
+def announce(out, pages):
+    """Say which pages are made, for whoever goes on with them while they are being checked.
+
+    A check may still change a page, so that its digest says which one is meant.
+    """
+    rows = [dict(page=k, sha256=hashlib.sha256((out / f"{k:03d}.png").read_bytes()).hexdigest(),
+                 suppressed_labels=labels, english=english) for k, (labels, english) in sorted(pages.items())]
+    part = out / "ahead.part"
+    part.write_text(json.dumps(rows, ensure_ascii=False))
+    os.replace(part, out / "ahead.json")
+
+
 def write_page(path, image):
     if not cv2.imwrite(str(path), image):
         raise OSError(f"cannot write {path}")
@@ -9294,12 +9321,22 @@ def main(argv=None):
 
         early = threading.Thread(target=read_both)
         early.start()
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=4) as ex:  # OpenCV works outside the interpreter lock.
+    split = a.workers > 1
+    fonts = None
+    if a.vector_fonts:
+        import vector_type
+        series = a.type_series or vector_type.infer_series(en_pages[0])
+
+        def load_fonts():
+            return vector_type.Typesetter(a.vector_fonts, a.type_model, "cpu" if split else None, series=series,
+                                          inventory=a.font_inventory)
+    with ThreadPoolExecutor(max_workers=7) as ex:  # OpenCV works outside the interpreter lock.
+        if a.vector_fonts and split:
+            fonts = ex.submit(load_fonts)
         feats = list(ex.map(lambda p: Feat(read(p)), [*en_pages, *th_pages]))
-    en_feats, th_feats = feats[:len(en_pages)], feats[len(en_pages):]
-    del feats
-    pairs = pair_pages(en_feats, th_feats)
+        en_feats, th_feats = feats[:len(en_pages)], feats[len(en_pages):]
+        del feats
+        pairs = pair_pages(en_feats, th_feats, pool=ex if split else None)
 
     for i, k, M, n in pairs:
         if k is None:
@@ -9369,7 +9406,6 @@ def main(argv=None):
     print(f"resolution gain: {np.median(scales):.2f}x")
 
     # Each worker loads its own models. Asking whether there is a card must not start a session here.
-    split = a.workers > 1
     from page_workers import Ahead, Later, ask, asking, share_pages, tidy, turns, wide_pages
     if split:
         os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] = "1"
@@ -9381,10 +9417,7 @@ def main(argv=None):
     vision_data = {}
     typesetter = None
     if a.vector_fonts:
-        import vector_type
-        series = a.type_series or vector_type.infer_series(en_pages[0])
-        typesetter = vector_type.Typesetter(a.vector_fonts, a.type_model, "cpu" if split else None, series=series,
-                                            inventory=a.font_inventory)
+        typesetter = fonts.result() if fonts else load_fonts()
     if a.comic_vision:
         import comic_vision
         detector = Later(lambda: comic_vision.Detector(a.comic_vision, a.comic_vision.parent / "vision-cache"))
@@ -9408,7 +9441,6 @@ def main(argv=None):
     unresolved_end = set()
     # prep maps output indices to [(en index, en, Wf, Ws, S, a)].
     # ECC runs in OpenCV without the GIL: the pages are refined side by side
-    from concurrent.futures import ThreadPoolExecutor
     # (ECC holds little memory, so it gets more threads than the compositing below)
     with ThreadPoolExecutor(max_workers=max(PAGE_WORKERS, REFINE_WORKERS)) as ex:
         refined = ex.map(lambda kv: [(i, en, *refine(source_images[kv[0]], en, M)) for i, en, M in kv[1]],
@@ -9416,6 +9448,9 @@ def main(argv=None):
         prep = dict(zip(inputs, refined))
 
     used = sorted({i for k in prep for i, *_ in prep[k]})
+    order = list(prep)
+    if donors:
+        donors.measure([(cv2.cvtColor(source_images[k], cv2.COLOR_BGR2GRAY), source_index[k]) for k in order])
     # Lens reads the English pages in the background while the GPU upscales them
     if early:
         early.join()  # What it has read is in the cache now.
@@ -9487,7 +9522,6 @@ def main(argv=None):
     if kept:
         print(f"resumed {len(kept)} finished page(s)")
     if sr:
-        from concurrent.futures import ThreadPoolExecutor
 
         def upscale_one(i, en, S):
             if asking():
@@ -9933,9 +9967,6 @@ def main(argv=None):
             return int(np.count_nonzero(dark)), int(np.count_nonzero(outside))
         return 0, 0
 
-    order = list(prep)
-    if donors:
-        donors.measure([(cv2.cvtColor(source_images[k], cv2.COLOR_BGR2GRAY), source_index[k]) for k in order])
     # pages side by side (OpenCV, numpy and torch release the GIL)
     if split and states and len(kept) < len(order):
         sizes = {k: source_images[k].size for k in order if k not in kept}
@@ -9960,6 +9991,8 @@ def main(argv=None):
     counts = [page_state(k) for k in order[:2]]
     with ThreadPoolExecutor(max_workers=PAGE_WORKERS) as ex:
         counts += list(ex.map(page_state, order[2:]))
+    if split and states:
+        announce(out, {k: (sorted({s[-1] for s in suppressed.get(k, ())}), [i for i, *_ in prep[k]]) for k in order})
     clip_num, clip_den = sum(c for c, _ in counts), sum(d for _, d in counts)
 
     clip = 100.0 * clip_num / clip_den if clip_den else 0.0
