@@ -660,6 +660,25 @@ def without_torn_letters(page, source, ref, effects):
     return out, count
 
 
+def without_remains(page, source, boxes, read):
+    """Bring back the print where English has the name of an effect which is not on our page.
+
+    The first pass can have left a sliver of one of its letters. Where the foreign edition has
+    text of its own, what differs from it is meant to.
+    """
+    out = page.copy()
+    for x, y, u, v in boxes:
+        theirs = np.zeros(page.shape, bool)
+        for w in read:
+            theirs[max(0, int(w["y"])) : int(w["y"] + w["h"]), max(0, int(w["x"])) : int(w["x"] + w["w"])] = True
+        if theirs[int(y) : int(v), int(x) : int(u)].mean() > 0.1:
+            continue
+        sl = np.s_[max(0, int(y) - 6) : int(v) + 6, max(0, int(x) - 6) : int(u) + 6]
+        changed = qa.grow(cv2.absdiff(page[sl], source[sl]) > 24, 2) & ~theirs[sl]
+        out[sl][changed] = source[sl][changed]
+    return out
+
+
 def effect_labels(lines, suppressed):
     """The lines which are names of effects this chapter shows in the foreign edition's redraw.
 
@@ -1386,6 +1405,8 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     there = [row[4] > 0.8 and standing(ref, page, row[:4]) is not False for row in settled]
     lines = [row[:4] for row, k in zip(settled, there) if k]
     report["absent"] = [row[0] for row, k in zip(settled, there) if not k]
+    if keep_sfx and sources and same and found:
+        page = without_remains(page, sources[own], [row[1] for row, k in zip(settled, there) if not k], found[own])
     before, out = page.copy(), page.copy()
     # The typesetter knows black ink on white, so white lettering is set on the negative.
     white = [r for r in lines if on_black(ref, r)]
