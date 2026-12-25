@@ -420,9 +420,12 @@ class Reference:
         keep = np.asarray(keep, dtype=ids.dtype)
         return np.isin(labels, keep), labels, keep, area
 
-    def allow_boxes(self, boxes):
-        """Mark exact post-composite residue boxes as editable for verification."""
-        self.late_editable.extend(tuple(map(int, b)) for b in boxes)
+    def allow_boxes(self, boxes, *, beyond=False):
+        """Mark exact post-composite residue boxes as editable for verification.
+
+        beyond: also past the edge of the English page, where lettering was only taken away.
+        """
+        self.late_editable.extend((*map(int, b), beyond) for b in boxes)
 
     def add(self, original, valid, lines, scale, protected=None, excluded=None):
         use = valid > 0
@@ -461,12 +464,12 @@ class Reference:
         valid = flags & 1 != 0
         protected = flags & 6 != 0
         editable = flags & 8 != 0
-        for x0, y0, x1, y1 in self.late_editable:
+        for x0, y0, x1, y1, beyond in self.late_editable:
             x0, x1 = max(0, x0), min(editable.shape[1], x1)
             y0, y1 = max(0, y0), min(editable.shape[0], y1)
             if x1 > x0 and y1 > y0:
                 sl = np.s_[y0:y1, x0:x1]
-                editable[sl] |= valid[sl] & ~protected[sl]
+                editable[sl] |= (valid[sl] | beyond) & ~protected[sl]
         for x, y, x1, y1 in fills:
             protected[y:y1, x:x1] = True
             editable[y:y1, x:x1] = True

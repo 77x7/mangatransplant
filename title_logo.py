@@ -166,3 +166,51 @@ def heavy_type(page, guide):
     """Large lettering of another edition with its glow, which English does not show."""
     only = solid(page) & (cv2.GaussianBlur(guide, (0, 0), 2) > 110)
     return qa.grow(cv2.morphologyEx(only.astype("uint8"), cv2.MORPH_CLOSE, np.ones((9, 41), "uint8")) > 0, 26)
+
+
+def shaded(guide, source):
+    """Where English shows a logo in shades of grey, such as Ichi the Witch, or an empty mask.
+
+    It is one wide patch of middle tones which the source does not have. The drawing may touch its rim.
+    """
+    found = np.zeros(guide.shape, bool)
+    height = len(guide)
+    page = guide.astype("f")
+    soft = cv2.GaussianBlur(page, (0, 0), height / 1000)
+    far = np.abs(cv2.GaussianBlur(page, (0, 0), height / 400)
+                 - cv2.GaussianBlur(source.astype("f"), (0, 0), height / 400)) > 22
+    grey = (far & (soft > 60) & (soft < 238)).astype("uint8")
+    block = np.ones((9, 9), "uint8")
+    grey = cv2.morphologyEx(cv2.morphologyEx(grey, cv2.MORPH_CLOSE, block), cv2.MORPH_OPEN, block)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(grey)
+    for k in range(1, n):
+        x, y, w, h = stats[k][:4]
+        if not 0.03 * height < h < 0.12 * height or w <= max(2.6 * h, 0.15 * height):
+            continue
+        sl = np.s_[y : y + h, x : x + w]
+        shape = (labels[sl] == k).astype("uint8")
+        edges = cv2.findContours(shape, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
+        whole = cv2.drawContours(np.zeros_like(shape), edges, -1, 1, cv2.FILLED) > 0
+        tones, dark = page[sl][whole], (soft[sl][whole] < 140).mean()
+        # Lettering has little between black and white, and a dot screen has no dark rim.
+        if whole.mean() > 0.4 and 0.1 < dark < 0.65 and ((tones > 70) & (tones < 235)).mean() > 0.7:
+            found[sl] |= whole
+    return found
+
+
+def print_shaded(image, guide, source):
+    """Returns the page with such a logo as English prints it, and the changed area.
+
+    Its shades are no dot screen, and no other edition has them, so the enlarged scan is the best print.
+    """
+    logo = shaded(guide, source)
+    if not logo.any():
+        return image, logo
+    page = guide.astype("f")
+    crisp = np.clip(page * 2.2 - cv2.GaussianBlur(page, (0, 0), len(page) / 1100) * 1.2, 0, 255)
+    # The rim fades into the tone around it.
+    reach = len(page) / 260
+    away = cv2.distanceTransform((~logo).astype("uint8"), cv2.DIST_L2, 5)
+    weight = np.clip(1 - (away - reach / 4) / reach, 0, 1)
+    out = np.rint(image * (1 - weight) + crisp * weight).clip(0, 255).astype("uint8")
+    return out, weight > 0

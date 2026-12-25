@@ -11,6 +11,8 @@ from urllib.request import urlopen
 from fontTools.ttLib import TTFont, TTLibError
 from PIL import ImageFont
 
+from vector_type import with_capitals
+
 DOWNLOADS = {
     "anime-ace": "https://www.1001fonts.com/download/anime-ace.zip",
     "back-issues-bb": "https://www.1001fonts.com/download/back-issues-bb.zip",
@@ -45,6 +47,8 @@ def read_faces(data):
 
 
 def inspect_face(data):
+    digest = hashlib.sha256(data).hexdigest()
+    data = with_capitals(data)
     with TTFont(BytesIO(data)) as face:
         names = face["name"]
         family = names.getBestFamilyName()
@@ -58,7 +62,7 @@ def inspect_face(data):
         "family": family,
         "style": style,
         "uppercase": complete,
-        "sha256": hashlib.sha256(data).hexdigest(),
+        "sha256": digest,
     }
 
 

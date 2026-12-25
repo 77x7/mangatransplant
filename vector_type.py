@@ -65,6 +65,20 @@ def form_text(text, alternate):
     return "".join(ch.lower() if alternate and ch != "I" else ch for ch in text)
 
 
+TYPED_LOOSELY = .985  # Below this similarity the other ways to type a line are tried.
+
+
+def typed_forms(text):
+    """The ways a line in capitals can be typed in a font with a second set of them in the small letters."""
+    small = form_text(text, True)
+    first = re.match(r"[^A-Za-z]*([a-hj-z])", small)  # A capital I would show its bars.
+    ways = [text, small]
+    if first:
+        ways.append(small[: first.start(1)] + first[1].upper() + small[first.end():])
+    ways.append(re.sub(r"(^|(?<=[\s.-]))([a-hj-z])", lambda m: m[2].upper(), small))
+    return list(dict.fromkeys(ways))
+
+
 def override_positions(text):
     for i, ch in enumerate(text):
         if (
@@ -122,6 +136,29 @@ def raise_ascenders(data, ratio):
         return out.getvalue()
 
 
+def with_capitals(data):
+    """The same font with its letters on the capital keys too, where it only has them on the small ones.
+
+    Some comics fonts leave the capitals out. The keys give nothing, or a logo of the maker.
+    """
+    from string import ascii_lowercase, ascii_uppercase
+
+    from fontTools.ttLib import TTFont
+
+    with TTFont(BytesIO(data)) as font:
+        names = font.getBestCmap() or {}
+        if not all(ord(c) in names for c in ascii_lowercase) or len({names[ord(c)] for c in ascii_lowercase}) < 20:
+            return data
+        if len({names.get(ord(c)) for c in ascii_uppercase}) > 1:
+            return data
+        for table in font["cmap"].tables:
+            if table.isUnicode():
+                table.cmap.update({ord(c.upper()): names[ord(c)] for c in ascii_lowercase})
+        out = BytesIO()
+        font.save(out)
+        return out.getvalue()
+
+
 def three_faces(archive):
     """The family of any other archive, which holds exactly its upright, italic and bold italic."""
     from fontTools.ttLib import TTFont
@@ -173,6 +210,7 @@ class Fonts:
                         raise ValueError("Oversized font")
                     raw.append(z.read(info))
         self.face_hashes = [hashlib.sha256(data).hexdigest() for data in raw]
+        raw = [with_capitals(data) for data in raw]
         if ascender:
             raw = [raise_ascenders(data, ascender) for data in raw]
         self.digest = hashlib.sha256(b"".join(raw)).hexdigest()
@@ -558,7 +596,7 @@ class Typesetter:
         ]
 
     def fit(self, text, ref, box, style, blur, ink=None, *, refine_spacing=False,
-            only_face=None, alternate=None):
+            only_face=None, alternate=None, variant=None):
         x, y, w, h = box
         sigma = max(0.5, min(1.8, h * blur))
         target = ref.astype("f")
@@ -584,11 +622,13 @@ class Typesetter:
             profile = self.preferences[face]
             preferred = profile and profile["form"] == "alternate"
             choices = [form_text(text, preferred)]
-            if alternate is not None:
+            if variant is not None:
+                choices = [variant]
+            elif alternate is not None:
                 choices = [form_text(text, alternate)]
             elif not profile and self.try_forms:
                 choices.append(form_text(text, True))
-            for variant in choices:
+            for typed in choices:
                 options = [(1.0, 0)]
                 if " " in text:
                     options.extend([(0.85, 0), (1.15, 0)])
@@ -606,7 +646,7 @@ class Typesetter:
                                for dots in (0.3, 0.6, 0.9)]
                 for space, tracking, *more in options:
                     dots = more[0] if more else 0
-                    layout = lay(face, variant, space, tracking, dots)
+                    layout = lay(face, typed, space, tracking, dots)
                     if layout is None:
                         continue
                     tile = layout[0]
@@ -620,7 +660,7 @@ class Typesetter:
                         cv2.GaussianBlur(tmp.astype("f"), (0, 0), sigma), target
                     )
                     if not best or score > best[0]:
-                        best = (score, face, space, tracking, layout, variant, dots)
+                        best = (score, face, space, tracking, layout, typed, dots)
             if not self.search and best and best[0] > 0.963:
                 break
         if not best or best[0] < 0.75:
@@ -752,7 +792,7 @@ class Typesetter:
                 a, offsets, variants, stroke_override = alternative
                 overrides = [stroke_override]
                 similarity, blur_px = scan_score(a)
-        apostrophe_gap = 0
+        apostrophe_gap, chosen = 0, None
         # A kerned apostrophe can touch a capital in the font but be
         # separate in the scan. Keep the runs on each side fully shaped.
         if (ink is not None and not tracking and not dots and not overrides and similarity >= .90
@@ -770,6 +810,20 @@ class Typesetter:
                 if score >= .975 and score > similarity + .002:
                     a, offsets = option
                     similarity, blur_px, apostrophe_gap = score, measured, gap
+        # A letterer types a name or the start of a sentence with one key of each kind. The rough
+        # comparison above cannot tell these apart. They only matter where the line fits a bit loosely.
+        if (variant is None and alternate is None and self.try_forms and not self.preferences[face]
+                and .9 <= similarity < TYPED_LOOSELY):
+            for other in typed_forms(text):
+                if other == variants:
+                    continue
+                option = self.fit(text, ref, box, face, blur, ink, refine_spacing=refine_spacing,
+                                  only_face=face, variant=other)
+                if (option and option[1]["score"] > similarity + .003
+                        and (passes(option[0]) or not passes(a))):
+                    chosen, a, similarity = option, option[0], option[1]["score"]
+            if chosen:
+                return chosen
         return a, {
             "apostrophe_gap": apostrophe_gap,
             "series": self.series,

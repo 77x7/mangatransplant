@@ -572,8 +572,8 @@ def fit_letters(word, p, target, height, elastic=False):
 
     if (run := word.text.find("...")) >= 0:
         place_ellipsis(word, p, target, shifts, pieces, run, height)
-    elif word.text[-1:] in (".", ",") and len(word.text) > 1:
-        place_period(word, p, target, shifts, pieces, height)
+    elif (end := re.search(r"(?<=\w)[.,](?=[\"”’']?$)", word.text)):  # Also NAUGHT." with its quote
+        place_period(word, p, target, shifts, pieces, end.start(), height)
     for i, ch in enumerate(word.text):
         if ch in "'’" and 0 < i < len(word.text) - 1:
             place_apostrophe(word, p, target, shifts, pieces, i, height)
@@ -662,10 +662,9 @@ def place_ellipsis(word, p, target, shifts, pieces, run, height):
         pieces[i] = q
 
 
-def place_period(word, p, target, shifts, pieces, height):
+def place_period(word, p, target, shifts, pieces, i, height):
     """Letterers tuck a period or comma under T, P, Y or a slanted D. The font's spacing does not."""
-    i = len(word.text) - 1
-    rest = np.max(pieces[:i], axis=0)
+    rest = np.max([q for j, q in enumerate(pieces) if j != i], axis=0)
     ys, xs = np.nonzero(pieces[i] > 0.3)
     if not len(ys):
         return
@@ -845,6 +844,9 @@ def without_stroke(token):
     print can tell, so these are just proposals.
     """
     known = vocabulary()
+    if (marked := re.fullmatch(r"([A-Za-z]{5,})([.,!?]+)", token)):  # AFATHER... beside a drawn hand
+        word, marks = marked.groups()
+        return [word[1:] + marks] if word.lower() not in known and word[1:].lower() in known else []
     if not re.fullmatch(r"[A-Za-z]{4,}", token) or token.lower() in known:
         return []
     return [w for w in (token[:-1], token[1:]) if w.lower() in known]
@@ -1715,6 +1717,9 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                 if unknown_word(reading):
                     # No dictionary can tell PORORON from DORORON, so the print has to.
                     floor = max(floor, UNKNOWN_SCORE)
+                if re.search(r"\w\.\.\.\w", reading):
+                    # What follows the dots can be set in another style, UPON...OOK with a slanted OOK.
+                    floor = max(floor, 0.96)
                 if score < floor:
                     continue
                 if missing := unprinted(words, guide):

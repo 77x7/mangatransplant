@@ -21,6 +21,7 @@ import closing
 import final_check as check
 import letter_check
 import retype
+import title_logo
 import transplant
 import visual_qa as qa
 
@@ -63,7 +64,16 @@ def kept_effect(finding, ours, source, page, english, known, placed=()):
     return False
 
 
-def spoiled(ours, base, ref, seen, english, least=250):
+def printed_shades(ours, ref, source):
+    """Where English prints a logo in smooth greys and our page shows the very same."""
+    logo = title_logo.shaded(ref, source)
+    if not logo.any():
+        return logo
+    soft = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 3)
+    return qa.grow(logo, len(ref) // 200) & (cv2.blur(np.abs(soft(ours) - soft(ref)), (15, 15)) < 14)
+
+
+def spoiled(ours, base, ref, seen, english, least=250, shades=None):
     """Where the finishing pass left the page worse than it was: washed out tone, flat grey, torn lines."""
     free = seen.copy()
     for text, (x, y, u, v) in english:  # Type which was set anew is compared letter by letter.
@@ -71,6 +81,8 @@ def spoiled(ours, base, ref, seen, english, least=250):
             free[max(0, y - 12) : v + 12, max(0, x - 12) : u + 12] = False
     worse = retype.harmed(ours, base, ref) & free
     grey = retype.flat_grey(ours) & ~retype.flat_grey(base) & seen
+    if shades is not None:
+        grey &= ~shades
     tone = np.abs(ours.astype("f") - base)
     return check.spots(worse, tone, least, "worse than before") + check.spots(grey, tone, 60, "flat grey")
 
@@ -110,7 +122,8 @@ def closing_plate(finding, read, rows, height):
             return bool(transplant.END_PLATE.search(finding["text"]))
         shown = any(transplant.END_PLATE.search(t) and min(c, k[2]) > max(a, k[0]) and min(d, k[3]) > max(b, k[1])
                     for t, k in read)
-        return shown or finding["kind"] == "closing drawing"
+        # The drawing put there comes from another edition, so it is no shifted copy of ours.
+        return shown or finding["kind"] in ("closing drawing", "possible displaced duplicate")
     return False
 
 
@@ -184,7 +197,8 @@ def judge_page(job):
     found += check.confirmed(check.text(read, [e for e in english if not plate(*e)], job["known"]), ours, ref)
     found += check.lines(ours, ref, records) + check.marks(ours, ref.astype("uint8"), records)
     strip = qa.grow(retype.foreign_plate(ours.shape, job["source_read"]), 70)  # Taken away on purpose.
-    found += spoiled(ours, base, ref.astype("uint8"), seen & ~strip, english)
+    found += spoiled(ours, base, ref.astype("uint8"), seen & ~strip, english,
+                     shades=printed_shades(ours, ref.astype("uint8"), source))
     found += check.torn(ours, ref.astype("uint8"), source, seen,
                         [b for t, b in english if check.words(t)])
     odd = check.spelling(records, job["known"])

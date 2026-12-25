@@ -477,6 +477,41 @@ def harmed(page, original, guide):
     return out
 
 
+def true_tone(guide, source, untouched, step=8, least=1500):
+    """The tone each shade of the English scan has in the sharp print, learned where the page still is that print.
+
+    A light screen can be ten levels lighter in the scan. Returns the tone and where it is known.
+    """
+    wide, printed = (cv2.GaussianBlur(i.astype("f"), (0, 0), 4) for i in (guide, source))
+    calm = cv2.morphologyEx(wide, cv2.MORPH_GRADIENT, np.ones((15, 15), "uint8")) < 14
+    calm &= cv2.erode(untouched.astype("uint8"), np.ones((25, 25), "uint8")) > 0
+    bins = (wide / step).astype(int)
+    target, known = wide.copy(), np.zeros(guide.shape, bool)
+    for k in range(140 // step, 240 // step + 1):
+        here = bins == k
+        learn = here & calm
+        if learn.sum() < least:
+            continue
+        moves = (printed - wide)[learn]
+        if np.subtract(*np.percentile(moves, (75, 25))) > 9:
+            continue  # One shade of the scan is several in the print.
+        target[here] += np.median(moves)
+        known |= here
+    return target, known
+
+
+def without_bleaching(page, original, guide, source, least=4):
+    """Take back repairs which followed the lighter tone of the scan and left the dots of a screen too pale."""
+    target, known = true_tone(guide, source, cv2.absdiff(original, source) < 24)
+    known &= cv2.erode(known.astype("uint8"), np.ones((3, 3), "uint8")) > 0
+    if not known.any():
+        return page
+    off = lambda image: cv2.blur(np.abs(cv2.GaussianBlur(image.astype("f"), (0, 0), 4) - target), (15, 15))
+    changed = cv2.absdiff(page, original) > 24
+    worse = known & (off(page) > off(original) + least) & qa.grow(changed, 3)
+    return np.where(qa.grow(worse, 6), original, page)
+
+
 def without_harm(page, original, guide):
     """Take back every repair which made the page worse, with the whole stroke or patch it belongs to."""
     worse = harmed(page, original, guide)
@@ -1018,15 +1053,17 @@ def without_tips(page, before, records):
     return out
 
 
-def restore_lettering(page, ref, lines, scan, kept=None, effects=None):
+def restore_lettering(page, ref, lines, scan, kept=None, effects=None, first=None):
     """Show small lettering which the transplant broke as English prints it.
 
     Without this a line which cannot be typeset stays unreadable.
     kept is the foreign page whose own sound effects were left in on purpose. Where our page
     still shows it, English lettering was never meant to stand. effects marks their strokes:
     a Japanese one read together with a line of English is not part of that line.
+    first is the page before its art was rebuilt. Where that shows the line unbroken it is the
+    better print: over a dot screen the scan would bring a white box along.
     """
-    out, zones, broken = page.copy(), [], []
+    out, zones, broken, whole = page.copy(), [], [], []
     for text, (x, y, u, v), poly, h in lines:
         if transplant.END_PLATE.search(text):
             continue
@@ -1036,11 +1073,16 @@ def restore_lettering(page, ref, lines, scan, kept=None, effects=None):
         zone = qa.grow(zone > 0, 1)
         if effects is not None:
             zone &= ~effects[sl]
-        p, g = (cv2.GaussianBlur(i[sl], (0, 0), 1).astype(int) for i in (page, ref))
         ink = zone & (ref[sl] < 128)
-        # Best agreement over small moves, since lettering may stand a little beside the guide.
-        lost = min(float((np.roll(p, move, (0, 1))[ink] > g[ink] + 60).mean()) if ink.any() else 0.0
-                   for move in [(a, b) for a in range(-2, 3) for b in range(-2, 3)])
+
+        def missing(image):
+            p, g = (cv2.GaussianBlur(i[sl], (0, 0), 1).astype(int) for i in (image, ref))
+            # Best agreement over small moves, since lettering may stand a little beside the guide.
+            return min(float((np.roll(p, move, (0, 1))[ink] > g[ink] + 60).mean()) if ink.any() else 0.0
+                       for move in [(a, b) for a in range(-2, 3) for b in range(-2, 3)])
+
+        lost = missing(page)
+        whole.append(first is not None and ink.any() and missing(first) < 0.05)
         zones.append((sl, zone, h))
         foreign = kept is not None and zone.any() and (cv2.absdiff(page[sl], kept[sl])[zone] > 40).mean() < 0.02
         broken.append(lost >= 0.05 and not foreign)
@@ -1059,9 +1101,9 @@ def restore_lettering(page, ref, lines, scan, kept=None, effects=None):
             if not broken[j] and close(zones[i], zones[j]):
                 broken[j] = True
                 waiting.append(j)
-    for (sl, zone, _), bad in zip(zones, broken):
+    for (sl, zone, _), bad, good in zip(zones, broken, whole):
         if bad:
-            out[sl][zone] = scan[sl][zone]
+            out[sl][zone] = (first if good else scan)[sl][zone]
     return out, sum(broken)
 
 
@@ -1194,8 +1236,9 @@ def clear_ghosts(out, ref, source, records, before=None):
     return dark
 
 
-def retype_page(typesetter, data, english, words, sources=(), found=(), donors=None, keep_sfx=False, suppressed=()):
-    """Returns (new image or None, report)."""
+def retype_page(typesetter, data, english, words, sources=(), found=(), donors=None, keep_sfx=False, suppressed=(),
+                pair=()):
+    """Returns (new image or None, report). pair: the English pages which the first pass found on it."""
     image = decode(data)
     page = image if image.ndim == 2 else cv2.cvtColor(image[..., :3], cv2.COLOR_BGR2GRAY)
     report = {"size": list(page.shape)}
@@ -1206,10 +1249,19 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     # Wide pages can also be publisher inserts. A real spread matches its two pages closely, or
     # fits them line by line where the editions crop the drawing differently.
     unsure = page.shape[1] > 1.1 * page.shape[0] and page.shape[0] < 2000 and score < 0.9
+    ref, agreement = None, 0.0
+    if choice:
+        guide = np.hstack([english[i] for i in reversed(choice)])
+        ref, warp, agreement = register(page, guide)
+    if (ref is None or agreement < 0.8) and pair and tuple(pair) != choice and max(pair) < len(english):
+        # An edition which is cropped much higher or lower can look more like another page.
+        other = np.hstack([english[i] for i in reversed(pair)])
+        better = register(page, other)
+        if better[0] is not None and better[2] >= 0.9:
+            choice, guide, (ref, warp, agreement) = tuple(pair), other, better
+            report["english"] = list(choice)
     if not choice:
         return None, dict(report, skipped="insert" if unsure else "no English page")
-    guide = np.hstack([english[i] for i in reversed(choice)])
-    ref, warp, agreement = register(page, guide)
     report["registered"] = round(agreement, 3)
     if unsure and (ref is None or agreement < 0.95):
         return None, dict(report, skipped="insert")
@@ -1251,6 +1303,10 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
                 and min(r[1][3], w["y"] + w["h"]) > max(r[1][1], w["y"]) for w in read)]
             effects |= qa.grow(placed_names(ref, sources[i], original, free)[1], 20)
             art_guide = np.where(effects, original, art_guide)
+        elif same:
+            # The repair follows the tone of its guide, so that has to be the tone of the print.
+            target, _ = true_tone(ref, sources[own], cv2.absdiff(original, sources[own]) < 24)
+            art_guide = np.rint(ref + target - cv2.GaussianBlur(ref.astype("f"), (0, 0), 4)).clip(0, 255).astype(ref.dtype)
         page, art = rebuild_art(page, art_guide, list(sources), lines, cv2.erode(
             seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0, typesetter.series, donors)
         report.update(art)
@@ -1292,7 +1348,9 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         import page_audit
         page, report["restored"] = restore_lettering(
             page, ref, lines, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"),
-            sources[own] if keep_sfx and same else None, effects)
+            sources[own] if keep_sfx and same else None, effects, None if keep_sfx else original)
+    if sources and same and not keep_sfx:
+        page = without_bleaching(page, original, ref, sources[own])
     if keep_sfx and sources and effects is not None:
         page, report["torn"] = without_torn_letters(page, sources[own], ref, effects)
     ref, settled = settle(ref, page, lines)
@@ -1325,6 +1383,12 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         # Beyond the English scan the guide is blank, which says nothing about the page.
         out = np.where(seen & ~foreign_plate(page.shape, found[i] if found else ()), cleared, out) if keep_sfx else cleared
         before = np.where(out == 255, 255, before)  # Clearing is no stray typesetting.
+    if sources and same:
+        import title_logo
+        out, logo = title_logo.print_shaded(out, ref, sources[own])
+        before = np.where(logo, out, before)
+        if logo.any():
+            report["shaded_logo"] = [int(k) for k in cv2.boundingRect(logo.astype("uint8"))]
     near = type_area(page.shape, lines)
     changed = out != before
     total = out != original
@@ -1446,7 +1510,7 @@ def main(argv=None):
                 reports.append(json.loads(done(number).read_text()))
                 continue
             image, report = retype_page(typesetter, data, english, words, sources, rows, donors, a.keep_sfx,
-                                        effects.get(number - 1, ()))
+                                        effects.get(number - 1, ()), readers.get(number - 1, ()))
             target = out / f"{number - 1:03}{'.png' if image is not None else Path(name).suffix}"
             if image is None:
                 # Not one byte of an unchanged page may differ.

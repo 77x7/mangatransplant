@@ -8895,6 +8895,49 @@ def patch_residue(out, en_all, en_valid, boxes, pad=8, *, labels=()):
         out[y0:y1, x0:x1][sel] = en_all[y0:y1, x0:x1][sel]
 
 
+def clear_beyond(out, en_valid, lines, labels=()):
+    """Remove the source's lettering on bare paper past the edge of the English page, which has nothing to put there.
+
+    A label at the foot of the page can lie half inside, so that only its upper half was replaced.
+    Returns the boxes of the lines it changed.
+    """
+    import visual_qa
+
+    height, width = out.shape[:2]
+    done = []
+    for line in lines:
+        if not re.search(r"[^\W\d_]{2}", line["text"]) or re.search(r"[぀-ヿ一-鿿]", line["text"]):
+            continue  # Japanese effects stay.
+        x, y, w, h = (int(round(line[k])) for k in ("x", "y", "w", "h"))
+        pad = max(6, round(.4 * h))
+        x0, y0, x1, y1 = max(0, x - pad), max(0, y - pad), min(width, x + w + pad), min(height, y + h + pad)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        beyond = en_valid[y0:y1, x0:x1] == 0
+        if not beyond.any() or any(
+                sl[0].start < y1 and sl[0].stop > y0 and sl[1].start < x1 and sl[1].stop > x0 for *_, sl, _ in labels):
+            continue
+        gray = visual_qa.gray(out[y0:y1, x0:x1])
+        ink = ((gray < 200) & beyond).astype(np.uint8)
+        count, ids, stats, _ = cv2.connectedComponentsWithStats(ink)
+        letters = []
+        for j in range(1, count):
+            a, b, c, d, _ = stats[j]
+            # What runs on past the line is drawing. The page's own edge cuts nothing off.
+            if (a == 0 or a + c == x1 - x0 or b == 0 or b + d == y1 - y0 and y1 < height
+                    or d > 1.2 * h or c > 2.5 * h):
+                continue
+            if y - y0 - 2 <= b + d / 2 <= y - y0 + h + 2 and x - x0 - 2 <= a + c / 2 <= x - x0 + w + 2:
+                letters.append(j)
+        mask = cv2.dilate(np.isin(ids, letters).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        around = beyond & ~mask
+        if not letters or not around.any() or (gray[around] > 235).mean() < .9:
+            continue
+        out[y0:y1, x0:x1][mask] = 255
+        done.append((x0, y0, x1, y1))
+    return done
+
+
 def announce(out, pages):
     """Say which pages are made, for whoever goes on with them while they are being checked.
 
@@ -10071,6 +10114,16 @@ def main(argv=None):
             for f, k in files.items():
                 en_blob = "|".join(norm_text(w["text"]) for i, *_ in prep[k] for w in (words or {}).get(i, []))
                 latin[f] = (found.get(source_pages[k], []), en_blob)
+            for f, k in files.items() if latin is not None else ():
+                en_valid = _unpack_img(results[k][1])
+                if en_valid.all():
+                    continue
+                img = cv2.imread(f)
+                if boxes := clear_beyond(img, en_valid, src_found.get(source_pages[k], []), effect_lines.get(k, [])):
+                    print(f"page {k:03d}: cleared {len(boxes)} source line(s) past the English page")
+                    if k in proofs:
+                        proofs[k].allow_boxes(boxes, beyond=True)
+                    write_page(f, img)
         residue = lens_residue(list(files), latin)
         if latin is not None:
             for f in residue:
