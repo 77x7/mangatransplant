@@ -113,6 +113,22 @@ def slip(word, known):
                                  for i in range(len(word)) for c in "abcdefghijklmnopqrstuvwxyz")
 
 
+def another_font(line, limit):
+    """How much the letters of a line differ from the print, if no small error in their size explains it."""
+    off = float(np.median([t["off"] for t in line]))
+    for sx, sy in ((1, 1.04), (1, 1.08), (1, 0.96), (1.04, 1), (0.96, 1)):
+        if off <= limit:
+            break
+        sized = []
+        for t in line:
+            h, w = t["part"].shape
+            turn = np.float32([[sx, 0, (1 - sx) * w / 2], [0, sy, (1 - sy) * h / 2]])
+            part = cv2.warpAffine(t["part"], turn, (w, h))
+            sized.append(disagreement(part, t["near"], t["own"], t["other"], t["height"], 5))
+        off = min(off, float(np.median(sized)))
+    return off if off > limit else None
+
+
 def wrong(ours, ref, records, unknown=()):
     """Typeset letters which the print contradicts, as findings.
 
@@ -124,8 +140,7 @@ def wrong(ours, ref, records, unknown=()):
     unknown, found = {tuple(map(int, b)) for b in unknown}, []
     for r, line in lines:
         # One odd letter is a typo. Where they all differ a little, the font is another one.
-        if len(line) >= 4 and (off := float(np.median([t["off"] for t in line]))) > (
-                OTHER_FONT if line[0]["height"] >= 36 else SMALL_FONT):
+        if len(line) >= 4 and (off := another_font(line, OTHER_FONT if line[0]["height"] >= 36 else SMALL_FONT)):
             found.append(dict(kind="wrong font", box=[int(k) for k in r["box"]], text=r.get("reading") or r["text"],
                               strength=round(off, 2), face=f"{r.get('family')} {r.get('face')}"))
         strange = tuple(map(int, r["box"])) in unknown

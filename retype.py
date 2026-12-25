@@ -1053,6 +1053,33 @@ def without_tips(page, before, records):
     return out
 
 
+def without_scraps(out, restored, broken, ref, records, owned):
+    """Take away what restore_lettering brought along beside the letters, once a line is set anew.
+
+    The sharpened scan turns the faint art around a line into dark scraps. Beside the type, which owned
+    marks, the page need not be darker than it was before. Only a mark as dark as the letters stays, and
+    a line which could not be set.
+    """
+    result, stays = out.copy(), owned.copy()
+    for r in records:
+        if not r.get("accepted"):
+            x, y, u, v = (int(c) for c in r["box"])
+            stays[max(0, y - 3) : v + 3, max(0, x - 3) : u + 3] = True
+    pasted = (restored.astype(int) + 16 < broken) & ~stays
+    for r in records:
+        if not r.get("accepted") or r.get("white"):
+            continue
+        x, y, u, v = (int(c) for c in r["box"])
+        m = (v - y) // 2
+        near = np.s_[max(0, y - m) : v + m, max(0, x - m) : u + m]
+        if not pasted[near].any():
+            continue
+        ink = float(np.percentile(ref[y:v, x:u], 8))
+        scrap = pasted[near] & ~qa.grow(ref[near] < ink + 0.12 * (255 - ink), 3)
+        result[near][scrap] = np.maximum(result[near], broken[near])[scrap]
+    return result
+
+
 def restore_lettering(page, ref, lines, scan, kept=None, effects=None, first=None):
     """Show small lettering which the transplant broke as English prints it.
 
@@ -1344,6 +1371,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
                 gone = closing.plate_lines(page.shape, lines)
                 lines = [r for i, r in enumerate(lines)
                          if i not in gone and not transplant.END_PLATE.search(r[0])]
+    broken = page
     if sources:
         import page_audit
         page, report["restored"] = restore_lettering(
@@ -1364,6 +1392,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     records = typesetter.apply(ref, out, [r for r in lines if not any(r is w for w in white)],
                                np.ones(page.shape, bool), contours=[],
                                reader=lambda g, l: second_reader.check(g, l, 2))
+    covered = getattr(typesetter, "owned", out != before)
     if white:
         negative = 255 - out
         records += [dict(r, white=True) for r in typesetter.apply(
@@ -1376,12 +1405,15 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         out = with_marks(out, ref, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"), records)
         # The repair of torn lettering can have replaced an old letter as well.
         out = without_tips(without_tips(out, before, records), original, records)
+        out = without_scraps(out, before, broken, ref, records, covered)
     if sources and same:
         i = own
         cleared = out.copy()
         report["ghosts"] = clear_ghosts(cleared, ref, sources[i], records, before)
         # Beyond the English scan the guide is blank, which says nothing about the page.
         out = np.where(seen & ~foreign_plate(page.shape, found[i] if found else ()), cleared, out) if keep_sfx else cleared
+        # A tip can stand alone only now that what was beside it is gone.
+        out = without_tips(out, original, records)
         before = np.where(out == 255, 255, before)  # Clearing is no stray typesetting.
     if sources and same:
         import title_logo

@@ -843,6 +843,30 @@ class Typesetter:
             "bounds": params.tolist(),
         }
 
+    def closer(self, result, target, box, blur, ink):
+        """The same type fitted from another box, where a line fits a bit loosely and that is much better.
+
+        The box around the print can be off by more than a fit moves.
+        """
+        info, best = result[1], result
+        engines = [self, *(e for e, _ in self.search.faces)] if self.search else [self]
+        found = [(e, e.fonts.styles.index(info["face"])) for e in engines
+                 if e.fonts.family == info["family"] and info["face"] in e.fonts.styles]
+        if not found or not .9 <= info["score"] < TYPED_LOOSELY:
+            return None
+        engine, face = found[0]
+        x, y, w, h = box
+        for dx, dy, dw, dh in ((0, -2, 0, 2), (0, 0, 0, 2), (0, 2, 0, -2), (0, 0, 0, -2),
+                               (-3, 0, 3, 0), (0, 0, 3, 0), (3, 0, -3, 0), (0, 0, -3, 0)):
+            start = max(0, x + dx), max(0, y + dy), w + dw, h + dh
+            if (min(start[2:]) < 8 or start[0] + start[2] > target.shape[1]
+                    or start[1] + start[3] > target.shape[0]):
+                continue
+            option = engine.fit(info["glyphs"], target, start, face, blur, ink, only_face=face, variant=info["glyphs"])
+            if option and option[1]["score"] > max(best[1]["score"], info["score"] + .003):
+                best = option
+        return best if best is not result else None
+
     def apply(self, ref, image, lines, allowed, *, contours=None, reader=None):
         """Use original OCR and aligned English pixels as independent constraints."""
         import visual_qa as qa
@@ -991,6 +1015,11 @@ class Typesetter:
                 reason, take, metrics = check_fit(
                     a, info, ref[sl], image[sl], sample, height, allowed[sl], owned[sl], switch or strict
                 )
+                if not reason and (better := self.closer(result, target, box, blur, ink)):
+                    second = check_fit(*better, ref[sl], image[sl], sample, height, allowed[sl], owned[sl],
+                                       switch or strict)
+                    if not second[0]:
+                        (a, info), (reason, take, metrics) = better, second
                 if reason and switch:
                     row["search"].update(decision="fallback", rejected=reason)
                     continue
@@ -1057,6 +1086,7 @@ class Typesetter:
             import scan_contours
             contours.extend(scan_contours.recover(ref, image, lines, records, allowed, owned))
             type_clusters.finish_edges(ref, image, lines, records, allowed, owned)
+        self.owned = owned  # What the type covers, for repairs beside it.
         # The passes above only know the lines they were given.
         records.extend(reserved_records)
         for row in records:
