@@ -107,8 +107,8 @@ def register(page, guide):
     match, move = 0.0, None
     for dx, dy in starts:
         try:
-            found = cv2.findTransformECC(a, b, np.float32([[1, 0, dx], [0, 1, dy]]), cv2.MOTION_AFFINE,
-                                         (3, 80, 1e-5), None, 5)
+            found = native.align(a, b, np.float32([[1, 0, dx], [0, 1, dy]]), cv2.MOTION_AFFINE,
+                                         (3, 80, 1e-7), None, 5)
         except cv2.error:
             continue
         if found[0] > match:

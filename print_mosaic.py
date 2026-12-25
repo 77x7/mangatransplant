@@ -8,6 +8,7 @@ with the source itself. The English page only has to confirm the picture at low 
 import cv2
 import numpy as np
 
+import native
 import visual_qa as qa
 
 
@@ -160,9 +161,9 @@ def register(donor, source, sample):
         return None
     warp = np.eye(2, 3, dtype="f")
     try:
-        score, warp = cv2.findTransformECC(
+        score, warp = native.align(
             blur(source, 0.8), blur(donor, 0.8), warp, cv2.MOTION_TRANSLATION,
-            (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 40, 1e-4),
+            (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 40, 1e-6),
             sample.astype("uint8"), 3,
         )
     except cv2.error:

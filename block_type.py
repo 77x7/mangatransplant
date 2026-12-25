@@ -97,7 +97,7 @@ class Word:
 
     def __init__(self, fonts, face, text):
         self.fonts, self.face, self.text = fonts, face, text
-        self.glyphs = None  # The same letters for the compiled drawing.
+        self.glyphs = None
         self.parts, self.pens = [], []
         pen = 0.0
         for i, ch in enumerate(text):
@@ -134,15 +134,19 @@ class Word:
         self.top = min(y for _, _, y in self.parts) + PAD
         self.bottom = max(y + len(f) for f, _, y in self.parts) - PAD
 
+    def prepared(self):
+        """The same letters for the compiled drawing."""
+        if self.glyphs is None or self.glyphs.parts is not self.parts:
+            self.glyphs = native.Glyphs(self.parts)
+        return self.glyphs
+
     def draw(self, p, shape, shifts=None, scale=2, only=None, window=None):
         """p holds x, y, x scale, y scale, slant, extra weight and baseline slope.
 
         window (top, left, bottom, right) limits the drawing to a part of the picture.
         """
         if native.library():
-            if self.glyphs is None or self.glyphs.parts is not self.parts:
-                self.glyphs = native.Glyphs(self.parts)
-            return self.glyphs.draw(p, shape, shifts, scale, only, window, PAD)
+            return self.prepared().draw(p, shape, shifts, scale, only, window, PAD)
         x, y, wide, high, skew, weight, slope = p
         out = np.zeros((shape[0] * scale, shape[1] * scale), "f")
         for i, (field, left, top) in enumerate(self.parts):
@@ -246,8 +250,12 @@ def refine(word, target, start, sigma, room, scale=2, rounds=2):
             columns = [(error(q + s) - base) / d for s, d in reversed(list(zip(np.diag(STEPS), STEPS)))]
             return np.stack(columns[::-1], 1)
 
+        slopes = None
+        if native.library():
+            look = native.Look(word.prepared(), target.shape, scale, window, near, want, PAD)
+            error, slopes = look.error, lambda q, f: look.slopes(q, f, STEPS, 0.2)
         p = bounded_fit.solve(error, p, jacobian, low, high, scale=STEPS * 8, f_scale=0.2,
-                              most=10 if scale > 1 else 5)
+                              most=10 if scale > 1 else 5, slopes=slopes)
     return p
 
 

@@ -442,13 +442,13 @@ def refine(th, en, M):
     a = cv2.resize(cv2.cvtColor(th, cv2.COLOR_BGR2GRAY), None, fx=S, fy=S, interpolation=cv2.INTER_AREA)
     b = cv2.cvtColor(en, cv2.COLOR_BGR2GRAY)
     W = cv2.invertAffineTransform(np.float32(M) * np.float32(S)).astype(np.float32)
-    key = _align_key("refine1", th, en, np.float32(M))
+    key = _align_key("refine2", th, en, np.float32(M))
     hit = _align_get(key)
     if hit is not None:
         W = np.float32(hit["W"])
     else:
         try:
-            _, W = cv2.findTransformECC(cv2.GaussianBlur(a, (5, 5), 0).astype(np.float32),
+            _, W = native.align(cv2.GaussianBlur(a, (5, 5), 0).astype(np.float32),
                                         cv2.GaussianBlur(b, (5, 5), 0).astype(np.float32), W, cv2.MOTION_AFFINE,
                                         (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 200, 1e-7), None, 5)
         except cv2.error:
@@ -1161,8 +1161,11 @@ def colour_letter_block(th, en_c, mask, valid):
     each other (100274_140 p3: a spread of 1 at most), so a spread well above that is coloured
     print: there the English edition's block is pasted whole in colour instead.
     """
-    spread = lambda im: im.astype(np.int16).max(2) - im.astype(np.int16).min(2)
-    colour = np.maximum(spread(th), spread(en_c)) > CO_CHROMA
+    def spread(im):
+        b, g, r = cv2.split(im)
+        return cv2.subtract(cv2.max(cv2.max(b, g), r), cv2.min(cv2.min(b, g), r))
+
+    colour = cv2.max(spread(th), spread(en_c)) > CO_CHROMA
     colour = cv2.boxFilter(colour.astype(np.float32), -1, (5, 5)) > 0.2
     block = (mask > 127) & (valid > 0)
     n, lab, st, _ = cv2.connectedComponentsWithStats(block.astype(np.uint8))
@@ -1756,6 +1759,7 @@ DN_SHARP = float(os.environ.get("DN_SHARP", 0.9))  # donor fine detail vs the so
 DN_CORR = float(os.environ.get("DN_CORR", 0.85))   # donor/source fine-detail correlation: the same print
 DN_TOL = float(os.environ.get("DN_TOL", 22))       # 2 px blurred grey gap to the English art a donor may show
 DN_CONS = float(os.environ.get("DN_CONS", 70))     # ... and when two other editions agree with it (the English odd one out)
+DN_LAID = 0.85  # correlation at a quarter of the size from which a page surely shows the same drawing
 DN_SHARP_EDS_MIN = int(os.environ.get("DN_SHARP_EDS_MIN", 3))  # sharp editions above which soft ones are not aligned as voters
 
 
@@ -1794,8 +1798,31 @@ class Donors:
             self.feat[p] = self.sift.detectAndCompute(small, None)
         return self.feat[p]
 
+    def laid(self, src_g, pages, i, src_small):
+        """The page of the same number, if it plainly shows the same drawing at about the same place.
+
+        Editions share their master, so this seldom fails, and saves the search for features.
+        """
+        don = cv2.imread(str(pages[i]), cv2.IMREAD_GRAYSCALE)
+        small = lambda a: cv2.GaussianBlur(cv2.resize(a, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA), (0, 0), 2)
+        if don is None or abs(don.shape[1] / don.shape[0] - src_g.shape[1] / src_g.shape[0]) > 0.06:
+            return None
+        if not src_small:
+            src_small.append(small(src_g))
+        scale = np.diag([don.shape[1] / src_g.shape[1], don.shape[0] / src_g.shape[0], 1])
+        try:
+            score, warp = native.align(src_small[0], small(don), scale.astype(np.float32), cv2.MOTION_HOMOGRAPHY,
+                                       (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-6), None, 1)
+        except cv2.error:
+            return None
+        if score < DN_LAID:
+            return None
+        up = np.array([[4, 0, 1.5], [0, 4, 1.5], [0, 0, 1]])  # Centres of the small pixels on the page.
+        return pages[i], np.linalg.inv(up @ warp @ np.linalg.inv(up)), 10**6
+
     def for_page(self, src_g, k):
         H, W = src_g.shape
+        src_small = []
         lock, sift_src = threading.Lock(), []
 
         def src_feat():  # the source page's features, computed once and only on a cache miss
@@ -1815,7 +1842,7 @@ class Donors:
                 # sharp editions those vote among themselves, so it is not aligned at all
                 return None
             near = sorted(range(len(pages)), key=lambda i: abs(i - k))[:6]
-            key = _align_key("donor1", src_key, 1.0, *[f"{pages[i]}:{os.path.getsize(pages[i])}" for i in near])
+            key = _align_key("donor3", src_key, *[f"{pages[i]}:{os.path.getsize(pages[i])}" for i in near])
             hit = _align_get(key)
             if hit is not None:
                 if hit.get("none"):
@@ -1823,12 +1850,12 @@ class Donors:
                 best = (Path(hit["page"]), np.float64(hit["H"]))
                 warp = np.float32(hit["warp"]) if hit["warp"] is not None else None
             else:
-                ks, ds = src_feat()
-                if ds is None:
+                best = self.laid(src_g, pages, near[0], src_small)
+                ks, ds = (None, None) if best else src_feat()
+                if best is None and ds is None:
                     return None
                 bf = cv2.BFMatcher()
-                best = None
-                for i in near:
+                for i in near if best is None else ():
                     kd, dd = self._feat(pages[i])
                     if dd is None:
                         continue
@@ -1853,10 +1880,10 @@ class Donors:
                 try:
                     warp = np.eye(3, dtype=np.float32)
                     # Soft editions as well: laid on at half resolution they once gave torn hatching.
-                    _, warp = cv2.findTransformECC(cv2.GaussianBlur(src_g, (0, 0), 2).astype(np.float32),
+                    _, warp = native.align(cv2.GaussianBlur(src_g, (0, 0), 2).astype(np.float32),
                                                    cv2.GaussianBlur(w, (0, 0), 2).astype(np.float32), warp,
                                                    cv2.MOTION_HOMOGRAPHY,
-                                                   (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-5),
+                                                   (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-7),
                                                    valid.astype(np.uint8), 5)
                 except cv2.error:
                     warp = None
@@ -1891,18 +1918,33 @@ def donor_tone(don, tg, mask):
     if mask.sum() < 1000:
         return don
     qs = np.linspace(1, 99, 16)
-    a = np.maximum.accumulate(np.percentile(don[mask], qs) + np.arange(16) * 1e-3)
-    return np.interp(don.astype(np.float32), a, np.percentile(tg[mask], qs)).clip(0, 255).astype(np.uint8)
+    a = np.maximum.accumulate(percentiles(don[mask], qs) + np.arange(16) * 1e-3)
+    levels = np.arange(256, dtype=np.float32) if don.dtype == np.uint8 else don.astype(np.float32)
+    mapped = np.interp(levels, a, percentiles(tg[mask], qs)).clip(0, 255).astype(np.uint8)
+    return cv2.LUT(don, mapped) if don.dtype == np.uint8 else mapped
+
+
+def percentiles(values, q):
+    """np.percentile, by counting where there are only 256 different values."""
+    small = values if values.dtype == np.uint8 else values.astype(np.uint8)
+    if values.dtype != np.uint8 and not np.array_equal(small, values):
+        return np.percentile(values, q)
+    up_to = np.cumsum(np.bincount(small.ravel(), minlength=256))
+    place = np.asarray(q, np.float64) / 100 * (up_to[-1] - 1)
+    low = np.floor(place)
+    first, second = (np.searchsorted(up_to, p, side="right") for p in (low, np.minimum(low + 1, up_to[-1] - 1)))
+    return first + (place - low) * (second - first)
 
 
 def donor_quality(don, tg, mask):
     """(sharpness ratio, fine-detail correlation) of a donor against the source on shared art:
     about (1, 0.95) for the same print at the same resolution."""
     a, b = don.astype(np.float32), tg.astype(np.float32)
-    same = mask & (np.abs(cv2.GaussianBlur(a, (0, 0), 2) - cv2.GaussianBlur(b, (0, 0), 2)) < 15)
-    if same.sum() < 5000:
+    soft_a, soft_b = cv2.GaussianBlur(a, (0, 0), 2), cv2.GaussianBlur(b, (0, 0), 2)
+    same = mask & (cv2.absdiff(soft_a, soft_b) < 15)
+    if np.count_nonzero(same) < 5000:
         return 0.0, 0.0
-    ha, hb = a - cv2.GaussianBlur(a, (0, 0), 2), b - cv2.GaussianBlur(b, (0, 0), 2)
+    ha, hb = a - soft_a, b - soft_b
     hf = lambda x: np.abs(x - cv2.GaussianBlur(x, (0, 0), 1.0))[same].mean()
     return float(hf(a) / max(hf(b), 1e-3)), float(np.corrcoef(ha[same], hb[same])[0, 1])
 
@@ -2295,7 +2337,11 @@ def match_caption_print(gray, source, sample):
     padded = cv2.copyMakeBorder(detail, 1, 1, 1, 1, cv2.BORDER_REFLECT_101)
     y, x = np.nonzero(sample)
     shifts = [(dy, dx) for dy in range(3) for dx in range(3)]
-    features = np.column_stack([np.ones(len(y)), tone[sample]] + [padded[y + dy, x + dx] for dy, dx in shifts])
+    features = np.ones((len(shifts) + 2, len(y)), np.float32)
+    features[1] = tone[sample]
+    for i, (dy, dx) in enumerate(shifts, 2):
+        features[i] = padded[y + dy, x + dx]
+    features = features.T
     # The small residual filter allows for the warp's subpixel shift and lost sharpness.
     fit = ((y // 12 + x // 12) % 3) != 0
     check = ~fit
@@ -4315,16 +4361,22 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, k
                    and 0.5 * hl < abs(o["y"] + o["h"] / 2 - cy) < 1.8 * hl
                    and min(ln["x"] + ln["w"], o["x"] + o["w"]) - max(ln["x"], o["x"]) > 0 for o in lines)
     for ln, p in zip(lines, para):
-        box = np.zeros((H, W), np.uint8)
-        cv2.fillPoly(box, [cv2.boxPoints(ln["rect"]).astype(np.int32)], 1)
+        corners = cv2.boxPoints(ln["rect"]).astype(np.int32)
         g = max(4, int(0.6 * min(ln["w"], ln["h"])))
-        ring = cv2.dilate(box, np.ones((2 * g + 1, 2 * g + 1), np.uint8)) & (1 - box)
+        rx, ry, rw, rh = cv2.boundingRect(corners)
+        near = np.s_[max(0, ry - g - 1):max(0, ry + rh + g + 1), max(0, rx - g - 1):max(0, rx + rw + g + 1)]
+        box = np.zeros(plab[near].shape, np.uint8)
+        if box.size:
+            cv2.fillPoly(box, [corners - (near[1].start, near[0].start)], 1)
+            ring = cv2.dilate(box, np.ones((2 * g + 1, 2 * g + 1), np.uint8)) & (1 - box)
+        else:
+            ring = box
         n = max(1, int(ring.sum()))
-        paper_pixels = np.count_nonzero(ring & paper)
-        ink_pixels = np.count_nonzero(ring & ink)
+        paper_pixels = np.count_nonzero(ring & paper[near])
+        ink_pixels = np.count_nonzero(ring & ink[near])
         flat = (paper_pixels + ink_pixels) / n
         flats.append(flat)
-        ls, cnt = np.unique(plab[(ring > 0) & (th_gray > 200)], return_counts=True)
+        ls, cnt = np.unique(plab[near][(ring > 0) & (th_gray[near] > 200)], return_counts=True)
         ls, cnt = ls[ls > 0], cnt[ls > 0]
         paper_labels.append(ls[cnt.argmax()] if len(ls) and paper_pixels > 0.5 * n else 0)
         plate_area.append(int(pst[ls[cnt.argmax()]][4]) if len(ls) else 0)
@@ -4361,7 +4413,7 @@ def sfx_keep(th_gray, src_words, en_words=None, en_pos=None, en_lines=None, *, k
         tilted_on_ink = (0.5 * tall < sz <= 0.75 * tall and len(ln["tok"]) >= 3 and ln["tok"].isupper()
                          and abs((ln["rect"][2] + 45) % 90 - 45) >= 12
                          and ink_pixels > max(0.4 * n, 2 * paper_pixels)
-                         and np.mean(plab[box > 0] != 0) > 0.1)
+                         and np.mean(plab[near][box > 0] != 0) > 0.1)
         big = bool(ln["tok"]) and (ln["chant"] or (sz > 1.5 * tall and ln["multi"] and not any(t.upper() in _COMMON for t in ln["tok"].split()))
                                    or (sz > tall and ln["multi"] and all(len(t) <= 2 for t in ln["tok"].split()))
                                    # (a lone word at twice the dialogue size on the art, even a
@@ -5178,7 +5230,7 @@ def repeat_notice(en, bounds, words, editions, size):
         gray = read(path)[:, :, 0].copy()
         warp = np.float32([[scale, 0, origin[0]], [0, scale, origin[1]]])
         try:
-            score, warp = cv2.findTransformECC(low.copy(), gray, warp, cv2.MOTION_AFFINE,
+            score, warp = native.align(low.copy(), gray, warp, cv2.MOTION_AFFINE,
                                                (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 40, 1e-5),
                                                None, 3)
         except cv2.error:
@@ -6706,8 +6758,8 @@ def rebuild_display_lines(out, th, en_c, mask, src_rects, en_rects, scale, donor
         _, dg, sample, valid = max(refs, key=lambda item: item[0])
         db = blur(dg)
         try:
-            criteria = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 30, 1e-4)
-            _, transform = cv2.findTransformECC(sb, db, np.eye(2, 3, dtype=np.float32),
+            criteria = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 30, 1e-6)
+            _, transform = native.align(sb, db, np.eye(2, 3, dtype=np.float32),
                                                 cv2.MOTION_TRANSLATION, criteria,
                                                 sample.astype(np.uint8), 3)
             if np.max(np.abs(transform[:, 2])) < 1:
@@ -7463,7 +7515,11 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
             alpha[used] = 0
             proof.mark_reference_art(used)
             records.append(record)
-        out = (out * (1 - alpha) + en_c * alpha).astype(np.uint8)
+        shown = alpha[..., 0] > 0
+        share = alpha[shown]
+        blended = out.astype(np.uint8)
+        blended[shown] = out[shown] * (1 - share) + en_c[shown] * share
+        out = blended
         # A kept source label can overlap a donor label that was removed from the
         # English guide. Restore the source pixels in that narrow overlap so the
         # ownership decision does not leave a pale inpainted patch.
@@ -7599,6 +7655,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
 
 THAI = re.compile("[\u0e00-\u0e7f]")
 LENS = Path(__file__).with_name("lens_scan.mjs")
+LENS_VERSION = "3631020ff952885f777f6066123e30e444d808bc"  # Part of every cache name. Change it when lens_scan.mjs reads anything differently.
 # Lens results per image, keyed by the pixels sent and the scan script: a rerun of a chapter reads
 # no page twice (and gets the same lines: Lens itself varies a little between calls).
 # MT_LENS_CACHE= (empty) turns it off.
@@ -7635,7 +7692,7 @@ class EnglishWords:
         self.ups = {}
         self.hits, self.keys = {}, {}
         cache = Path(LENS_CACHE) if LENS_CACHE else None
-        tag = hashlib.sha1(LENS.read_bytes()).digest() if cache else b""
+        tag = bytes.fromhex(LENS_VERSION)
         todo = []
         for i, p in enumerate(paths):
             up = str(Path(self.dir.name) / f"{i:03d}.png")
@@ -8322,8 +8379,8 @@ def fill_src_end(res, src_g, segs, donors):
             try:
                 wm = np.eye(2, 3, dtype=np.float32)
                 ws = np.s_[wy0:wy1, wx0:wx1]
-                _, wm = cv2.findTransformECC(cv2.GaussianBlur(tg[ws], (0, 0), 2), cv2.GaussianBlur(d[ws].astype(np.float32), (0, 0), 2),
-                                             wm, cv2.MOTION_TRANSLATION, (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 80, 1e-4),
+                _, wm = native.align(cv2.GaussianBlur(tg[ws], (0, 0), 2), cv2.GaussianBlur(d[ws].astype(np.float32), (0, 0), 2),
+                                             wm, cv2.MOTION_TRANSLATION, (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 80, 1e-6),
                                              (ring[ws] & v[ws]).astype(np.uint8), 5)
                 if np.abs(wm[:, 2]).max() < 40:
                     # a pure shift is the same in crop and page coordinates
@@ -9228,6 +9285,15 @@ def main(argv=None):
     out = Path(a.out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
+    # Lens takes its time over the network. The pages are read from the first moment on.
+    early = None
+    if a.workers > 1 and LENS_CACHE and not (a.no_lens or a.no_words):
+        def read_both():
+            for reading in [EnglishWords(en_pages), EnglishWords(th_pages, scale=1)]:
+                reading.result()
+
+        early = threading.Thread(target=read_both)
+        early.start()
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=4) as ex:  # OpenCV works outside the interpreter lock.
         feats = list(ex.map(lambda p: Feat(read(p)), [*en_pages, *th_pages]))
@@ -9351,6 +9417,8 @@ def main(argv=None):
 
     used = sorted({i for k in prep for i, *_ in prep[k]})
     # Lens reads the English pages in the background while the GPU upscales them
+    if early:
+        early.join()  # What it has read is in the cache now.
     lens_words = EnglishWords([en_pages[i] for i in used]) if not (a.no_lens or a.no_words) else None
     # A Latin-script source can't be told from English by script: read its own lines once, to
     # recognise them later on the output
@@ -9959,7 +10027,9 @@ def main(argv=None):
                 write_page(f, img)
         if a.verify:
             reports, final_reads = dict(shared_titles), {}
-            for f, k in files.items():
+            one_at_a_time = threading.Lock()
+
+            def check_page(f, k):
                 img = read(f)
                 raw_source = read(source_pages[k])
                 source = cv2.LUT(raw_source, levels_lut(page_black.get(k, B)))
@@ -9977,8 +10047,9 @@ def main(argv=None):
                         (lambda s=raw_source, i=source_index[k]: donors.for_page(visual_qa.gray(s), i))
                         if donors else None)
                     import print_audit
-                    learned = print_audit.inspect(visual_qa.gray(inspect_source), visual_qa.gray(img),
-                                                  [line["box"] for line in reports[k]["lines"]], detector.device)
+                    with one_at_a_time:  # It runs on the graphics card.
+                        learned = print_audit.inspect(visual_qa.gray(inspect_source), visual_qa.gray(img),
+                                                      [line["box"] for line in reports[k]["lines"]], detector.device)
                     reports[k]["comic_vision"] = dict(info, warnings=warnings + learned + info.get("warnings", []))
                     reports[k]["failures"].extend(issues)
                     reports[k]["failures"].extend(
@@ -10012,6 +10083,9 @@ def main(argv=None):
                         reports[k]["failures"].append({"checks": ["source badge damaged"]})
                 if reports[k]["repairs"]:
                     write_page(f, img)
+
+            with ThreadPoolExecutor(max_workers=a.workers) as ex:
+                list(ex.map(check_page, files, files.values()))
             if (not words_complete or len(src_found) != len(files) or
                     (latin_src and not words) or residue.keys() != files.keys()):
                 remaining, ignored = None, 0

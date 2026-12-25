@@ -45,6 +45,8 @@ def library():
     p, i = ctypes.c_void_p, ctypes.c_int
     lib.draw_word.argtypes = [p] * 5 + [i, p, p] + [i] * 5 + [p] * 3
     lib.draw_word.restype = None
+    lib.word_look.argtypes = [p] * 5 + [i] * 5 + [p] * 4 + [i, p, p, ctypes.c_double, p, p]
+    lib.word_look.restype = None
     d = ctypes.c_double
     lib.draw_field.argtypes = [p, i, i, p, d, d, d, i, i, i, p, p]
     lib.draw_field.restype = None
@@ -54,6 +56,8 @@ def library():
     lib.best_patch.restype = ctypes.c_double
     lib.best_move.argtypes = [p, p, i, i, i, p, i, p, p]
     lib.best_move.restype = i
+    lib.ecc_sums.argtypes = [p, i, i, p, i, i, p, i, p]
+    lib.ecc_sums.restype = None
     return lib
 
 
@@ -84,6 +88,28 @@ class Glyphs:
                             -1 if only is None else only, pad, height, width, scale, place.ctypes.data,
                             canvas.ctypes.data, out.ctypes.data)
         return out
+
+
+class Look:
+    """A word against the print, as one step of block_type.refine needs it. Only with the compiled code."""
+
+    def __init__(self, glyphs, shape, scale, window, near, want, pad):
+        self.glyphs, self.place = glyphs, np.array(window, "i4")
+        self.near, self.want = np.flatnonzero(near).astype("i4"), plain(want, "f4")
+        self.head = *glyphs.at, len(glyphs.fields), pad, *shape, scale, self.place.ctypes.data
+
+    def error(self, p):
+        p, f = plain(p, "f8"), np.empty(len(self.want), "f4")
+        library().word_look(*self.head, p.ctypes.data, self.near.ctypes.data, self.want.ctypes.data, len(f),
+                            f.ctypes.data, None, 0, None, None)
+        return f
+
+    def slopes(self, p, f, steps, f_scale):
+        """What bounded_fit.solve needs at p, where the error is f: the gradient and the squared Jacobian."""
+        p, f, steps, g, G = plain(p, "f8"), plain(f, "f4"), plain(steps, "f8"), np.empty(8), np.empty((8, 8))
+        library().word_look(*self.head, p.ctypes.data, self.near.ctypes.data, self.want.ctypes.data, len(f),
+                            f.ctypes.data, steps.ctypes.data, f_scale, g.ctypes.data, G.ctypes.data)
+        return g, G
 
 
 def draw_field(field, matrix, shape, scale, border, gain, add):
@@ -140,3 +166,55 @@ def grow_round(mask, radius):
             mask.ctypes.data, out.ctypes.data, mask.shape[1], mask.shape[0], reach.ctypes.data, radius):
         return out > 0
     return cv2.dilate(mask, kernel) > 0
+
+
+def align(want, other, warp, motion, criteria, mask=None, size=5):
+    """cv2.findTransformECC, with one look at the pixels for each step instead of many whole pictures.
+
+    Lays other onto want, for a shift, an affine warp or a homography. mask marks what counts of other.
+    Returns the correlation and the warp. As there, a cv2.error tells that nothing fits.
+    """
+    if not library():
+        return cv2.findTransformECC(want, other, warp, motion, criteria, mask, size)
+    n = {cv2.MOTION_TRANSLATION: 2, cv2.MOTION_AFFINE: 6, cv2.MOTION_HOMOGRAPHY: 8}[motion]
+    matrix = np.eye(3)
+    matrix[: len(warp)] = warp
+    blur = lambda a: cv2.GaussianBlur(a.astype("f4"), (size, size), 0)
+    want, other = plain(blur(want), "f4"), blur(other)
+    # Beside something which does not count the blurred picture does not either.
+    known = np.ones(other.shape, "f4") if mask is None else (blur(mask > 0) > 0.95).astype("f4")
+    slope = np.float32([[-0.5, 0, 0.5]])
+    cells = plain(cv2.merge([other, cv2.filter2D(other, -1, slope) * known,
+                             cv2.filter2D(other, -1, slope.T) * known, known]), "f4")
+    sums, upper = np.empty(6 + 3 * n + n * (n + 1) // 2), np.triu_indices(n)
+    last, score = -criteria[2], -1.0
+    for _ in range(criteria[1]):
+        if abs(score - last) < criteria[2]:
+            break
+        library().ecc_sums(want.ctypes.data, *want.shape, cells.ctypes.data, *other.shape, matrix.ctypes.data, n,
+                           sums.ctypes.data)
+        count, i, t, ii, tt, it = sums[:6]
+        if count <= n:
+            raise cv2.error("nothing in common")
+        j, ji, jt = sums[6 : 6 + 3 * n].reshape(n, 3).T
+        square = np.zeros((n, n))
+        square[upper] = sums[6 + 3 * n :]
+        square += np.triu(square, 1).T
+        spread, common = ii - i * i / count, it - i * t / count
+        last, score = score, common / np.sqrt(max(1e-12, spread * (tt - t * t / count)))
+        ji, jt = ji - i / count * j, jt - t / count * j
+        try:
+            found = np.linalg.solve(square, np.stack([ji, jt], 1))
+        except np.linalg.LinAlgError:
+            raise cv2.error("nothing to hold on to") from None
+        less = common - jt @ found[:, 0]
+        if not np.isfinite(less) or less <= 0:
+            raise cv2.error("no correlation")
+        step = (spread - ji @ found[:, 0]) / less * found[:, 1] - found[:, 0]
+        if n == 2:
+            matrix[:2, 2] += step
+        elif n == 6:
+            matrix[:2] += step.reshape(3, 2).T
+        else:
+            matrix += np.append(step, 0).reshape(3, 3).T
+    return float(score), matrix[: len(warp)].astype("f4")

@@ -117,8 +117,11 @@ def loss(f, scale):
     return float(scale ** 2 * np.sum(t - 1, dtype="f8")), t
 
 
-def solve(error, start, jacobian, low, high, scale, f_scale, most):
-    """Parameters between low and high with the least error. most limits the looks at the error."""
+def solve(error, start, jacobian, low, high, scale, f_scale, most, slopes=None):
+    """Parameters between low and high with the least error. most limits the looks at the error.
+
+    slopes(x, error there) can give the gradient and the squared Jacobian of the weighted problem in place of jacobian.
+    """
     scale = np.broadcast_to(np.asarray(scale, "f8"), np.shape(start))
     x = np.array(start, "f8")
     # Begin strictly between the bounds.
@@ -130,6 +133,8 @@ def solve(error, start, jacobian, low, high, scale, f_scale, most):
 
     def look(x, f, t):
         """Gradient and squared Jacobian of the weighted problem."""
+        if slopes:
+            return slopes(x, f)
         J = np.asarray(jacobian(x), "f8")
         # First and second derivative of the loss.
         one = 1 / t

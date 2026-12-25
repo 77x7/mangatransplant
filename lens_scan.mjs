@@ -23,7 +23,8 @@ const TILE = 1000, STEP = 800;
 const lens = new Lens();
 
 async function scan(path) {
-  const { width, height } = await sharp(path).metadata();
+  // Decoded once. From the file every tile would decode the whole page again.
+  const { data, info: { width, height, channels } } = await sharp(path).raw().toBuffer({ resolveWithObject: true });
   const out = [];
   const xs = [], ys = [];
   for (let x = 0; ; x += STEP) { xs.push(Math.min(x, Math.max(0, width - TILE))); if (x + TILE >= width) break; }
@@ -32,7 +33,7 @@ async function scan(path) {
   for (const y0 of ys) for (const x0 of xs) tiles.push([x0, y0]);
   await Promise.all(tiles.map(async ([x0, y0]) => {
     const w = Math.min(TILE, width - x0), h = Math.min(TILE, height - y0);
-    const buf = await sharp(path).extract({ left: x0, top: y0, width: w, height: h }).png().toBuffer();
+    const buf = await sharp(data, { raw: { width, height, channels } }).extract({ left: x0, top: y0, width: w, height: h }).png().toBuffer();
     let res;
     for (let attempt = 0; attempt < 3; attempt++) {
       try { res = await lens.scanByBuffer(buf); break; }

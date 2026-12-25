@@ -329,3 +329,167 @@ int grow_round(const uint8_t *restrict in, uint8_t *restrict out, int width, int
     free(far);
     return 1;
 }
+
+typedef float v4 __attribute__((vector_size(16)));
+typedef float v4u __attribute__((vector_size(16), aligned(4)));
+
+/* One look of the ECC alignment: sums over all pixels of the wanted picture whose place in the other one is known.
+
+   cells holds four numbers for every pixel of the other picture: its value, its two slopes and whether it is known.
+   n is 2 for a shift, 6 for an affine warp and 8 for a homography. out gets, in this order: the count, the sums of I, T, II, TT, IT,
+   then for every parameter the sums of J, JI, JT, then the upper triangle of JJ. */
+void ecc_sums(const float *want, int h, int w, const float *cells, int sh, int sw, const double *m, int n, double *out) {
+    int tri = n * (n + 1) / 2, count = 6 + 3 * n + tri;
+    float *room = aligned_alloc(64, sizeof(float) * (size_t)((w + 16) * 16 + 64));
+    size_t step = ((size_t)w + 15) / 16 * 16;
+    float *I = room, *T = I + step, *K = T + step, *J[8];
+    for (int k = 0; k < n; k++) J[k] = K + step * (k + 1);
+    memset(out, 0, sizeof(double) * count);
+    for (int y = 0; y < h; y++) {
+        int used = 0;
+        double ax = m[1] * y + m[2], ay = m[4] * y + m[5], az = m[7] * y + m[8];
+        for (int x = 0; x < w; x++) {
+            double den = n == 8 ? 1.0 / (m[6] * x + az) : 1.0;
+            double px = (m[0] * x + ax) * den, py = (m[3] * x + ay) * den;
+            if (!(px >= 0 && py >= 0 && px < sw - 1 && py < sh - 1)) continue;
+            int ix = (int)px, iy = (int)py;
+            float fx = (float)(px - ix), fy = (float)(py - iy);
+            const float *a = cells + 4 * ((size_t)iy * sw + ix), *b = a + 4 * (size_t)sw;
+            const float *near = (fy < 0.5f ? a : b) + (fx < 0.5f ? 0 : 4);
+            if (near[3] == 0) continue;
+            v4 top = *(const v4u *)a + (*(const v4u *)(a + 4) - *(const v4u *)a) * fx;
+            v4 low = *(const v4u *)b + (*(const v4u *)(b + 4) - *(const v4u *)b) * fx;
+            v4 c = top + (low - top) * fy;
+            I[used] = c[0]; T[used] = want[(size_t)y * w + x];
+            float gx = c[1], gy = c[2], X = x, Y = y;
+            if (n == 8) {
+                float d = den, gxd = gx * d, gyd = gy * d, t = -(float)px * gxd - (float)py * gyd;
+                J[0][used] = gxd * X; J[1][used] = gyd * X; J[2][used] = t * X;
+                J[3][used] = gxd * Y; J[4][used] = gyd * Y; J[5][used] = t * Y;
+                J[6][used] = gxd; J[7][used] = gyd;
+            } else if (n == 2) {
+                J[0][used] = gx; J[1][used] = gy;
+            } else {
+                J[0][used] = gx * X; J[1][used] = gy * X; J[2][used] = gx * Y; J[3][used] = gy * Y;
+                J[4][used] = gx; J[5][used] = gy;
+            }
+            used++;
+        }
+        if (!used) continue;
+        float i = 0, t = 0, ii = 0, tt = 0, it = 0;
+        for (int x = 0; x < used; x++) { i += I[x]; t += T[x]; ii += I[x] * I[x]; tt += T[x] * T[x]; it += I[x] * T[x]; }
+        out[0] += used; out[1] += i; out[2] += t; out[3] += ii; out[4] += tt; out[5] += it;
+        double *o = out + 6;
+        for (int k = 0; k < n; k++) {
+            float s = 0, si = 0, st = 0; const float *a = J[k];
+            for (int x = 0; x < used; x++) { s += a[x]; si += a[x] * I[x]; st += a[x] * T[x]; }
+            *o++ += s; *o++ += si; *o++ += st;
+        }
+        for (int k = 0; k < n; k++) for (int q = k; q < n; q++) {
+            float s = 0; const float *a = J[k], *b = J[q];
+            for (int x = 0; x < used; x++) s += a[x] * b[x];
+            *o++ += s;
+        }
+    }
+    free(room);
+}
+
+static int mirrored(int i, int n)
+{
+    if (n == 1) return 0;
+    while (i < 0 || i >= n) i = i < 0 ? -i : 2 * n - 2 - i;
+    return i;
+}
+
+/* cv2.GaussianBlur of a small picture, borders mirrored without repeating the edge. room holds w * h + w + 2 * reach. */
+static void blur_small(const float *restrict in, float *restrict out, int w, int h, double sigma, float *restrict room)
+{
+    if (sigma < 0.3) sigma = 0.3;
+    int n = (int)lrint(sigma * 8 + 1) | 1, reach = n / 2;
+    float k[64];
+    double sum = 0;
+    if (reach > 63) reach = 63;
+    for (int i = 0; i <= reach; i++) sum += (i ? 2 : 1) * exp(-i * i / (2 * sigma * sigma));
+    for (int i = 0; i <= reach; i++) k[i] = (float)(exp(-i * i / (2 * sigma * sigma)) / sum);
+    float *line = room + (size_t)w * h;
+    for (int y = 0; y < h; y++) {
+        const float *row = in + (size_t)y * w;
+        float *to = room + (size_t)y * w;
+        for (int x = -reach; x < w + reach; x++) line[x + reach] = row[mirrored(x, w)];
+        const float *mid = line + reach;
+        for (int x = 0; x < w; x++) to[x] = mid[x] * k[0];
+        for (int i = 1; i <= reach; i++) {
+            const float *a = mid - i, *b = mid + i; float f = k[i];
+            for (int x = 0; x < w; x++) to[x] += (a[x] + b[x]) * f;
+        }
+    }
+    for (int y = 0; y < h; y++) {
+        float *to = out + (size_t)y * w;
+        const float *mid = room + (size_t)y * w;
+        for (int x = 0; x < w; x++) to[x] = mid[x] * k[0];
+        for (int i = 1; i <= reach; i++) {
+            const float *a = room + (size_t)mirrored(y - i, h) * w, *b = room + (size_t)mirrored(y + i, h) * w; float f = k[i];
+            for (int x = 0; x < w; x++) to[x] += (a[x] + b[x]) * f;
+        }
+    }
+}
+
+/* How a blurred word differs from the print at the places near (in the window), for the parameters p: the seven of
+   draw_word and the blur. With steps also what the fit needs next: the slopes g and their products G for the soft
+   loss of width f_scale, from one small step in each parameter. */
+void word_look(const float *const *fields, const int *widths, const int *heights, const double *left, const double *top,
+               int count, int pad, int height, int width, int scale, const int *window, const double *p,
+               const int *near, const float *want, int points, float *f, const double *steps, double f_scale,
+               double *g, double *G)
+{
+    int h = window[2] - window[0], w = window[3] - window[1];
+    size_t size = (size_t)w * h;
+    float *canvas = malloc(sizeof(float) * (size * scale * scale + 3 * size + w + 200));
+    float *drawn = canvas + size * scale * scale, *soft = drawn + size, *room = soft + size;
+    draw_word(fields, widths, heights, left, top, count, p, 0, -1, pad, height, width, scale, window, canvas, drawn);
+    if (!steps) {
+        blur_small(drawn, soft, w, h, p[7], room);
+        for (int i = 0; i < points; i++) f[i] = soft[near[i]] - want[i];
+        free(canvas);
+        return;
+    }
+    float *J = malloc(sizeof(float) * points * 10), *one = J + 8 * (size_t)points, *weight = one + points;
+    for (int k = 7; k >= 0; k--) {
+        double q[8];
+        memcpy(q, p, sizeof q);
+        q[k] += steps[k];
+        if (k < 7)
+            draw_word(fields, widths, heights, left, top, count, q, 0, -1, pad, height, width, scale, window, canvas, drawn);
+        blur_small(drawn, soft, w, h, q[7], room);
+        float *to = J + (size_t)k * points, by = (float)(1 / steps[k]);
+        for (int i = 0; i < points; i++) to[i] = (soft[near[i]] - want[i] - f[i]) * by;
+    }
+    for (int i = 0; i < points; i++) {
+        float r = f[i] / (float)f_scale, o = 1 / sqrtf(1 + r * r), v = o - r * r * o * o * o;
+        one[i] = o * f[i];
+        weight[i] = v > 2.3e-16f ? v : 2.3e-16f;
+    }
+    for (int a = 0; a < 8; a++) {
+        g[a] = 0;
+        for (int b = 0; b < 8; b++) G[8 * a + b] = 0;
+    }
+    for (int from = 0; from < points; from += 512) {
+        int to = from + 512 < points ? from + 512 : points;
+        for (int a = 0; a < 8; a++) {
+            const float *x = J + (size_t)a * points;
+            float heavy[512], s = 0;
+            for (int i = from; i < to; i++) { s += x[i] * one[i]; heavy[i - from] = x[i] * weight[i]; }
+            g[a] += s;
+            for (int b = a; b < 8; b++) {
+                const float *y = J + (size_t)b * points;
+                float t = 0;
+                for (int i = from; i < to; i++) t += heavy[i - from] * y[i];
+                G[8 * a + b] += t;
+            }
+        }
+    }
+    for (int a = 0; a < 8; a++)
+        for (int b = 0; b < a; b++) G[8 * a + b] = G[8 * b + a];
+    free(J);
+    free(canvas);
+}
