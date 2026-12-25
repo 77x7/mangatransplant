@@ -1059,9 +1059,10 @@ def odd_fonts(engine, lines, drawn):
     """
     from block_type import blocks
 
-    usual = {engine.fonts.family, *getattr(engine.search, "dialogue", ())}
-    if len(usual) < 2:
+    named = getattr(engine.search, "dialogue", ())
+    if not named:  # Nobody has said yet which families this series uses.
         return []
+    usual = {engine.fonts.family, *named}
 
     def letters(text):
         return sum(c.isalpha() for c in text)

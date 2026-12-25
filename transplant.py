@@ -39,6 +39,8 @@ LOCAL_TILE = 128        # tile size, TH-small px
 LOCAL_STEP = 64         # ~50% overlap between tiles
 LOCAL_MIN_STD = 8.0     # nearly blank Thai tile: nothing to correlate
 LOCAL_MIN_RESPONSE = 0.15
+LOCAL_PROOF = 0.85      # likeness of the prints after a shift of more than LOCAL_FREE px
+LOCAL_FREE = 3.0
 LOCAL_MAX_SHIFT = 15.0  # px; a panel offset is a few px, more than this is a bad match
 
 # Anime/manga super-resolution models for --sr. Weights are downloaded on first use.
@@ -556,6 +558,23 @@ def _fill_unknown(*grids):
     return grids
 
 
+def _proven_shift(tile, page, corner, shift):
+    """A real offset lays print onto the same print.
+
+    Two logos of different size, or two texts, also correlate somewhere. Following such a
+    match bends the drawing around it.
+    """
+    h, w = tile.shape
+    M = np.float32([[1, 0, corner[0] + shift[0]], [0, 1, corner[1] + shift[1]]])
+    moved = cv2.warpAffine(page, M, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+    still = page[corner[1]:corner[1] + h, corner[0]:corner[0] + w]
+    if moved.std() < 1:
+        return False
+    after = np.corrcoef(tile.ravel(), moved.ravel())[0, 1]
+    before = np.corrcoef(tile.ravel(), still.ravel())[0, 1] if still.std() >= 1 else 0
+    return after >= LOCAL_PROOF and after > before
+
+
 def local_shift_grid(a, b):
     """Per-tile translation that moves the warped English page onto the Thai page, TH-small px.
 
@@ -592,6 +611,8 @@ def local_shift_grid(a, b):
             win = windows[key]
             (sx, sy), r = cv2.phaseCorrelate(ta * win, gb[y0:y1, x0:x1] * win)
             if r < LOCAL_MIN_RESPONSE or np.hypot(sx, sy) > LOCAL_MAX_SHIFT:
+                continue
+            if np.hypot(sx, sy) > LOCAL_FREE and not _proven_shift(ta, gb, (x0, y0), (sx, sy)):
                 continue
             dx[j, i], dy[j, i] = sx, sy
     _reject_isolated_shifts(dx, dy)

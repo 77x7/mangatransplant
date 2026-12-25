@@ -324,6 +324,9 @@ def plain_i(fonts, face):
     return parts == 1 and 0.82 < len(a) / max(1, len(b)) < 1.22
 
 
+INNER_I = re.compile(r"(?<=[A-Za-z])I|I(?=[A-Za-z])")
+
+
 def forms(fonts, face, text):
     """Comics faces often hold a second set of capitals in the lowercase slots."""
     if text.upper() != text:
@@ -340,13 +343,11 @@ def forms(fonts, face, text):
     if "’" in fonts.chars[face]:
         # Printed apostrophes are the slanted ones. OCR cannot tell.
         text = text.replace("'", "’")
-    options = [text]
-    if text.upper() == text:
-        options.append("".join(c if c == "I" else c.lower() for c in text))
-        if "'" in text and "’" in fonts.chars[face]:
-            options.append(text.replace("'", "’"))
-        if plain_i(fonts, face):
-            options.append(re.sub(r"(?<=[A-Z])I|I(?=[A-Z])", "i", text))
+    # Only a lone I has its bars. Letterers never put that form inside a word.
+    inner = (lambda t: INNER_I.sub("i", t)) if plain_i(fonts, face) else str
+    options = [inner(text), inner("".join(c if c == "I" else c.lower() for c in text))]
+    if "'" in text and "’" in fonts.chars[face]:
+        options.append(inner(text.replace("'", "’")))
     return [t for t in dict.fromkeys(options) if set(t) <= fonts.chars[face] | {" "}]
 
 
@@ -437,6 +438,8 @@ def fit_line(fonts, face, text, guide, box, target, slope=0.0, scale=2, rounds=2
                 continue
             a, b = (len(fonts.glyph(face, c)[0]) for c in (ch, swap))
             if not 0.82 < a / max(1, b) < 1.22:
+                continue
+            if swap == "I" and INNER_I.search(best[1].text.replace(ch, swap)):
                 continue
             other = place(best[1].text.replace(ch, swap))
             if other and other[0] > best[0] + 0.004:
@@ -603,7 +606,8 @@ def fit_letters(word, p, target, height, elastic=False):
                 a, b = fonts.glyph(face, ch)[0], fonts.glyph(face, swap)[0]
                 # Only a second capital form, never a true lowercase letter.
                 if (
-                    plain_i(fonts, face)
+                    plain_i(fonts, face) and not (
+                        swap == "I" and INNER_I.search(word.text[:i] + swap + word.text[i + 1 :]))
                     if ch in "Ii"
                     else 0.82 < len(a) / max(1, len(b)) < 1.22
                 ):
@@ -1373,6 +1377,21 @@ def measured_dashes(text, line, p, guide):
     return "".join(result)
 
 
+# Names and sounds which were read right fit better than this.
+UNKNOWN_SCORE = 0.955
+
+
+def unknown_word(text):
+    """Whether a line has a word which only its reading vouches for."""
+    known = vocabulary()
+    for word in re.findall(r"[A-Za-z][A-Za-z']*", text):
+        word = word.lower()
+        stem = re.sub(r"'(s|ll|re|ve|d|m|t)$", "", word)
+        if len(set(word)) > 2 and not {word, stem, word.replace("'", "")} & known:
+            return True
+    return False
+
+
 def dialogue_pool(engine):
     """Every face of the families this series uses for dialogue."""
     names = getattr(engine.search, "dialogue", ())
@@ -1639,11 +1658,15 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                     # Every other line of this block is this very face. A line of the drawing read
                     # as a letter, USING as FUSING, only comes this far by stretching.
                     floor = min(floor, 0.91)
-                usual = {engine.fonts.family, *getattr(engine.search, "dialogue", ())}
-                if len(usual) > 1 and not mixed[0] and fonts.family not in usual and (
+                named = getattr(engine.search, "dialogue", ())  # The families known for this series.
+                usual = {engine.fonts.family, *named}
+                if named and not mixed[0] and fonts.family not in usual and (
                         fonts.family, fonts.styles[style]) not in proven:
                     from vector_type import FOREIGN_SCORE
                     floor = max(floor, FOREIGN_SCORE)
+                if unknown_word(reading):
+                    # No dictionary can tell PORORON from DORORON, so the print has to.
+                    floor = max(floor, UNKNOWN_SCORE)
                 if score < floor:
                     continue
                 if missing := unprinted(words, guide):

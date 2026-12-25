@@ -1261,8 +1261,19 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             lines = [r for r in lines if not transplant.END_PLATE.search(r[0])]
         elif same and found:
             i = own
-            report["plate"] = clear_plate(page, ref, found[i], lines, sources[i], cv2.erode(
+            # Only what stood under foreign text needs repair, and only where that is an improvement.
+            strip = foreign_plate(page.shape, found[i])
+            page = without_residue(page, ref, original)
+            page = np.where(removed_text(original, sources[i], found[i]) & ~strip, page, original)
+            page = without_harm(page, original, ref)
+            page = mended_marks(page, ref, sources[i], (original, sources[i]), seen,
+                                [r[1] for r in lines if final_check.words(r[0])])
+            cleaned = page.copy()
+            report["plate"] = clear_plate(cleaned, ref, found[i], lines, sources[i], cv2.erode(
                 seen.astype("uint8"), np.ones((9, 9), "uint8"), borderValue=1) > 0)
+            # The first pass may have put the drawing back under the caption already.
+            restored = qa.grow(cv2.absdiff(page, sources[i]) > 40, 9)
+            page = np.where(restored, without_harm(cleaned, page, ref), cleaned)
             if report["plate"]:
                 gone = closing.plate_lines(page.shape, lines)
                 lines = [r for i, r in enumerate(lines)
@@ -1292,7 +1303,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             reader=lambda g, l: second_reader.check(g, l, 2))]
         out = 255 - negative
     out = crisp(out, ref, lines, out != before, sources[own] if sources and same else None)
-    if keep_sfx and sources and same:
+    if sources and same:
         import page_audit
         out = with_marks(out, ref, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"), records)
         # The repair of torn lettering can have replaced an old letter as well.
