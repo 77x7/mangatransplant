@@ -849,39 +849,42 @@ class Typesetter:
 
         A series prefers one form of each letter, but its names and shouts can start with the other.
         A short line can have been taken for another weight of the font. The box around the print
-        can be off by more than a fit moves.
+        can be off by more than a fit moves. Returns the better ones, the best first, with one in
+        the style it had among them, as another style can turn out not to cover the print.
         """
-        info, best = result[1], result
+        info = result[1]
         engines = [self, *(e for e, _ in self.search.faces)] if self.search else [self]
         styles = [(e, k) for e in engines if e.fonts.family == info["family"] for k in range(len(e.fonts.styles))]
         own = next(((e, k) for e, k in styles if e.fonts.styles[k] == info["face"]), None)
         if not own or not .9 <= info["score"] < TYPED_LOOSELY:
-            return None
+            return []
         text = "".join(c if c == "i" else c.upper() for c in info["glyphs"])
-        taken = own
-        for style in [own, *(k for k in styles if k != own)]:
-            engine, face = style
-            if not engine.try_forms and not engine.preferences[face]:
-                continue
-            margin = .003 if style == own else .006
-            for typed in typed_forms(text):
-                if style == own and typed == info["glyphs"]:
-                    continue
-                option = engine.fit(text, target, box, face, blur, ink, only_face=face, variant=typed)
-                if option and option[1]["score"] > max(best[1]["score"], info["score"]) + margin:
-                    best, taken = option, style
-        (engine, face), typed = taken, best[1]["glyphs"]
         x, y, w, h = box
-        for dx, dy, dw, dh in ((0, -2, 0, 2), (0, 0, 0, 2), (0, 2, 0, -2), (0, 0, 0, -2),
-                               (-3, 0, 3, 0), (0, 0, 3, 0), (3, 0, -3, 0), (0, 0, -3, 0)):
-            start = max(0, x + dx), max(0, y + dy), w + dw, h + dh
-            if (min(start[2:]) < 8 or start[0] + start[2] > target.shape[1]
-                    or start[1] + start[3] > target.shape[0]):
+        found = []
+        for engine, face in [own, *(k for k in styles if k != own)]:
+            if (engine, face) != own and not engine.try_forms and not engine.preferences[face]:
                 continue
-            option = engine.fit(typed, target, start, face, blur, ink, only_face=face, variant=typed)
-            if option and option[1]["score"] > max(best[1]["score"], info["score"] + .003):
-                best = option
-        return best if best is not result else None
+            best, needed = None, info["score"] + (.003 if (engine, face) == own else .006)
+            forms = typed_forms(text) if engine.try_forms or engine.preferences[face] else [info["glyphs"]]
+            for typed in dict.fromkeys([*forms, info["glyphs"]]):
+                option = engine.fit(text, target, box, face, blur, ink, only_face=face, variant=typed)
+                if option and (not best or option[1]["score"] > best[1]["score"]):
+                    best = option
+            if not best or best[1]["score"] < info["score"] - .01:
+                continue
+            typed = best[1]["glyphs"]
+            for dx, dy, dw, dh in ((0, -2, 0, 2), (0, 0, 0, 2), (0, 2, 0, -2), (0, 0, 0, -2),
+                                   (-3, 0, 3, 0), (0, 0, 3, 0), (3, 0, -3, 0), (0, 0, -3, 0)):
+                start = max(0, x + dx), max(0, y + dy), w + dw, h + dh
+                if (min(start[2:]) < 8 or start[0] + start[2] > target.shape[1]
+                        or start[1] + start[3] > target.shape[0]):
+                    continue
+                option = engine.fit(typed, target, start, face, blur, ink, only_face=face, variant=typed)
+                if option and option[1]["score"] > best[1]["score"]:
+                    best = option
+            if best[1]["score"] > needed:
+                found.append((best[1]["score"] - needed, best))
+        return [best for _, best in sorted(found, key=lambda f: -f[0])]
 
     def apply(self, ref, image, lines, allowed, *, contours=None, reader=None):
         """Use original OCR and aligned English pixels as independent constraints."""
@@ -1031,11 +1034,12 @@ class Typesetter:
                 reason, take, metrics = check_fit(
                     a, info, ref[sl], image[sl], sample, height, allowed[sl], owned[sl], switch or strict
                 )
-                if not reason and (better := self.closer(result, target, box, blur, ink)):
+                for better in [] if reason else self.closer(result, target, box, blur, ink):
                     second = check_fit(*better, ref[sl], image[sl], sample, height, allowed[sl], owned[sl],
                                        switch or strict)
                     if not second[0]:
                         (a, info), (reason, take, metrics) = better, second
+                        break
                 if reason and switch:
                     row["search"].update(decision="fallback", rejected=reason)
                     continue
