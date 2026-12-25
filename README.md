@@ -21,7 +21,9 @@ Left: the English edition, enlarged to the same size. Middle: the foreign editio
 
 ![Narration over line art](assets/compare_caption.png)
 
-The crops are from Kagurabachi chapter 140, unretouched output of the pipeline.
+![A One Piece panel: English balloon and effect name over the Japanese effect](assets/compare_onepiece.png)
+
+The crops are from Kagurabachi chapter 140 and One Piece chapter 1202, unretouched output of the pipeline.
 
 ## Install
 
