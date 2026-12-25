@@ -574,6 +574,9 @@ def fit_letters(word, p, target, height, elastic=False):
         place_ellipsis(word, p, target, shifts, pieces, run, height)
     elif word.text[-1:] in (".", ",") and len(word.text) > 1:
         place_period(word, p, target, shifts, pieces, height)
+    for i, ch in enumerate(word.text):
+        if ch in "'’" and 0 < i < len(word.text) - 1:
+            place_apostrophe(word, p, target, shifts, pieces, i, height)
 
     reach = max(1.2, 0.11 * height)
     steps = (1.0, 0.5, 1.0, 0.5, 0.25, 0.25) if elastic else (1.0, 0.5, 0.25)
@@ -685,6 +688,37 @@ def place_period(word, p, target, shifts, pieces, height):
         shifts[:], pieces[i] = best[1], best[2]
 
 
+def place_apostrophe(word, p, target, shifts, pieces, i, height):
+    """Letterers leave a wide gap at an apostrophe, further than a letter may move."""
+    rest = np.max([q for j, q in enumerate(pieces) if j != i], axis=0)
+    ys, xs = np.nonzero(pieces[i] > 0.3)
+    if not len(ys):
+        return
+    reach, rise = 0.45 * height, 0.15 * height
+    m, n = max(4, round(reach) + 3), max(4, round(rise) + 3)
+    sl = np.s_[max(0, ys.min() - n) : ys.max() + n + 1, max(0, xs.min() - m) : xs.max() + m + 1]
+    clear = cv2.dilate(rest[sl], np.ones((3, 3), "uint8")) < 0.1
+
+    def error(move):
+        s = shifts.copy()
+        s[i, :2] += move
+        piece = word.draw(p[:7], target.shape, s, only=i)
+        cover = np.maximum(rest, piece)
+        return float(np.square(blurred(cover, p[7])[sl] - target[sl])[clear].sum()), s, piece
+
+    start = error((0, 0))[0]
+    step = max(1.0, height / 30)
+    best = min(((dx, dy) for dx in np.arange(-reach, reach + 0.1, step) for dy in np.arange(-rise, rise + 0.1, 2 * step)),
+               key=lambda t: error(t)[0])
+    for step in (step / 2, step / 4):
+        best = min([best, *((best[0] + a * step, best[1] + b * step)
+                            for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1), (0, 2), (0, -2)))], key=lambda t: error(t)[0])
+    # A printed mark must explain the move.
+    value, moved, piece = error(best)
+    if value < 0.6 * start:
+        shifts[:], pieces[i] = moved, piece
+
+
 def settle_point(word, p, target, shifts, i, pieces, height):
     """OCR confuses periods and commas. Place both, then let the print decide."""
     others = [q for j, q in enumerate(pieces) if j != i]
@@ -794,6 +828,9 @@ def readings_of(token):
     if re.match(r"1 ?(?!ST\b)[A-Z]{2}", token):
         # The edge of a balloon can read as a 1 before the word. No word begins with a digit.
         return readings_of(token[1:].lstrip())
+    if re.match(r"\([^()]{4,}$", token) or re.search(r"^[^()]{4,}\)$", token):
+        # A curve of the drawing can read as a bracket. Its partner may stand in another line.
+        return [token, *(r for r in readings_of(token.strip("()")) if r != token)]
     fixed = token if token.endswith("-") else split_reading(token)
     letters = [sum(c.isalpha() for c in t) for t in (token, fixed)]
     if letters[0] != letters[1]:
@@ -1197,10 +1234,21 @@ def unprinted(words, guide):
     missing = []
     for word, q, shifts, *_ in words:
         for i, ch in enumerate(word.text):
-            if ch.isalnum():
+            # A stroke of the drawing also reads as a bracket, and an apostrophe can land beside its place.
+            if ch.isalnum() or ch in "()'’\"“”":
                 ink = word.draw(q[:7], guide.shape, shifts, only=i) > 0.5
-                if ink.any() and dark[ink].mean() < 0.75:
+                if ink.any() and dark[ink].mean() < (0.75 if ch.isalnum() else 0.85 if ch in "()" else 0.5):
                     missing.append((ch, word.text))
+        if len(word.text) > 1 and word.text.isalpha():
+            # Black art before a word is dark under any letter. Only a real one has paper round it.
+            pieces = [word.draw(q[:7], guide.shape, shifts, only=i) for i in range(len(word.text))]
+            whole = qa.grow(np.max(pieces, axis=0) > 0.3, 1)
+            rims = [guide[band] > 128 if (band := qa.grow(piece > 0.3, 3) & ~whole).any() else np.ones(1)
+                    for piece in pieces]
+            light = [float(rim.mean()) for rim in rims]
+            for i in (0, len(light) - 1):
+                if light[i] < 0.45 and min(light[:i] + light[i + 1 :]) > 0.8:
+                    missing.append((word.text[i], word.text))
     return missing
 
 
@@ -1734,7 +1782,8 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
 def even_weight(engine, ref, image, lines, records, allowed, owned):
     """Set a line in the weight of the lines around it when the print agrees.
 
-    Soft scans make a short bold line look regular. Beside bold lines that shows.
+    Soft scans make a short bold line look regular, and one stretched letter can favour the
+    wrong weight. Beside its neighbours that shows.
     """
     fonts = engine.fonts
     geometry = {(t, *box): (p, h) for t, box, p, h in lines}
@@ -1742,23 +1791,24 @@ def even_weight(engine, ref, image, lines, records, allowed, owned):
     for row in good:
         face = row["face"]
         geo = geometry.get((row["text"], *row["box"]))
-        bold = "Bold" if face == "Regular" else "Bold " + face
-        if "Bold" in face or bold not in fonts.styles or not geo or not horizontal(geo[0]):
+        if face not in fonts.styles or not geo or not horizontal(geo[0]):
             continue
         poly, height = geo
         x, y, u, v = row["box"]
         near = [r for r in good if r is not row
                 and min(u, r["box"][2]) - max(x, r["box"][0]) > 0.4 * min(u - x, r["box"][2] - r["box"][0])
                 and abs((r["box"][1] + r["box"][3]) - (y + v)) / 2 < 2.6 * height]
-        if len({r["text"] for r in near}) < 2 or any(r["face"] != bold for r in near):
+        around = {r["face"] for r in near}
+        if len({r["text"] for r in near}) < 2 or len(around) != 1 or not around <= set(fonts.styles) - {face}:
             continue
+        usual = around.pop()
         guide = ref[y:v, x:u]
         target = lettering_only(guide, poly)
         ink = ink_box(guide, poly, height)
         if ink is None:
             continue
         trials = []
-        for style in (fonts.styles.index(face), fonts.styles.index(bold)):
+        for style in (fonts.styles.index(face), fonts.styles.index(usual)):
             fit = fit_line(fonts, style, row.get("reading") or clean_text(row["text"]), guide, ink, target,
                            poly_slope(poly), span=poly_span(poly))
             words = fit and fit_words(fit[1], fit[2], target)
@@ -1769,6 +1819,8 @@ def even_weight(engine, ref, image, lines, records, allowed, owned):
             trials.append((min(w[3] for w in words), abs(float(dark) - 1), cover, words))
         if len(trials) < 2 or trials[1][0] < max(0.95, trials[0][0] - 0.002) or trials[1][1] > trials[0][1]:
             continue
+        if "Bold" in face and trials[1][0] < trials[0][0] + 0.01:
+            continue  # A single bold line is emphasis, unless the print clearly says otherwise.
         score, _, cover, words = trials[1]
         trial = image[y:v, x:u].copy()
         trial[qa.grow(trial < 200, 1) & qa.grow(cover > 0.3, 3) & owned[y:v, x:u]] = 255
@@ -1778,7 +1830,7 @@ def even_weight(engine, ref, image, lines, records, allowed, owned):
             continue
         image[y:v, x:u] = trial
         owned[y:v, x:u] |= zone
-        row.update(face=bold, score=round(score, 5), glyphs=" ".join(w[0].text for w in words),
+        row.update(face=usual, score=round(score, 5), glyphs=" ".join(w[0].text for w in words),
                    metrics=quality(guide, trial, cover, poly, height)[1])
         row.setdefault("search", {})["decision"] = "even weight"
 

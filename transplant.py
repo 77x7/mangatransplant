@@ -9056,20 +9056,22 @@ def common_title(english, source, en_path, src_path, gain):
     return None
 
 
+def lone_mark(image):
+    """The one small print of an otherwise empty gray page, such as the series logo, or None."""
+    if is_coloured_page(image):
+        return None
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    x, y, w, h = cv2.boundingRect((gray < 100).astype(np.uint8))
+    rest = gray.copy()
+    rest[max(y-10, 0):y+h+10, max(x-10, 0):x+w+10] = 255
+    if not 0 < h <= .3*len(gray) or w < .2*gray.shape[1] or rest.min() < 225:
+        return None
+    return image[max(y-10, 0):y+h+10, max(x-10, 0):x+w+10]
+
+
 def same_logo(english, source, en_path, src_path, gain):
     """An otherwise empty page with the series logo, which both editions print in their own place."""
-    def mark(image):
-        if is_coloured_page(image):
-            return None
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        x, y, w, h = cv2.boundingRect((gray < 100).astype(np.uint8))
-        rest = gray.copy()
-        rest[max(y-10, 0):y+h+10, max(x-10, 0):x+w+10] = 255
-        if h > .3*len(gray) or w < .2*gray.shape[1] or rest.min() < 225:
-            return None
-        return image[max(y-10, 0):y+h+10, max(x-10, 0):x+w+10]
-
-    left, right = mark(english), mark(source)
+    left, right = lone_mark(english), lone_mark(source)
     if left is None or right is None:
         return None
     M, inliers = match(Feat(left), Feat(right))
@@ -9178,7 +9180,7 @@ def finish_verification(out, plan, en_pages, sources, reports, remaining, *, str
             # A coloured foreign page or the other leaf of a spread can
             # trigger a copy even when this English leaf is grayscale.
             info["reason"] = reason = "grayscale colour mismatch"
-        if strict and (info.get("failures") or (src is None and reason != "colour")):
+        if strict and (info.get("failures") or (src is None and reason not in ("colour", "logo page"))):
             held.append(k)
             info["reason"] = reason or "held hybrid"
             info["review_file"] = f"held/{k:03d}.png"
@@ -9425,6 +9427,10 @@ def main(argv=None):
                         shared_titles[k] = dict(shared_title=title, lines=[], failures=[])
                         print(f"page {k:03d}: matching title page, source pixels preserved")
                         continue
+                    if all(lone_mark(read(p[n])) is not None for p, n in ((en_pages, i), (th_pages, candidate))):
+                        # Each edition drew a logo of its own, and nothing else is on the page.
+                        reason = "logo page"
+                        plan[k] = (indices, None, reason)
             if (strict and reason in ("unmatched", "sparse title") and a.keep_sfx and a.comic_vision
                     and a.donor and not a.no_rebuild and (candidate := title_candidate(pairs, i)) is not None):
                 logo = alternate_logo(en_pages, th_pages, i, candidate, a.donor, a.min_gain)

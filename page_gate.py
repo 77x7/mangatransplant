@@ -19,6 +19,7 @@ import numpy as np
 import block_type
 import closing
 import final_check as check
+import letter_check
 import retype
 import transplant
 import visual_qa as qa
@@ -186,7 +187,9 @@ def judge_page(job):
     found += spoiled(ours, base, ref.astype("uint8"), seen & ~strip, english)
     found += check.torn(ours, ref.astype("uint8"), source, seen,
                         [b for t, b in english if check.words(t)])
-    found += check.spelling(records, job["known"])
+    odd = check.spelling(records, job["known"])
+    slips = [f["box"] for f in odd if letter_check.slip(f["text"].split(" in ")[0], job["known"])]
+    found += odd + letter_check.wrong(ours, ref, records, slips)
     editions = functools.cache(lambda: transplant.Donors(job["donors"]).for_page(source, job["report"]["source"])
                                if job["donors"] else [])
     found += lost_print(ours, base, source, ref.astype("uint8"), english, editions if job["donors"] else None)

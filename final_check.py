@@ -83,6 +83,7 @@ def under_plate(ours, source, rows, lines):
         if i not in plate:
             m = round(0.4 * h)
             here[max(0, y - m) : v + m, max(0, x - m) : u + m] = False
+    here &= ~qa.grow(closing.cut_effect(ours, source, closing.zone(ours.shape, lines)), 3)
     gap = np.abs(ours.astype("f") - source)
     return spots((gap > 60) & here, gap, 40, "closing drawing")
 

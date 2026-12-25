@@ -30,6 +30,9 @@ static void draw_glyph(const float *restrict field, int fstride, int fw, int fh,
             if (p > lo) lo = p;
             if (q < hi) hi = q;
         }
+        /* On an almost level line the ends of a row beside the glyph lie further away than an int can hold. */
+        if (!(hi >= lo - 2))
+            continue;
         int x0 = (int)fmax(l, floor(lo)), x1 = (int)fmin(r - 1, ceil(hi));
         float *restrict row = out + (size_t)y * stride;
         float af = (float)a, cf = (float)c;

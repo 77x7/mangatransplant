@@ -751,6 +751,19 @@ def english_drawing(ref, warp, size, lines):
     return crisp, seen & ~closing.zone(ref.shape, lines)
 
 
+def caption_gone(page, source, rows):
+    """Whether the first pass already drew what the foreign closing caption covered."""
+    marks = [r for r in rows if r["y"] > 0.82 * len(source) and transplant.SRC_END.search(r["text"])]
+    for r in marks:
+        x, y, u, v = (round(max(0, k)) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+        here = source[y:v, x:u]
+        level = np.median(here)
+        ink = np.abs(here.astype("f") - level) > 90
+        if not ink.any() or (cv2.absdiff(page[y:v, x:u], here) > 60)[ink].mean() < 0.6:
+            return False
+    return bool(marks)
+
+
 def foreign_plate(shape, rows):
     """Where the source edition prints its own closing plate. The first pass sets English words in it."""
     plate = np.zeros(shape, bool)
@@ -1262,19 +1275,16 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         elif same and found:
             i = own
             # Only what stood under foreign text needs repair, and only where that is an improvement.
-            strip = foreign_plate(page.shape, found[i])
             page = without_residue(page, ref, original)
-            page = np.where(removed_text(original, sources[i], found[i]) & ~strip, page, original)
+            page = np.where(removed_text(original, sources[i], found[i]), page, original)
             page = without_harm(page, original, ref)
             page = mended_marks(page, ref, sources[i], (original, sources[i]), seen,
                                 [r[1] for r in lines if final_check.words(r[0])])
-            cleaned = page.copy()
-            report["plate"] = clear_plate(cleaned, ref, found[i], lines, sources[i], cv2.erode(
-                seen.astype("uint8"), np.ones((9, 9), "uint8"), borderValue=1) > 0)
-            # The first pass may have put the drawing back under the caption already.
-            restored = qa.grow(cv2.absdiff(page, sources[i]) > 40, 9)
-            page = np.where(restored, without_harm(cleaned, page, ref), cleaned)
-            if report["plate"]:
+            if not caption_gone(original, sources[i], found[i]):
+                report["plate"] = clear_plate(page, ref, found[i], lines, sources[i], cv2.erode(
+                    seen.astype("uint8"), np.ones((9, 9), "uint8"), borderValue=1) > 0)
+            page = closing.without_effect(page, sources[i], closing.zone(page.shape, lines))
+            if report.get("plate"):
                 gone = closing.plate_lines(page.shape, lines)
                 lines = [r for i, r in enumerate(lines)
                          if i not in gone and not transplant.END_PLATE.search(r[0])]

@@ -18,6 +18,12 @@ def usable(result, ink):
     return covered(ink, draw) and covered(draw, ink) and faithful(ink, draw)
 
 
+def other_cut(family, base, named=()):
+    """Another edition of the base font itself: nearly the same letters, so it would win lines at random."""
+    plain = lambda name: re.sub(r"^cc|[^a-z0-9]", "", name.lower())
+    return family != base and family not in named and plain(family) == plain(base)
+
+
 class FontSearch:
     def __init__(self, inventory, primary, profiles):
         catalog = Path(inventory).resolve()
@@ -40,6 +46,8 @@ class FontSearch:
         for item in content["faces"]:
             digest = item["sha256"]
             if digest in seen or not item["uppercase"]:
+                continue
+            if other_cut(item["family"], primary.fonts.family, self.dialogue):
                 continue
             file = (catalog.parent / item["path"]).resolve()
             if not file.is_relative_to(catalog.parent) or file.suffix.lower() not in (".ttf", ".otf"):

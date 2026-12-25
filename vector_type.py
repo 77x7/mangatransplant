@@ -122,6 +122,22 @@ def raise_ascenders(data, ratio):
         return out.getvalue()
 
 
+def three_faces(archive):
+    """The family of any other archive, which holds exactly its upright, italic and bold italic."""
+    from fontTools.ttLib import TTFont
+
+    styles, found, families = ("Regular", "Italic", "Bold Italic"), {}, set()
+    for info in archive.infolist():
+        if not info.filename.lower().endswith((".ttf", ".otf")) or info.file_size > 4_000_000:
+            continue
+        with TTFont(BytesIO(archive.read(info))) as font:
+            families.add(font["name"].getBestFamilyName())
+            found[font["name"].getBestSubFamilyName()] = info.filename
+    if len(families) != 1 or set(found) != set(styles):
+        raise ValueError("A font archive needs the Regular, Italic and Bold Italic of one family")
+    return families.pop(), styles, [found[s] for s in styles]
+
+
 class Fonts:
     def __init__(self, path, ascender=None):
         from fontTools.ttLib import TTFont
@@ -145,10 +161,12 @@ class Fonts:
                         "CCMeanwhile-" + name.replace(" ", "") + ".ttf"
                         for name in self.styles
                     ]
-                else:
+                elif "CC Wild Words Roman.ttf" in z.namelist():
                     self.family = "CC Wild Words"
                     self.styles = FACES
                     paths = [f"CC Wild Words {face}.ttf" for face in FACES]
+                else:
+                    self.family, self.styles, paths = three_faces(z)
                 for member in paths:
                     info = z.getinfo(member)
                     if info.file_size > 4_000_000:

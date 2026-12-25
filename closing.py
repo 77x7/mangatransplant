@@ -101,6 +101,84 @@ def lettering(source, rows, near):
     return out
 
 
+def cut_effect(page, source, near):
+    """What the English plate hides of a foreign effect which was taken away above it.
+
+    page is the finished drawing above near, source still has the whole effect. Returns the area.
+    """
+    out = np.zeros(source.shape, bool)
+    if not near.any():
+        return out
+    x, y, w, h = cv2.boundingRect(near.astype("uint8"))
+    top, left, right = max(0, y - 6 * h), max(0, x - h), min(source.shape[1], x + w + h)
+    sl = np.s_[top : y + h, left:right]
+    part, under = source[sl], near[sl]
+    gone = cv2.absdiff(page[sl], part) > 40
+    # What was taken away can end a little above the plate already.
+    brim = cv2.dilate(near.astype("uint8"), np.ones((2 * h // 5 * 2 + 1, 1), "uint8"))[sl] > 0
+    for ink in (part > 170, part < 85):  # White letters on black, or black ones on white.
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype("uint8"))
+        size, below = stats[:, 4], np.bincount(labels[under], minlength=n)
+        above = np.maximum(1, size - below)
+        lost = np.bincount(labels[gone & ~under], minlength=n)
+        away = (size - below >= 200) & (lost >= 0.7 * above)
+        away[0] = False
+        # Its other letters can end above the plate, but share the outline.
+        for group in effects(away[labels], round(0.3 * h)):
+            if (below[np.unique(labels[group])] >= 20).any():
+                out[sl] |= with_rim(group, ink) & brim
+    return out
+
+
+def effects(letters, gap):
+    """Letters which stand together, each word as a mask."""
+    n, labels = cv2.connectedComponents(cv2.dilate(letters.astype("uint8"), np.ones((gap, gap), "uint8")))
+    return [letters & (labels == k) for k in range(1, n)]
+
+
+def with_rim(letters, ink):
+    """The letters of an effect with their outline and the rim of the letters' own tone round that.
+
+    Lines of the drawing can end in that rim, so it is measured and not taken as one shape.
+    """
+    x, y, w, h = cv2.boundingRect(letters.astype("uint8"))
+    m = round(0.15 * h)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((~ink).astype("uint8"))
+    touch = np.bincount(labels[qa.grow(letters, 3) & ~letters], minlength=n)
+    a, b, c, d = stats[:, 0], stats[:, 1], stats[:, 2], stats[:, 3]
+    outline = (touch > 0) & (a >= x - m) & (b >= y - m) & (a + c <= x + w + m) & (b + d <= y + h + m)
+    outline[0] = False
+    edge = cv2.findContours((letters | outline[labels]).astype("uint8"), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
+    whole = cv2.drawContours(np.zeros(ink.shape, "uint8"), edge, -1, 1, cv2.FILLED) > 0
+    if not outline.any():
+        return qa.grow(whole, 2)
+    away = cv2.distanceTransform((~whole).astype("uint8"), cv2.DIST_L2, 5)
+    share = [ink[(away > k) & (away <= k + 1)].mean() for k in range(20)]
+    return away <= next((k for k in range(2, 20) if share[k] < 0.3), 2) + 1
+
+
+def without_effect(page, source, near):
+    """page with even paper or black where only the rest of a foreign effect stood."""
+    out = page.copy()
+    n, labels = cv2.connectedComponents(cut_effect(page, source, near).astype("uint8"))
+    for k in range(1, n):
+        here = labels == k
+        ring = page[qa.grow(here, 8) & ~qa.grow(here, 2) & near]
+        if not ring.size or (np.abs(ring - np.median(ring)) < 40).mean() <= 0.8:
+            continue
+        ground = float(np.median(ring))
+        marks = np.abs(page - ground) > 40
+        count, parts = cv2.connectedComponents((marks & here).astype("uint8"), connectivity=4)
+        size = np.maximum(1, np.bincount(parts.ravel(), minlength=count))
+        # What the repair drew there differs from the foreign page. Drawing goes on beyond the effect.
+        new = np.bincount(parts[cv2.absdiff(page, source) > 40], minlength=count)
+        beyond = np.bincount(parts[here & qa.grow(marks & ~here, 1)], minlength=count)
+        rest = (new < 0.1 * size) & (beyond < 0.1 * size)
+        rest[0] = False
+        out[qa.grow(rest[parts], 2) & here & ~(marks & ~rest[parts])] = ground
+    return out
+
+
 def own_plate(source, rows):
     """Whether the source prints its closing words in white on a small black plate of its own."""
     import transplant
