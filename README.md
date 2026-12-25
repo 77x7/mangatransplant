@@ -51,7 +51,8 @@ The number is the **English** title ID, from `mangaplus.shueisha.co.jp/titles/<i
 | Series | Foreign edition used | Why |
 |---|---|---|
 | Kagurabachi | Portuguese | sharp print, well redrawn sound effects |
-| One Piece, Ichi the Witch, Akane-banashi | French | sharp, true black, keeps the Japanese sound effects |
+| One Piece | French | sharp, true black, keeps the Japanese sound effects |
+| Ichi the Witch, Akane-banashi | French | sharp, true black, but redraws the sound effects |
 | anything else | Thai | `--source fr\|es\|th\|…` overrides it |
 
 If you already have the page folders:
