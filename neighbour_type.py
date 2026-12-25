@@ -128,9 +128,9 @@ def options(item):
     if result:
         return result
     for reading in item["readings"][:3]:
-        for shorter in (reading[:-1], reading[1:]):
+        for shorter in (reading[:-1].strip(), reading[1:].strip()):  # "I SEE" leaves a space in front.
             if len(shorter) >= 3 and known(shorter):
-                result += [shorter, *([shorter + "."] if shorter == reading[:-1] else [])]
+                result += [shorter, *([shorter + "."] if reading.startswith(shorter) else [])]
     return list(dict.fromkeys(result))
 
 
@@ -162,6 +162,9 @@ def fit(item, guide, reading, face, like):
     _, line, (x, y) = best
     placed, position = [], 0
     for token in line.text.split(" "):
+        if not token:
+            position += 1
+            continue
         word = bt.Word(fonts, style, token)
         run = wide * fonts.faces[style].getlength(line.text[:position])
         position += len(token) + 1

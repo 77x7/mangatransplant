@@ -9035,6 +9035,37 @@ def common_title(english, source, en_path, src_path, gain):
     return None
 
 
+def same_logo(english, source, en_path, src_path, gain):
+    """An otherwise empty page with the series logo, which both editions print in their own place."""
+    def mark(image):
+        if is_coloured_page(image):
+            return None
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        x, y, w, h = cv2.boundingRect((gray < 100).astype(np.uint8))
+        rest = gray.copy()
+        rest[max(y-10, 0):y+h+10, max(x-10, 0):x+w+10] = 255
+        if h > .3*len(gray) or w < .2*gray.shape[1] or rest.min() < 225:
+            return None
+        return image[max(y-10, 0):y+h+10, max(x-10, 0):x+w+10]
+
+    left, right = mark(english), mark(source)
+    if left is None or right is None:
+        return None
+    M, inliers = match(Feat(left), Feat(right))
+    if M is None or inliers < 100 or np.hypot(M[0, 0], M[1, 0]) < gain:
+        return None
+    moved = cv2.warpAffine(left, M, right.shape[1::-1], flags=cv2.INTER_CUBIC, borderValue=(255,)*3)
+    soft = [cv2.GaussianBlur(cv2.cvtColor(i, cv2.COLOR_BGR2GRAY), (0, 0), 2).ravel() for i in (moved, right)]
+    correlation = float(np.corrcoef(*soft)[0, 1])
+    if not correlation > .9:
+        return None
+    reads = EnglishWords([en_path, src_path], scale=1, script=re.compile(r"\S")).result() or {}
+    ours, theirs = ({norm_text(r['text']) for r in reads.get(p, [])} for p in (en_path, src_path))
+    if not theirs or not theirs <= ours:  # Nothing on the page may be left in the other language.
+        return None
+    return dict(text=' '.join(sorted(theirs)), logo_correlation=round(correlation, 4))
+
+
 def isolated_logo(image):
     """A single mark near the foot of an otherwise empty sheet."""
     if is_coloured_page(image):
@@ -9365,11 +9396,13 @@ def main(argv=None):
                 if candidate is not None:
                     title = common_title(en_feats[i].img, th_feats[candidate].img,
                                          en_pages[i], th_pages[candidate], a.min_gain)
+                    title = title or same_logo(read(en_pages[i]), read(th_pages[candidate]),
+                                               en_pages[i], th_pages[candidate], a.min_gain)
                     if title:
                         copy_english(th_pages[candidate], dest, th_feats[candidate].img)
                         plan[k] = (indices, candidate, None)
                         shared_titles[k] = dict(shared_title=title, lines=[], failures=[])
-                        print(f"page {k:03d}: matching framed title, source pixels preserved")
+                        print(f"page {k:03d}: matching title page, source pixels preserved")
                         continue
             if (strict and reason in ("unmatched", "sparse title") and a.keep_sfx and a.comic_vision
                     and a.donor and not a.no_rebuild and (candidate := title_candidate(pairs, i)) is not None):

@@ -217,6 +217,26 @@ def edge_art(text, box, source, out, height):
     return stable < .05 or (stable < .2 and (a < 80).mean() > .7 and (b < 80).mean() > .7)
 
 
+def same_print(reference, source, out, least=.9):
+    """Both editions show the same stroke here and ours still has it, so no letter is missing.
+
+    Lens reads single strokes of Japanese effects as letters. The scans can disagree about
+    their place at the edge of the page, so the stroke is looked for in the whole box.
+    """
+    n, _, stats, _ = cv2.connectedComponentsWithStats((reference < 110).astype(np.uint8))
+    h, w = reference.shape
+    whole = [(area, x, y, u, v) for x, y, u, v, area in stats[1:]
+             if x > 0 and y > 0 and x + u < w and y + v < h]
+    if not whole:
+        return False
+    _, x, y, u, v = max(whole)
+    if v < .3 * h or min(u, v) < 6:
+        return False
+    soft = [cv2.GaussianBlur(i, (0, 0), 2.5) for i in (reference, source, out)]
+    part = soft[0][max(0, y-2):y+v+2, max(0, x-2):x+u+2]
+    return all(cv2.matchTemplate(i, part, cv2.TM_CCOEFF_NORMED).max() > least for i in soft[1:])
+
+
 def paper_haze(source, out, ref, allowed):
     """Locate synthetic gray fill on line art where both originals show paper."""
     def fraction(m):
@@ -489,6 +509,10 @@ class Reference:
             bad, metrics = lettering(ref[sl], out[sl], sample, height)
             record['metrics'] = metrics
             if not bad:
+                continue
+            if len(re.sub(r'[\W_]', '', text)) == 1 and same_print(ref[sl], source[sl], out[sl]):
+                record['skipped'] = 'same drawing in both editions'
+                del record['metrics']  # Nothing here to look at again after the repairs.
                 continue
             # Never paste a rectangular crop. Restrict both attempts to the
             # original contours and paper within the lettering mask.

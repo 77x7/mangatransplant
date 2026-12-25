@@ -145,6 +145,8 @@ def judge_page(job):
     whole = lambda kind, text="": [dict(kind=kind, box=[0, 0, 9, 9], text=text, strength=9, page=k + 1)]
     if ours is None or base is None or source is None or not ours.shape == base.shape == source.shape:
         return whole("page size")
+    if job["report"].get("shared_title"):  # The foreign page itself, which holds the same few words.
+        return [] if np.array_equal(ours, source) else whole("altered title page")
     # English spreads are read from right to left.
     pages = [(cv2.imread(str(f), 0), rows) for f, rows in reversed(job["english"])]
     guide = np.hstack([p for p, _ in pages])
