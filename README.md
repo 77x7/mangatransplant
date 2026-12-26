@@ -103,6 +103,10 @@ A 15-page Kagurabachi chapter takes about 3.5 minutes from download to checked r
 python3 -m unittest
 ```
 
+## License
+
+The program is under the [MIT License](LICENSE). Two things are not part of it: the Alata font in `models/`, which has [its own license](models/Alata-OFL.txt), and the manga excerpts in `assets/`.
+
 ## Legal
 
 This is an unofficial project, not connected to Shueisha or MANGA Plus. It contains no chapters: it works on pages you have access to yourself. The short excerpts above show what the program does, and their rights remain with their authors and publishers. Please support the official releases.
