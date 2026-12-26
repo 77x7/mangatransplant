@@ -1510,6 +1510,13 @@ def chapter_pages(a):
             {r["page"]: r.get("english") or () for r in rows})
 
 
+def title_pages(chapter):
+    """The pages with just the title, which the first pass took from the source edition as they are."""
+    report = Path(chapter) / "verification.json"
+    rows = json.loads(report.read_text())["pages"] if report.is_file() else []
+    return {p["first_output"] + 1 for p in rows if p.get("shared_title")}
+
+
 def digest(number, data, effects, keep_sfx):
     """What the result of a page depends on, apart from what is the same for the whole chapter."""
     return hashlib.sha256(json.dumps([number, hashlib.sha256(data).hexdigest(), list(effects), keep_sfx]).encode()).hexdigest()
@@ -1545,6 +1552,7 @@ def main(argv=None):
     out = Path(a.output)
     out.mkdir(parents=True, exist_ok=a.resume)
     pages, effects, readers = chapter_pages(a)
+    titles = title_pages(a.chapter)
     done = lambda number: out / f"{number - 1:03}.json"
     digests = {n: digest(n, data, effects.get(n - 1, ()), a.keep_sfx) for n, _, data in pages}
     if a.resume:
@@ -1592,8 +1600,9 @@ def main(argv=None):
             if a.resume and done(number).exists():
                 reports.append(json.loads(done(number).read_text()))
                 continue
-            image, report = retype_page(typesetter, data, english, words, sources, rows, donors, a.keep_sfx,
-                                        effects.get(number - 1, ()), readers.get(number - 1, ()))
+            image, report = (None, {}) if number in titles else retype_page(
+                typesetter, data, english, words, sources, rows, donors, a.keep_sfx,
+                effects.get(number - 1, ()), readers.get(number - 1, ()))
             target = out / f"{number - 1:03}{'.png' if image is not None else Path(name).suffix}"
             if image is None:
                 # Not one byte of an unchanged page may differ.
