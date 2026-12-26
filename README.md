@@ -53,8 +53,8 @@ The chapter's pages are sent to Google Lens to be read. `--no-lens` turns that o
 MangaTransplant does not download anything from MANGA Plus. Get the pages with [mloader-ng](https://pypi.org/project/mloader-ng/) (use `--raw --chapter-subdir`): one folder with the English pages of a chapter, and one with the pages of a foreign edition. Then:
 
 ```bash
-python3 transplant.py ENGLISH FOREIGN OUT --src-lang pt --keep-sfx --sr mangajanai --verify
-python3 pack_cbz.py OUT chapter.cbz
+python3 src/transplant.py ENGLISH FOREIGN OUT --src-lang pt --keep-sfx --sr mangajanai --verify
+python3 src/pack_cbz.py OUT chapter.cbz
 ```
 
 `--src-lang` is the language of the foreign edition. `--keep-sfx` keeps its sound effects. `--donor FOLDER` (repeatable) adds further editions, whose art fills in under the lettering. `--sr` needs spandrel. The result is lossless PNGs.
@@ -71,10 +71,10 @@ python3 pack_cbz.py OUT chapter.cbz
 The second pass replaces the enlarged lettering with type and does the finest art repair. It needs font files, which are not included because most comic fonts are commercial.
 
 ```bash
-python3 font_library.py FONTS --fetch       # index your fonts, fetch four free ones
-python3 retype.py ENGLISH OUT FINAL --source FOREIGN --donor OTHER_EDITION \
+python3 src/font_library.py FONTS --fetch       # index your fonts, fetch four free ones
+python3 src/retype.py ENGLISH OUT FINAL --source FOREIGN --donor OTHER_EDITION \
   --series Kagurabachi --vector-fonts FONTS.zip --type-model MODEL.pt --font-inventory FONTS/inventory.json
-python3 page_gate.py ENGLISH FOREIGN OUT FINAL report.json --donor OTHER_EDITION
+python3 src/page_gate.py ENGLISH FOREIGN OUT FINAL report.json --donor OTHER_EDITION
 ```
 
 `page_gate.py` first mends a page which scores 20 or more: it puts the English scan where our print failed, and keeps that only if the page is better afterwards. It exits with 0 for a clean chapter. Otherwise it exits with 3, scores each faulty page from 0 (flawless) to 100 (unusable), and writes a picture of every spot it doubts.
@@ -100,15 +100,17 @@ A 15-page Kagurabachi chapter takes about 3.5 minutes from download to checked r
 - Small blemishes can remain where text covered detailed art in every edition.
 - Colour pages stay as they are in the English edition.
 
-## Tests
+## Where things are
 
-```bash
-python3 -m unittest
-```
+| Folder | Contents |
+|---|---|
+| `src/` | the program. `transplant.py` is the first pass, `retype.py` the second, `page_gate.py` the check |
+| `docs/` | how it works, in detail |
+| `tools/` | scripts for training and measuring, not needed to use it |
 
 ## License
 
-The program is under the [MIT License](LICENSE). Two things are not part of it: the Alata font in `models/`, which has [its own license](models/Alata-OFL.txt), and the manga excerpts in `assets/`.
+The program is under the [MIT License](LICENSE). Two things are not part of it: the Alata font in `src/models/`, which has [its own license](src/models/Alata-OFL.txt), and the manga excerpts in `assets/`.
 
 ## Legal
 

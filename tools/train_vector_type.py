@@ -2,11 +2,13 @@
 
 import argparse
 from pathlib import Path
+import sys
 
 import cv2
 import numpy as np
 import torch
 
+sys.path.insert(1, str(Path(__file__).resolve().parent.parent / 'src'))
 from vector_type import Fonts, normalize, strip, style_net
 
 

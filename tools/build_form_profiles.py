@@ -5,7 +5,9 @@ import csv
 import json
 from collections import Counter, defaultdict
 from pathlib import Path
+import sys
 
+sys.path.insert(1, str(Path(__file__).resolve().parent.parent / 'src'))
 from vector_type import series_key
 
 
