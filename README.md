@@ -4,16 +4,36 @@
 
 MANGA Plus publishes the same chapter in several languages, and the English pages are often the smallest and softest of them. MangaTransplant puts the English lettering onto the sharpest foreign edition: it removes the foreign text, rebuilds the art underneath, and sets the English text again.
 
-![The same panel in the English edition, the foreign edition and the result](assets/compare_smokescreen.png)
+![One Piece: ships under a rainbow, before and after](assets/compare_ships.png)
 
 - **Sharp art.** Everything outside the lettering is the foreign print at its full resolution (1444 × 2100 for Kagurabachi, against 784 × 1145 in English).
 - **Real type.** Dialogue and narration are set from font outlines fitted to the English scan. They are not enlarged pixels.
 - **Real print under the text.** Covered art comes from other language editions of the same page where they show it, and otherwise from matching print on the page.
 - **Checked, not assumed.** Every finished page is read again with OCR and compared with the originals. A chapter with a doubtful spot is held back.
 
-## Comparisons
+## Before and after
 
-Left: the English edition, enlarged to the same size. Middle: the foreign edition. Right: the result.
+Left: the official English page, enlarged to the same size. Right: the result. Click a picture to see it at full size.
+
+![Kagurabachi: a caption over dense hatching](assets/compare_aerial.png)
+
+![Kagurabachi: outlined lettering over a forest](assets/compare_forest.png)
+
+![One Piece: screentone and English effect names beside the Japanese ones](assets/compare_children.png)
+
+![Kagurabachi: fine hatching on a flower](assets/compare_flower.png)
+
+### Whole pages
+
+![A whole One Piece page, before and after](assets/page_onepiece.png)
+
+![A whole Kagurabachi page, before and after](assets/page_kagurabachi.png)
+
+### Where the parts come from
+
+Left: the English edition. Middle: the foreign edition, which has the sharp art. Right: the result, with the English lettering set on that art.
+
+![A smokescreen panel in three versions](assets/compare_smokescreen.png)
 
 ![Stone lantern with stippled shading](assets/compare_lantern.png)
 
@@ -23,7 +43,7 @@ Left: the English edition, enlarged to the same size. Middle: the foreign editio
 
 ![A One Piece panel: English balloon and effect name over the Japanese effect](assets/compare_onepiece.png)
 
-The crops are from Kagurabachi chapter 140 and One Piece chapter 1202, unretouched output of the pipeline.
+The pictures are from Kagurabachi chapters 140 and 141 and One Piece chapters 1201 and 1202. They are unretouched output of the program. The close-ups are enlarged, and the whole pages are reduced to fit.
 
 ## Install
 
