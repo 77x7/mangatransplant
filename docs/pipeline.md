@@ -6,19 +6,19 @@ Every option, check and report field. The [README](../README.md) has the short v
 
 ```bash
 npm install                                   # once, for the Google Lens check
-python3 -P mangatransplant.py 100274 --last   # latest Kagurabachi chapter
-python3 -P mangatransplant.py 100274 -c 139   # one chapter (repeat -c for more)
-python3 -P mangatransplant.py 100274 -b 130 -e 139
-MT_PAGE_WORKERS=1 python3 -P mangatransplant.py 100274 -b 130 -e 139 --verify -o /path/to/staging
+python3 -P transplant.py ENGLISH FOREIGN OUT --src-lang pt --keep-sfx --verify   # page folders of one chapter
+python3 -P pack_cbz.py OUT chapter.cbz
 # Replace MANGA Plus English lettering on an existing English scan
 python3 -P transplant.py /path/to/mplus /path/to/tcb /path/to/out --replace-english --verify
 ```
 
-CBZ files contain full-resolution PNGs by default. Explicit `--quality N` selects JPEG for hybrid pages. Copied English pages always stay lossless. PNG inputs are copied directly and JPEG inputs retain their decoded pixels at their original size.
+Get the pages with [mloader-ng](https://pypi.org/project/mloader-ng/) (`--raw --chapter-subdir`), one folder for each edition of the chapter. This program does not download chapters.
 
-For a library run, use a separate output folder, one page worker on memory-constrained machines, and `--verify`. If OCR fails or detects remaining source lines, the command keeps the chapter's PNGs under `.pages/<title>/<chapter>/`, leaves any existing CBZ untouched, and continues to the next chapter. It exits with an error listing withheld chapters after the batch. OCR can miss visual defects, so keep the original library and spot-check new series before replacing anything.
+The pages are full-resolution PNGs. Copied English pages always stay lossless: PNG inputs are copied directly and JPEG inputs retain their decoded pixels at their original size.
 
-The argument is the **English** title ID (from `mangaplus.shueisha.co.jp/titles/<id>`). The downloader looks up the source edition automatically using the series preferences in `mangatransplant.py`.
+Use a separate output folder, one page worker (`MT_PAGE_WORKERS=1`) on memory-constrained machines, and `--verify`. If OCR fails or detects remaining source lines, the command says so and exits without a verified chapter. OCR can miss visual defects, so keep the originals and spot-check new series before replacing anything.
+
+These foreign editions work best:
 
 | Series | Source | Why |
 |---|---|---|
@@ -26,7 +26,7 @@ The argument is the **English** title ID (from `mangaplus.shueisha.co.jp/titles/
 | Kagurabachi | Portuguese | Keep the redrawn Portuguese sound effects and use English dialogue and narration. |
 | anything else | Thai | |
 
-For Portuguese Kagurabachi, the standalone downloader enables `--keep-sfx`. When using `transplant.py` directly, pass `--src-lang pt --keep-sfx --verify`. The compositor pairs local labels even when the editions put them on opposite sides of the drawing. It keeps the Portuguese effect and suppresses the paired English label. It can still use an English effect elsewhere on the page.
+For Portuguese Kagurabachi, pass `--src-lang pt --keep-sfx --verify`. The compositor pairs local labels even when the editions put them on opposite sides of the drawing. It keeps the Portuguese effect and suppresses the paired English label. It can still use an English effect elsewhere on the page.
 
 Verification checks the protected effect pixels against the level-corrected source, including labels that final OCR missed. Each page records `checked_effect_boxes` and `suppressed_labels` when applicable. An unchanged effect flagged by OCR as leftover text may appear in `retained_effects`. Overlapping OCR tiles can produce several reads of one effect.
 
@@ -128,8 +128,6 @@ Each page gets a score from 0 (no visible fault) to 100 (unusable), from `final_
 
 `mixed_art.py` looks for pictures which the editions print differently, such as one on a screen whose scan lines moved. Cleaned piece by piece, such a picture agrees with neither edition. `retype.py` then takes the whole picture from English, and `page_gate.py` reports what is still mixed as `garbled art`.
 
-When the library's downloader (`tcb-watcher`) reports a new Kagurabachi chapter, the updater also saves it from the Portuguese edition and the four editions its lettering borrows art from, because MANGA Plus only lists their newest few chapters. They go to `inputs/<title>/<chapter>` in the work folder. `ARCHIVE` in `auto_upgrade.py` lists the title IDs, and `archive.json` in the work folder shows what is saved and what is missing. The updater letters new Kagurabachi chapters from them.
-
 For remaining uppercase lines, `comic_vision.scan_contours` lists repairs using aligned English ink. The renderer isolates letter-sized components, restores strokes with a contrast curve that preserves the English threshold mask, and clears intrusions in the adjacent light keyline. These edits do not retype OCR output. `lettering_coverage` counts fits and contour repairs separately. Ten or more attempts without a fit trigger a review warning. Duplicate OCR boxes can generate multiple attempts and missed text can escape the counts. A verified chapter can still have visibly uneven lettering.
 
 If ordinary glyph detection fails on textured art, inventory mode can isolate white-rimmed capitals. It requires at least four capitals and a separate component for each visible character. A failed fit can also retry spacing around a single internal apostrophe if the scan shows a distinct raised mark. Both retries require at least 0.975 similarity and ink weight within 10% of the scan. Look for `isolated_letters` and nonzero `apostrophe_gap` in the line report. Background dots outside the lettering are left in place.
@@ -184,14 +182,14 @@ printed height of letters such as `h` relative to capitals.
 
 ### Requirements
 
-- `mloader` from **mloader-ng** (`pip install mloader-ng`; not the old `mloader` package)
+- The pages of both editions, for example from **mloader-ng** (not the old `mloader` package)
 - Python with `opencv-python` and `numpy`
 - Node.js (for the Google Lens check)
-- Optional, recommended: `pip install --user spandrel` for AI-upscaled lettering. A CUDA build of `torch` makes it fast (~1 s per page); without one it runs on the CPU. Without spandrel, `mangatransplant.py` falls back to plain upscaling; `--no-sr` turns the model off.
+- Optional, recommended: `pip install --user spandrel` for AI-upscaled lettering. A CUDA build of `torch` makes it fast (~1 s per page); without one it runs on the CPU. `--sr mangajanai` turns it on.
 
 ## How it works
 
-1. `mloader` downloads both editions as raw images.
+1. The page folders of both editions are read.
 2. English pages determine the reading order. SIFT matches must cover the artwork and place it within the source page. A grayscale spread can combine two consecutive English pages only when they match opposite halves at similar scales. An English spread split across two source files stays intact. Unmatched pages, blank spacers and titles without reliable alignment retain their English originals. Source-only pages are omitted.
 3. Color detected in either edition bypasses compositing, levels, upscaling and OCR. A color spread retains each English original separately. The detector looks for saturated print on at least 0.1% of the page or a broader wash of muted color. The English originals are also used if the chapter or individual page is below `--min-gain` (default 1.25×).
 4. The alignment is refined with ECC, then locally per 128 px tile, so panels the Thai edition shifted by a few pixels still line up.
@@ -228,7 +226,7 @@ Normal CLI output follows the donor's reading order as described above.
 
 ## Super-resolution models (`--sr`)
 
-For dark dialogue on light paper, the compositor samples letter edges separately from the contrast curve it learns from the artwork. This keeps antialiasing consistent across pages. When running `transplant.py` without a full-page model, it can use locally cached `animevideov3` weights for these strokes and `mangajanai` for tiny angled print. These crops never trigger a download. Without weights, the compositor uses the aligned English pixels. Set `MT_SMALL_PRINT=0` to disable both crop models. The downloader's `--no-sr` option disables them too.
+For dark dialogue on light paper, the compositor samples letter edges separately from the contrast curve it learns from the artwork. This keeps antialiasing consistent across pages. When running `transplant.py` without a full-page model, it can use locally cached `animevideov3` weights for these strokes and `mangajanai` for tiny angled print. These crops never trigger a download. Without weights, the compositor uses the aligned English pixels. Set `MT_SMALL_PRINT=0` to disable both crop models.
 
 | `--sr` | model | ~s per English page | peak VRAM |
 | --- | --- | --- | --- |
@@ -243,7 +241,7 @@ Only the English letters are pasted, not the whole lettering block. Where the so
 
 ## Testing
 
-`python3 -P batch_test.py --count 30` downloads chapter 1 of each series (then chapter 2, 3, ...), runs the pipeline and writes `batch_out/report.md` plus a contact sheet of mask overlays per chapter. It never picks recent chapters. Every chapter runs with `--verify`: the report's "Thai left" column counts the Thai lines still on the patched pages, each one is cropped to `<chapter>/verify_NNN_K.png`, and they are listed under "Remaining Thai" with a verdict column. `--sr MODEL` passes a super-resolution model through to `transplant.py`.
+`python3 -m unittest` runs the tests.
 
 ## Limits
 
