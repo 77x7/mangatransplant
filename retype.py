@@ -35,9 +35,9 @@ def load(folder_or_zip):
     """(name, encoded bytes) of every page in reading order."""
     path = Path(folder_or_zip)
     if path.is_dir():
-        # A render keeps its held pages in a folder of their own.
-        files = sorted((p for p in [*path.iterdir(), *path.glob("held/*")] if p.suffix.lower() in IMAGES),
-                       key=lambda p: p.name)
+        # A render keeps its held pages in a folder of their own, and may have a copy of them in their place.
+        files = {p.name: p for p in [*path.glob("held/*"), *path.iterdir()] if p.suffix.lower() in IMAGES}
+        files = [files[name] for name in sorted(files)]
         return [(p.name, p.read_bytes()) for p in files]
     with zipfile.ZipFile(path) as z:
         names = sorted(n for n in z.namelist() if n.lower().endswith(IMAGES))
