@@ -55,6 +55,12 @@ def pictures(source, ref, seen, mask):
     return whole > 0
 
 
+def blended(ours, ref, area):
+    """Our page with this area taken from the other one, without a hard edge."""
+    share = soft(cv2.erode(area.astype("uint8"), np.ones((3, 3), "uint8")), 1)
+    return np.where(area, np.rint(share * ref + (1 - share) * ours), ours).clip(0, 255).astype("uint8")
+
+
 def with_english_pictures(ours, source, ref, seen, boxes):
     """Our page with each garbled picture taken from English as a whole.
 
@@ -65,5 +71,4 @@ def with_english_pictures(ours, source, ref, seen, boxes):
         area |= pictures(source, ref, seen, own)
     if not area.any():
         return ours, area
-    share = soft(cv2.erode(area.astype("uint8"), np.ones((3, 3), "uint8")), 1)
-    return np.where(area, np.rint(share * ref + (1 - share) * ours), ours).clip(0, 255).astype("uint8"), area
+    return blended(ours, ref, area), area

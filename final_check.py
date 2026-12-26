@@ -173,6 +173,7 @@ def blocking(finding):
                 or finding["kind"] == "lost ink" and finding["strength"] < 50)
 
 
+WITHHELD = "held hybrid"  # The first pass's reason for a page which it did not get right.
 BAD_PAGE = 20  # From this score on a reader notices, and the softer English page is the better one.
 INK = ("lost ink", "extra ink", "left in plate", "closing drawing", "worse than before", "smudged", "wiped tone",
        "flat grey")
@@ -204,6 +205,14 @@ def damage(finding):
     else:
         cost = {"wrong letter": 30, "lost mark": 8, "torn mark": 3, "letter tip": 3}.get(kind, 100)
     return min(100.0, cost)
+
+
+def judgeable(page):
+    """Whether the finished page can be judged, by its entry in the report of the first pass.
+
+    A page the first pass withheld was lettered again since, so it is judged by what it looks like now.
+    """
+    return type(page.get("source")) is int and (page.get("reason") or WITHHELD) == WITHHELD
 
 
 def score(findings):

@@ -963,6 +963,20 @@ def clear_drawn_caption(page, ref, source, marks, lines):
     return done
 
 
+def beyond_english(page, source, seen, rows=()):
+    """The source print where the English scan ends before the page does.
+
+    What was matched to English there only follows the last row of the scan. Foreign words stay removed.
+    """
+    beyond = ~cv2.erode(seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1).astype(bool)
+    for r in rows:
+        if final_check.words(r["text"]):
+            m = round(0.5 * r["h"])
+            beyond[max(0, round(r["y"]) - m) : round(r["y"] + r["h"]) + m,
+                   max(0, round(r["x"]) - m) : round(r["x"] + r["w"]) + m] = False
+    return np.where(beyond, source, page)
+
+
 def clear_plate(page, ref, rows, lines=(), source=None, seen=None):
     """Remove the source edition's closing caption. English has bare paper or its own plate there.
 
@@ -1399,7 +1413,12 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             page, ref, lines, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"),
             sources[own] if keep_sfx and same else None, effects, None if keep_sfx else original)
     if sources and same and not keep_sfx:
-        page = without_bleaching(page, original, ref, sources[own])
+        bleached = without_bleaching(page, original, ref, sources[own])
+        if report.get("plate"):  # What the closing caption covered is no print which faded.
+            under = [r for r in found[own] if transplant.SRC_END.search(r["text"])]
+            cleared = closing.lettering(sources[own], under, np.ones(page.shape, bool))
+            bleached = np.where(cleared, page, bleached)
+        page = bleached
         import mixed_art
         read = [(w["x"], w["y"], w["x"] + w["w"], w["y"] + w["h"]) for w in (found[own] if found else ())]
         page, area = mixed_art.with_english_pictures(page, sources[own], ref, seen, [r[1] for r in lines] + read)
@@ -1449,6 +1468,10 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         before = np.where(logo, out, before)
         if logo.any():
             report["shaded_logo"] = [int(k) for k in cv2.boundingRect(logo.astype("uint8"))]
+    if sources and same and not keep_sfx:
+        whole = beyond_english(out, sources[own], seen, found[own] if found else ())
+        before = np.where(whole != out, whole, before)  # This is no stray typesetting.
+        out = whole
     near = type_area(page.shape, lines)
     changed = out != before
     total = out != original

@@ -7796,7 +7796,7 @@ class EnglishWords:
         return select(self.script)
 
 
-END_PLATE = re.compile(r"to be continued|next chapter|continued|final chapter|the end", re.I)
+END_PLATE = re.compile(r"to be continue|next chapter|continued|final chapter|the end", re.I)
 # When replacing one English lettering pass with another, the source may retain the
 # series logo on the final plate. It is artwork/title branding, not a leftover line.
 SAME_LANGUAGE_END_PLATE = re.compile(END_PLATE.pattern + r"|^\W*one\s+piece\W*$", re.I)

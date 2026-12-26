@@ -21,6 +21,7 @@ import block_type
 import closing
 import final_check as check
 import letter_check
+import mending
 import mixed_art
 import retype
 import title_logo
@@ -147,14 +148,16 @@ def closing_plate(finding, read, rows, height):
     return False
 
 
-def lost_print(ours, base, source, ref, english, prints):
+def lost_print(ours, base, source, ref, english, prints, passed=True):
     """The first pass's own look at the print around the letters, repeated on the finished page.
 
     What was there before has passed that look already. So only new damage of some size holds
-    the page. Anything else it sees is noted.
+    the page. Anything else it sees is noted. A page it withheld has not passed, so there all of it counts.
     """
     issues, faint = qa.audit_print(source, ref, ours, [b for _, b in english], prints)
-    new = qa.faded_print(source, ref, ours) & ~qa.grow(qa.faded_print(source, ref, base), 2)
+    new = qa.faded_print(source, ref, ours)
+    if passed:
+        new &= ~qa.grow(qa.faded_print(source, ref, base), 2)
     for _, (x, y, u, v) in english:
         new[max(0, y - 4) : v + 4, max(0, x - 4) : u + 4] = False
     # A title drawn in heavy black, which no reader takes for text, has soft edges in English as well.
@@ -202,19 +205,27 @@ def left_foreign(ours, source, ref, rows, english):
 
 
 def judge_page(job):
+    return judged(job)[0]
+
+
+def judged(job):
+    """The findings of one page, and the images and lines needed to mend it."""
     k, files = job["page"], job["files"]
     ours, base, source = (cv2.imread(str(files[n]), 0) for n in ("ours", "base", "source"))
     whole = lambda kind, text="": [dict(kind=kind, box=[0, 0, 9, 9], text=text, strength=9, page=k + 1)]
     if ours is None or base is None or source is None or not ours.shape == base.shape == source.shape:
-        return whole("page size")
+        return whole("page size"), None
     if job["report"].get("shared_title"):  # The foreign page itself, which holds the same few words.
-        return [] if np.array_equal(ours, source) else whole("altered title page")
+        return ([] if np.array_equal(ours, source) else whole("altered title page")), None
     # English spreads are read from right to left.
     pages = [(cv2.imread(str(f), 0), rows) for f, rows in reversed(job["english"])]
     guide = np.hstack([p for p, _ in pages])
     ref, warp, agreement = retype.register(base, guide)
     if ref is None or agreement < 0.8:
-        return whole("not aligned", f"{agreement:.2f}")
+        return whole("not aligned", f"{agreement:.2f}"), None
+    printed_source = source
+    if (area := cv2.imread(str(job["mended"]), 0) if Path(job.get("mended") or "-").is_file() else None) is not None:
+        base, source = (mending.expected(i, ref.astype("uint8"), area > 0) for i in (base, source))
     height, width = ours.shape
     seen = cv2.warpAffine(np.full(guide.shape, 255, "uint8"), warp, (width, height),
                           flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
@@ -262,7 +273,8 @@ def judge_page(job):
     found += small_print(ours, ref.astype("uint8"), job["report"])
     editions = functools.cache(lambda: transplant.Donors(job["donors"]).for_page(source, job["report"]["source"])
                                if job["donors"] else [])
-    found += lost_print(ours, base, source, ref.astype("uint8"), english, editions if job["donors"] else None)
+    found += lost_print(ours, base, source, ref.astype("uint8"), english, editions if job["donors"] else None,
+                        job["report"].get("reason") != check.WITHHELD)
     for sl, piece, text in retype.letter_tips(ours, base, records):
         ys, xs = np.nonzero(piece)
         x, y = int(xs.min()) + sl[1].start, int(ys.min()) + sl[0].start
@@ -288,7 +300,39 @@ def judge_page(job):
     if job["donors"] and any(f["kind"] in ("lost ink", "smudged") for f in found):
         prints = [(d[0], d[1] > 0) for d in editions()]
         found = [f for f in found if not printed(f, ours, prints)]
-    return [dict(f, page=k + 1) for f in found]
+    return [dict(f, page=k + 1) for f in found], (ours, printed_source, ref.astype("uint8"), seen, records)
+
+
+def mend_page(job):
+    """Replace what makes a page bad with the English scan. Returns the findings which are left.
+
+    The page is only changed if it is good afterwards. Otherwise it returns None.
+    """
+    found, parts = judged(job)
+    if parts is None:
+        return None
+    ours, source, ref, seen, records = parts
+    target, place = Path(job["files"]["ours"]), Path(job["mended"])
+    place.parent.mkdir(exist_ok=True)
+    trial, where = (place.with_name(f"{place.stem}-{n}.png") for n in ("trial", "area"))
+    try:
+        for reach in (40, 120):
+            if (made := mending.mended(ours, source, ref, seen, [f for f in found if check.blocking(f)],
+                                       records, reach)) is None:
+                return None
+            cv2.imwrite(str(trial), made[0])
+            cv2.imwrite(str(where), made[1].astype("uint8") * 255)
+            if (rows := transplant.EnglishWords([trial], scale=1).result()) is None:
+                raise RuntimeError("OCR unavailable")
+            left = judge_page(dict(job, files=dict(job["files"], ours=trial), read=rows.get(trial, []), mended=where))
+            if check.score(left) < check.BAD_PAGE:
+                where.replace(place)  # First, so that an interruption leaves no change without its record.
+                trial.replace(target)
+                return left
+    finally:
+        trial.unlink(missing_ok=True)
+        where.unlink(missing_ok=True)
+    return None
 
 
 def judge(english, source, base, finished, workers=3, donors=()):
@@ -298,7 +342,7 @@ def judge(english, source, base, finished, workers=3, donors=()):
     report = json.loads((base / "verification.json").read_text())["pages"]
     typeset = {r["page"]: r for r in json.loads((finished / "retype.json").read_text())}
     ours = [finished / f"{p['first_output']:03}.png" for p in report]
-    used = [k for k, p in enumerate(report) if type(p.get("source")) is int and not p.get("reason")]
+    used = [k for k, p in enumerate(report) if check.judgeable(p)]
     if not used or len(pages(finished)) != len(report) or sorted(typeset) != list(range(1, len(report) + 1)):
         raise ValueError("finished pages do not match the first pass")
     reads = [transplant.EnglishWords(english), transplant.EnglishWords(ours, scale=1),
@@ -315,9 +359,15 @@ def judge(english, source, base, finished, workers=3, donors=()):
         jobs.append(dict(page=k, english=[(english[i], words.get(english[i], [])) for i in p["english"]],
                          files=dict(ours=ours[k], base=base / ours[k].name, source=src), read=mine.get(ours[k], []),
                          source_read=foreign.get(src, []), report=p, retype=typeset[k + 1], known=known,
-                         donors=[str(d) for d in donors]))
+                         mended=mending.record(finished, ours[k].name), donors=[str(d) for d in donors]))
     with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
-        return [f for page in pool.map(judge_page, jobs) for f in page]
+        found = list(pool.map(judge_page, jobs))
+        bad = [n for n, page in enumerate(found) if check.score(page) >= check.BAD_PAGE]
+        for n, left in zip(bad, pool.map(mend_page, [jobs[n] for n in bad])):
+            if left is not None:
+                print(f"mended p{jobs[n]['page'] + 1}: score {check.score(found[n])} -> {check.score(left)}")
+                found[n] = left
+    return [f for page in found for f in page]
 
 
 def sheet(found, source, finished, report, path):
