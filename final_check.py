@@ -173,6 +173,55 @@ def blocking(finding):
                 or finding["kind"] == "lost ink" and finding["strength"] < 50)
 
 
+BAD_PAGE = 20  # From this score on a reader notices, and the softer English page is the better one.
+INK = ("lost ink", "extra ink", "left in plate", "closing drawing", "worse than before", "smudged", "wiped tone",
+       "flat grey")
+
+
+def damage(finding):
+    """What one finding costs a page, from 0 to 100, by what a reader sees of it.
+
+    A fault in the art counts by its size and contrast: a speck costs about 5 and a cut stroke of a
+    large letter 20. Words weigh more, because a wrong one changes what the page says.
+    """
+    if not blocking(finding):
+        return 0.0
+    kind, strength = finding["kind"], float(finding["strength"])
+    if kind in INK:
+        cost = 1.3 * (finding.get("area", 0) * strength / 255) ** 0.5
+    elif kind in ("missing text", "foreign text"):
+        cost = max(30.0, 90 * strength)
+    elif kind == "line differs":
+        cost = 1000 * strength
+    elif kind == "wrong font":
+        cost = 60 * strength
+    elif kind == "garbled art":
+        cost = 0.6 * strength ** 0.5
+    elif kind == "small print":
+        cost = strength / 2
+    elif strength > 99 and "duplicate" not in kind:  # Faded print, whose strength is its size.
+        cost = 1.3 * (0.3 * strength) ** 0.5
+    else:
+        cost = {"wrong letter": 30, "lost mark": 8, "torn mark": 3, "letter tip": 3}.get(kind, 100)
+    return min(100.0, cost)
+
+
+def score(findings):
+    """How bad a page is: 0 without a visible fault, 100 where it cannot be used.
+
+    Its worst fault counts most. Many faint ones do not add up to a page anybody would call bad.
+    """
+    return min(100, round(sum(damage(f) ** 2 for f in findings) ** 0.5))
+
+
+def scores(findings):
+    """The score of each page which has a fault."""
+    pages = {}
+    for f in findings:
+        pages.setdefault(f["page"], []).append(f)
+    return {page: n for page, own in sorted(pages.items()) if (n := score(own))}
+
+
 def plain(text):
     return re.sub(r"[^a-z0-9]", "", text.lower())
 

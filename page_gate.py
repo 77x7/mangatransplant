@@ -1,7 +1,8 @@
 """Judge a finished chapter without anyone looking at it.
 
 Compares every finished page with the English page and with the foreign page it was printed
-from. Prints and returns the findings; those final_check.blocking() accepts hold the chapter.
+from. Prints and returns the findings, and a score for each page with one that
+final_check.blocking() accepts: 0 is flawless, 100 unusable.
 """
 
 import argparse
@@ -20,6 +21,7 @@ import block_type
 import closing
 import final_check as check
 import letter_check
+import mixed_art
 import retype
 import title_logo
 import transplant
@@ -171,6 +173,34 @@ def lost_print(ours, base, source, ref, english, prints):
             for item in issues + faint]
 
 
+def taken_over(finding, ours, base, ref):
+    """Whether what changed there now is the English scan itself, in which softness is no damage.
+
+    Only asked where the second pass says that it took a whole picture from English.
+    """
+    x, y, u, v = finding["box"]
+    changed = cv2.absdiff(ours, base)[y:v, x:u] > 24
+    return (finding["kind"] in ("worse than before", "flat grey", "lost background detail")
+            and changed.any() and float((cv2.absdiff(ours, ref)[y:v, x:u][changed] < 12).mean()) > 0.9)
+
+
+def left_foreign(ours, source, ref, rows, english):
+    """Lines of the foreign page which still stand on ours, though our page was not read that way.
+
+    Small or slanted words are read on one page and missed on the next. Their print tells as well.
+    """
+    left = []
+    for r in rows:
+        box = [max(0, int(v)) for v in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"])]
+        x, y, u, v = box
+        if len(check.plain(r["text"])) < 4 or not untouched(ours, source, box):
+            continue
+        there = [check.plain(t) for t, k in english if min(u, k[2]) > max(x, k[0]) and min(v, k[3]) > max(y, k[1])]
+        if not any(check.alike(check.plain(r["text"]), t) >= 0.6 for t in there):
+            left.append(dict(kind="foreign text", box=box, text=r["text"], strength=1))
+    return check.confirmed(left, ours, ref, 0.1)
+
+
 def judge_page(job):
     k, files = job["page"], job["files"]
     ours, base, source = (cv2.imread(str(files[n]), 0) for n in ("ours", "base", "source"))
@@ -213,6 +243,13 @@ def judge_page(job):
     records = job["retype"].get("records", [])
     found = check.art(ours, ref, source, seen)
     found += check.confirmed(check.text(read, [e for e in english if not plate(*e)], job["known"]), ours, ref)
+    boxes = [b for _, b in read] + [b for _, b in english]
+    told = [f["box"] for f in found if f["kind"] == "foreign text"]
+    found += [f for f in left_foreign(ours, source, ref.astype("uint8"), job["source_read"], english)
+              if not any(min(f["box"][2], b[2]) > max(f["box"][0], b[0]) and
+                         min(f["box"][3], b[3]) > max(f["box"][1], b[1]) for b in told)]
+    found += mixed_art.found(ours, source, ref.astype("uint8"), seen, boxes + [
+        (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]) for r in job["source_read"]])
     found += check.lines(ours, ref, records) + check.marks(ours, ref.astype("uint8"), records)
     strip = qa.grow(retype.foreign_plate(ours.shape, job["source_read"]), 70)  # Taken away on purpose.
     found += spoiled(ours, base, ref.astype("uint8"), seen & ~strip, english,
@@ -231,6 +268,8 @@ def judge_page(job):
         x, y = int(xs.min()) + sl[1].start, int(ys.min()) + sl[0].start
         found.append(dict(kind="letter tip", box=[x, y, x + int(np.ptp(xs)) + 1, y + int(np.ptp(ys)) + 1],
                           text=text, strength=int(piece.sum())))
+    if job["retype"].get("english_pictures"):
+        found = [f for f in found if not taken_over(f, ours, base, ref.astype("uint8"))]
     if job["retype"].get("skipped"):
         found += whole("page left out", job["retype"]["skipped"])
     rows = [(t, b, None, b[3] - b[1] - 8) for t, b in english]
@@ -318,6 +357,8 @@ def main(argv=None):
     pages = lambda d: sorted(p for p in d.iterdir() if p.suffix.lower() in transplant.IMG_EXT)
     sheet(held, pages(a.source), a.finished,
           json.loads((a.base / "verification.json").read_text())["pages"], a.output.with_suffix(".png"))
+    for page, score in check.scores(found).items():
+        print(f"score p{page} {score}", "bad" if score >= check.BAD_PAGE else "good enough")
     print("held" if held else "clean", len(held), "blocking,", len(found) - len(held), "noted")
     return 3 if held else 0
 

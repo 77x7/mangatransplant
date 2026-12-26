@@ -74,7 +74,7 @@ python3 retype.py ENGLISH OUT FINAL --source FOREIGN --donor OTHER_EDITION \
 python3 page_gate.py ENGLISH FOREIGN OUT FINAL report.json --donor OTHER_EDITION
 ```
 
-`page_gate.py` exits with 0 for a clean chapter. For a doubtful one it exits with 3 and writes a picture of every spot it doubts.
+`page_gate.py` exits with 0 for a clean chapter. Otherwise it exits with 3, scores each faulty page from 0 (flawless) to 100 (unusable), and writes a picture of every spot it doubts.
 
 ## How it works
 

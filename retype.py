@@ -1400,6 +1400,11 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             sources[own] if keep_sfx and same else None, effects, None if keep_sfx else original)
     if sources and same and not keep_sfx:
         page = without_bleaching(page, original, ref, sources[own])
+        import mixed_art
+        read = [(w["x"], w["y"], w["x"] + w["w"], w["y"] + w["h"]) for w in (found[own] if found else ())]
+        page, area = mixed_art.with_english_pictures(page, sources[own], ref, seen, [r[1] for r in lines] + read)
+        if area.any():
+            report["english_pictures"] = int(area.sum())
     if keep_sfx and sources and effects is not None:
         page, report["torn"] = without_torn_letters(page, sources[own], ref, effects)
     ref, settled = settle(ref, page, lines)
