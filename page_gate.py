@@ -306,7 +306,7 @@ def judged(job):
 def mend_page(job):
     """Replace what makes a page bad with the English scan. Returns the findings which are left.
 
-    The page is only changed if it is good afterwards. Otherwise it returns None.
+    The page is only changed if it is better afterwards. Otherwise it returns None.
     """
     found, parts = judged(job)
     if parts is None:
@@ -315,24 +315,27 @@ def mend_page(job):
     target, place = Path(job["files"]["ours"]), Path(job["mended"])
     place.parent.mkdir(exist_ok=True)
     trial, where = (place.with_name(f"{place.stem}-{n}.png") for n in ("trial", "area"))
+    best = None
     try:
         for reach in (40, 120):
             if (made := mending.mended(ours, source, ref, seen, [f for f in found if check.blocking(f)],
                                        records, reach)) is None:
-                return None
+                break
             cv2.imwrite(str(trial), made[0])
             cv2.imwrite(str(where), made[1].astype("uint8") * 255)
             if (rows := transplant.EnglishWords([trial], scale=1).result()) is None:
                 raise RuntimeError("OCR unavailable")
             left = judge_page(dict(job, files=dict(job["files"], ours=trial), read=rows.get(trial, []), mended=where))
-            if check.score(left) < check.BAD_PAGE:
+            if check.score(left) < check.score(found if best is None else best):
                 where.replace(place)  # First, so that an interruption leaves no change without its record.
                 trial.replace(target)
-                return left
+                best = left
+                if check.score(best) < check.BAD_PAGE:
+                    break
     finally:
         trial.unlink(missing_ok=True)
         where.unlink(missing_ok=True)
-    return None
+    return best
 
 
 def judge(english, source, base, finished, workers=3, donors=()):
@@ -408,7 +411,7 @@ def main(argv=None):
     sheet(held, pages(a.source), a.finished,
           json.loads((a.base / "verification.json").read_text())["pages"], a.output.with_suffix(".png"))
     for page, score in check.scores(found).items():
-        print(f"score p{page} {score}", "bad" if score >= check.BAD_PAGE else "good enough")
+        print(f"score p{page} {score}", "unusable" if score >= check.UNUSABLE else "flawed" if score >= check.BAD_PAGE else "good enough")
     print("held" if held else "clean", len(held), "blocking,", len(found) - len(held), "noted")
     return 3 if held else 0
 

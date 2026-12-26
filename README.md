@@ -74,7 +74,7 @@ python3 retype.py ENGLISH OUT FINAL --source FOREIGN --donor OTHER_EDITION \
 python3 page_gate.py ENGLISH FOREIGN OUT FINAL report.json --donor OTHER_EDITION
 ```
 
-`page_gate.py` first mends a page which scores 20 or more: it puts the English scan where our print failed, and keeps that only if the page is good afterwards. It exits with 0 for a clean chapter. Otherwise it exits with 3, scores each faulty page from 0 (flawless) to 100 (unusable), and writes a picture of every spot it doubts.
+`page_gate.py` first mends a page which scores 20 or more: it puts the English scan where our print failed, and keeps that only if the page is better afterwards. It exits with 0 for a clean chapter. Otherwise it exits with 3, scores each faulty page from 0 (flawless) to 100 (unusable), and writes a picture of every spot it doubts.
 
 ## How it works
 
