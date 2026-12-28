@@ -970,11 +970,32 @@ def beyond_english(page, source, seen, rows=()):
     """
     beyond = ~cv2.erode(seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1).astype(bool)
     for r in rows:
-        if final_check.words(r["text"]):
+        if final_check.words(r["text"]) or len(final_check.plain(r["text"])) > 1:
             m = round(0.5 * r["h"])
             beyond[max(0, round(r["y"]) - m) : round(r["y"] + r["h"]) + m,
                    max(0, round(r["x"]) - m) : round(r["x"] + r["w"]) + m] = False
     return np.where(beyond, source, page)
+
+
+def notes_beyond(source, seen, rows):
+    """Foreign lines on bare paper which reach past the edge of the English scan, as boxes.
+
+    They are notes in the margin. English has cut the place off, so nothing else can tell that they do not belong.
+    """
+    height, width = source.shape
+    result = []
+    for r in rows:
+        x, y, u, v = (round(max(0, k)) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+        if len(final_check.plain(r["text"])) < 2 or not seen[y:v, x:u].size or seen[y:v, x:u].mean() > 0.9:
+            continue
+        m = max(4, round(0.35 * r["h"]))
+        a, b, c, d = max(0, x - m), max(0, y - m), min(width, u + m), min(height, v + m)
+        rim = source[b:d, a:c].copy()
+        rim[y - b : v - b, x - a : u - a] = 255
+        # The lines of one note stand close together, so the letters above and below may reach in.
+        if (rim > 200).mean() > 0.9 and (source[y:v, x:u] > 200).mean() > 0.5:
+            result.append((a, b, c, d))
+    return result
 
 
 def clear_plate(page, ref, rows, lines=(), source=None, seen=None):
@@ -1470,6 +1491,14 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             report["shaded_logo"] = [int(k) for k in cv2.boundingRect(logo.astype("uint8"))]
     if sources and same and not keep_sfx:
         whole = beyond_english(out, sources[own], seen, found[own] if found else ())
+        for a, b, c, d in notes_beyond(sources[own], seen, found[own] if found else ()):
+            # The accents of a letter can reach past the box. What is part of a drawing goes on outside.
+            n, labels, stats, _ = cv2.connectedComponentsWithStats((whole[b:d, a:c] < 200).astype("uint8"))
+            touches = ((stats[:, 0] == 0) | (stats[:, 1] == 0) | (stats[:, 0] + stats[:, 2] == c - a)
+                       | (stats[:, 1] + stats[:, 3] == d - b)) & (np.maximum(stats[:, 2], stats[:, 3]) > 0.8 * (d - b))
+            touches[0] = False
+            whole[b:d, a:c][~qa.grow(touches[labels], 3)] = 255
+            report["notes"] = report.get("notes", 0) + 1
         before = np.where(whole != out, whole, before)  # This is no stray typesetting.
         out = whole
     near = type_area(page.shape, lines)
@@ -1584,7 +1613,7 @@ def main(argv=None):
     if a.source:
         files = sorted(p for p in Path(a.source).iterdir() if p.suffix.lower() in IMAGES)
         sources = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in files]
-        read = transplant.EnglishWords(files, scale=1).result() or {}
+        read = transplant.foreign_words(files)[0] or {}
         rows = [read.get(p, []) for p in files]
     busy = {k + 1: sum(len(words[i]) for i in read if i < len(words)) for k, read in readers.items()}
 

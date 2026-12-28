@@ -53,6 +53,20 @@ The chapter's pages are sent to Google Lens to be read. `--no-lens` turns that o
 MangaTransplant does not download anything from MANGA Plus. Get the pages with [mloader-ng](https://pypi.org/project/mloader-ng/) (use `--raw --chapter-subdir`): one folder with the English pages of a chapter, and one with the pages of a foreign edition. Then:
 
 ```bash
+python3 src/font_library.py FONTS               # once: index the font files in FONTS/archives
+python3 src/letter_chapter.py ENGLISH OUT fr=FRENCH th=THAI --series "Series name" --fonts FONTS
+python3 src/pack_cbz.py OUT/pages chapter.cbz
+```
+
+This works for a series nobody has set up. It measures which edition is worth using, finds the fonts of the series among yours, letters the chapter with art from all the editions you give it, and checks every page. If the English edition is already as sharp as the others, or none of your fonts fits, it says so and stops. Give as many editions as you have: `es`, `fr`, `pt`, `id`, `th`, `de`, `ru`, `vi`, and `ja`, which only lends art.
+
+What it found is in `OUT/chapter.json`, and every doubtful spot in `OUT/gate.png`. Unusable pages are replaced by their English original.
+
+### Step by step
+
+The same work can be done with the separate programs, and without any fonts:
+
+```bash
 python3 src/transplant.py ENGLISH FOREIGN OUT --src-lang pt --keep-sfx --sr mangajanai --verify
 python3 src/pack_cbz.py OUT chapter.cbz
 ```
@@ -64,7 +78,6 @@ python3 src/pack_cbz.py OUT chapter.cbz
 | Kagurabachi | Portuguese | sharp print, well redrawn sound effects |
 | One Piece | French | sharp, true black, keeps the Japanese sound effects |
 | Ichi the Witch, Akane-banashi | French | sharp, true black, but redraws the sound effects |
-| anything else | Thai | sharp for most series |
 
 ### Setting real type
 
@@ -96,7 +109,8 @@ A 15-page Kagurabachi chapter takes about 3.5 minutes from download to checked r
 ## Limits
 
 - A chapter must exist in both languages. MANGA Plus only lists the first and the newest chapters of a series.
-- It is tuned on a handful of series. Look through the first chapter of a new one before trusting it.
+- Look through the first chapter of a new series before trusting it.
+- The fonts have to be among yours. Comic lettering uses a few dozen families, most of them commercial.
 - Small blemishes can remain where text covered detailed art in every edition.
 - Colour pages stay as they are in the English edition.
 

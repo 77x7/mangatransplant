@@ -8,6 +8,7 @@ final_check.blocking() accepts: 0 is flawless, 100 unusable.
 import argparse
 import functools
 import json
+import re
 import sys
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
@@ -187,6 +188,16 @@ def taken_over(finding, ours, base, ref):
             and changed.any() and float((cv2.absdiff(ours, ref)[y:v, x:u][changed] < 12).mean()) > 0.9)
 
 
+def left_beyond(ours, source, seen, rows):
+    """What still stands of foreign notes in the margin which the English scan has cut off."""
+    left = []
+    for a, b, c, d in retype.notes_beyond(source, seen, rows):
+        ink = (ours[b:d, a:c] < 140) & (source[b:d, a:c] < 160)
+        if ink.sum() > 25:
+            left.append(dict(kind="foreign text", box=[a, b, c, d], text="note in the margin", strength=1))
+    return left
+
+
 def left_foreign(ours, source, ref, rows, english):
     """Lines of the foreign page which still stand on ours, though our page was not read that way.
 
@@ -229,6 +240,7 @@ def judged(job):
     height, width = ours.shape
     seen = cv2.warpAffine(np.full(guide.shape, 255, "uint8"), warp, (width, height),
                           flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
+    wide = seen
     seen = cv2.erode(seen.astype("uint8"), np.ones((13, 13), "uint8"), borderValue=0) > 0
     english, offset = [], 0
     for page, rows in pages:
@@ -259,9 +271,11 @@ def judged(job):
     found += [f for f in left_foreign(ours, source, ref.astype("uint8"), job["source_read"], english)
               if not any(min(f["box"][2], b[2]) > max(f["box"][0], b[0]) and
                          min(f["box"][3], b[3]) > max(f["box"][1], b[1]) for b in told)]
+    found += left_beyond(ours, source, wide, job["source_read"])
     found += mixed_art.found(ours, source, ref.astype("uint8"), seen, boxes + [
         (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]) for r in job["source_read"]])
     found += check.lines(ours, ref, records) + check.marks(ours, ref.astype("uint8"), records)
+    found += check.broken(ours, ref.astype("uint8"), records, read, english)
     strip = qa.grow(retype.foreign_plate(ours.shape, job["source_read"]), 70)  # Taken away on purpose.
     found += spoiled(ours, base, ref.astype("uint8"), seen & ~strip, english,
                      shades=printed_shades(ours, ref.astype("uint8"), source))
@@ -323,7 +337,7 @@ def mend_page(job):
                 break
             cv2.imwrite(str(trial), made[0])
             cv2.imwrite(str(where), made[1].astype("uint8") * 255)
-            if (rows := transplant.EnglishWords([trial], scale=1).result()) is None:
+            if (rows := transplant.EnglishWords([trial], scale=1, script=job.get("script", transplant.LATIN)).result()) is None:
                 raise RuntimeError("OCR unavailable")
             left = judge_page(dict(job, files=dict(job["files"], ours=trial), read=rows.get(trial, []), mended=where))
             if check.score(left) < check.score(found if best is None else best):
@@ -338,8 +352,10 @@ def mend_page(job):
     return best
 
 
-def judge(english, source, base, finished, workers=3, donors=()):
-    """Every finding of a chapter. base is the folder of the first pass, with verification.json."""
+def judge(english, source, base, finished, workers=3, donors=(), mend=True):
+    """Every finding of a chapter. base is the folder of the first pass, with verification.json.
+
+    With mend, a bad page is changed where that makes it better."""
     pages = lambda d: sorted(p for p in Path(d).iterdir() if p.suffix.lower() in transplant.IMG_EXT)
     english, source, base, finished = pages(english), pages(source), Path(base), Path(finished)
     report = json.loads((base / "verification.json").read_text())["pages"]
@@ -348,9 +364,12 @@ def judge(english, source, base, finished, workers=3, donors=()):
     used = [k for k, p in enumerate(report) if check.judgeable(p)]
     if not used or len(pages(finished)) != len(report) or sorted(typeset) != list(range(1, len(report) + 1)):
         raise ValueError("finished pages do not match the first pass")
-    reads = [transplant.EnglishWords(english), transplant.EnglishWords(ours, scale=1),
-             transplant.EnglishWords(source, scale=1)]
-    words, mine, foreign = (r.result() for r in reads)
+    reads = [transplant.EnglishWords(english), transplant.EnglishWords(ours, scale=1)]
+    foreign, script = transplant.foreign_words(source)
+    # What is left of the foreign text has to be noticed on our page, whatever its letters are.
+    script = re.compile(f"{transplant.LATIN.pattern}|{script.pattern}")
+    reads[1].script = script
+    words, mine = (r.result() for r in reads)
     if not words or not mine or not foreign:
         raise RuntimeError("OCR unavailable")
     own = Counter(w for rows in words.values() for r in rows for w in check.words(r["text"]))
@@ -361,11 +380,11 @@ def judge(english, source, base, finished, workers=3, donors=()):
         src = source[p["source"]]
         jobs.append(dict(page=k, english=[(english[i], words.get(english[i], [])) for i in p["english"]],
                          files=dict(ours=ours[k], base=base / ours[k].name, source=src), read=mine.get(ours[k], []),
-                         source_read=foreign.get(src, []), report=p, retype=typeset[k + 1], known=known,
+                         source_read=foreign.get(src, []), report=p, retype=typeset[k + 1], known=known, script=script,
                          mended=mending.record(finished, ours[k].name), donors=[str(d) for d in donors]))
     with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
         found = list(pool.map(judge_page, jobs))
-        bad = [n for n, page in enumerate(found) if check.score(page) >= check.BAD_PAGE]
+        bad = [n for n, page in enumerate(found) if mend and check.score(page) >= check.BAD_PAGE]
         for n, left in zip(bad, pool.map(mend_page, [jobs[n] for n in bad])):
             if left is not None:
                 print(f"mended p{jobs[n]['page'] + 1}: score {check.score(found[n])} -> {check.score(left)}")

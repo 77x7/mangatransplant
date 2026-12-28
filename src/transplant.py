@@ -7681,6 +7681,7 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
 
 
 THAI = re.compile("[\u0e00-\u0e7f]")
+CYRILLIC = re.compile("[\u0400-\u04ff]")
 LENS = Path(__file__).with_name("lens_scan.mjs")
 LENS_VERSION = "3631020ff952885f777f6066123e30e444d808bc"  # Part of every cache name. Change it when lens_scan.mjs reads anything differently.
 # Lens results per image, keyed by the pixels sent and the scan script: a rerun of a chapter reads
@@ -7794,6 +7795,20 @@ class EnglishWords:
             # ("タ ツ キ バ ン ク").
             self.kana = select(re.compile(r"(?:[ぁ-ゖァ-ヺ]\s*){2,}"))
         return select(self.script)
+
+
+def foreign_words(paths):
+    """The lines read on the pages of a foreign edition, and the script it is written in.
+
+    Drawings and Japanese effects are misread in all scripts, so only that of most letters counts.
+    """
+    scripts = (LATIN, THAI, CYRILLIC)
+    found = EnglishWords(paths, scale=1, script=re.compile("|".join(s.pattern for s in scripts))).result()
+    if not found:
+        return found, LATIN
+    letters = lambda s: sum(len(s.findall(r["text"])) for rows in found.values() for r in rows)
+    script = max(scripts, key=letters)
+    return {p: [r for r in rows if script.search(r["text"])] for p, rows in found.items()}, script
 
 
 END_PLATE = re.compile(r"to be continue|next chapter|continued|final chapter|the end", re.I)

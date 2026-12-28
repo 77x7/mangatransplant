@@ -110,6 +110,55 @@ def lines(ours, ref, records, share=0.004):
     return found
 
 
+# The largest difference in one place of a line, in parts of its height squared. It is below .0034 in 966 good lines
+# of three series and above .026 wherever one of 864 letters was taken out.
+BROKEN = .006
+DOUBTED = .0012  # Enough where the line also reads differently.
+
+
+def apart(ours, ref):
+    """How far both prints differ, asked from both sides.
+
+    excess() allows for prints which lie 3 pixels apart. So next to white paper a thin stroke may be missing,
+    unless it is also asked what of the English ink we show nowhere near.
+    """
+    return np.maximum(np.abs(page_audit.excess(ours, ref)), page_audit.excess(ref, ours))
+
+
+def broken(ours, ref, records, read=(), english=()):
+    """A missing or wrong letter in a typeset line. In a long line it is too small a share for lines().
+
+    read and english are the lines read on both pages, as (text, box).
+    """
+    found = []
+
+    def reads(rows, want, box):
+        """Whether these words were read there, or None where nothing was. OCR reports some lines twice."""
+        x, y, u, v = box
+        here = [plain(t) for t, b in rows if min(u, b[2]) - max(x, b[0]) > .5 * min(u - x, b[2] - b[0])
+                and y < (b[1] + b[3]) / 2 < v]
+        return any(want in t for t in here) if here else None
+
+    for r in records:
+        x, y, u, v = (max(0, int(c)) for c in r["box"])
+        middle = np.median(ours[y:v, x:u]) if ours[y:v, x:u].size else 128
+        if not r.get("accepted") or not (middle < 20 if r.get("white") else middle > 235):
+            continue  # On a drawing the drawing differs as well.
+        sl = np.s_[max(0, y - 8) : v + 8, max(0, x - 8) : u + 8]
+        n, _, stats, _ = cv2.connectedComponentsWithStats((apart(ours[sl], ref[sl]) > 60).astype("uint8"))
+        if n < 2:
+            continue
+        a, b, w, h, area = (int(i) for i in stats[1 + stats[1:, 4].argmax()])
+        off = area / (v - y) ** 2
+        want = plain(r["text"])
+        misread = bool(want) and reads(english, want, (x, y, u, v)) and reads(read, want, (x, y, u, v)) is False
+        if off > BROKEN or off > DOUBTED and misread:
+            left, top = sl[1].start + a, sl[0].start + b
+            found.append(dict(kind="broken letter", box=[left, top, left + w, top + h], text=r["text"],
+                              strength=round(min(99, 1000 * off), 1), misread=misread))
+    return found
+
+
 def marks(ours, ref, records):
     """Dots and other small marks of typeset lines which English shows and we do not."""
     found = []
@@ -120,10 +169,12 @@ def marks(ours, ref, records):
         x, y, u, v = (max(0, int(c)) for c in r["box"])
         here = ref[y:v, x:u]
         height = v - y
+        paper = here.size and np.median(here) > 235
         n, labels, stats, _ = cv2.connectedComponentsWithStats((here < 150).astype("uint8"))
         for k in range(1, n):
             a, b, w, h, area = stats[k]
-            if abs(b + h / 2 - height / 2) > 0.27 * height:
+            inside = a > 1 and b > 1 and a + w < u - x - 1 and b + h < height - 1
+            if abs(b + h / 2 - height / 2) > 0.27 * height and not (paper and inside):
                 continue  # Between two lines on black a gap of the rims looks like a mark.
             if area >= 14 and max(w, h) < 0.3 * height and white[y:v, x:u][labels == k].all() and here[labels == k].min() < 55:
                 found.append(dict(kind="lost mark", box=[x + int(a), y + int(b), x + int(a + w), y + int(b + h)],
@@ -204,7 +255,7 @@ def damage(finding):
     elif strength > 99 and "duplicate" not in kind:  # Faded print, whose strength is its size.
         cost = 1.3 * (0.3 * strength) ** 0.5
     else:
-        cost = {"wrong letter": 30, "lost mark": 8, "torn mark": 3, "letter tip": 3}.get(kind, 100)
+        cost = {"wrong letter": 30, "broken letter": 30, "lost mark": 8, "torn mark": 3, "letter tip": 3}.get(kind, 100)
     return min(100.0, cost)
 
 
@@ -233,7 +284,7 @@ def scores(findings):
 
 
 def plain(text):
-    return re.sub(r"[^a-z0-9]", "", text.lower())
+    return re.sub(r"[^a-z0-9\u0400-\u04ff\u0e00-\u0e7f]", "", text.lower())
 
 
 def alike(a, b):
@@ -242,11 +293,15 @@ def alike(a, b):
 
 def confirmed(found, ours, ref, share=0.03):
     """Keep only text mismatches where the pixels disagree with the English page as well."""
-    gap = np.abs(page_audit.excess(ours, ref)) > STRONG
+    if not found:
+        return []
+    gap = apart(ours, ref) > STRONG
     kept = []
     for f in found:
         x, y, u, v = (max(0, c) for c in f["box"])
-        if gap[y:v, x:u].size and gap[y:v, x:u].mean() > share:
+        # Another word altogether needs less proof than a line which reads a little differently.
+        least = 0.3 * share if f["kind"] in ("missing text", "foreign text") and f["strength"] >= 0.8 else share
+        if gap[y:v, x:u].size and gap[y:v, x:u].mean() > least:
             kept.append(f)
     return kept
 
