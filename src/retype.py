@@ -1104,10 +1104,11 @@ def letter_tips(page, before, records):
         sl = np.s_[max(0, y - m) : v + m, max(0, x - m) : u + m]
         new, old, owner = page[sl], before[sl], was[sl]
         kept = cv2.absdiff(new, old) < 9
+        most = 30 * max(1.0, (v - y) / 55) ** 2  # Large letters leave larger ends.
         count, labels, sizes, _ = cv2.connectedComponentsWithStats((new < 200).astype("uint8"))
         for k in range(1, count):
             piece = labels == k
-            if sizes[k, 4] > 30 or new[piece].min() > 170 or not kept[piece].all():
+            if sizes[k, 4] > most or new[piece].min() > 170 or not kept[piece].all():
                 continue
             c = int(np.bincount(owner[piece]).argmax())
             left, top, wide, high, size = stats[c]
@@ -1119,6 +1120,7 @@ def letter_tips(page, before, records):
                 continue  # Nothing was taken away beside it.
             around = qa.grow(piece, 8) & ~qa.grow(piece, 1)
             drawing = around & (new < 235) & kept & ~whole
+            around &= kept | (new > 235)  # Thick new letters close by are no drawing either.
             if drawing.sum() > 0.02 * around.sum() or (new[around] > 235).mean() < 0.5:
                 continue
             place = (int(sizes[k, 0]) + sl[1].start, int(sizes[k, 1]) + sl[0].start)
