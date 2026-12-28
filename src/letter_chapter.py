@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 
 import cv2
@@ -74,6 +76,12 @@ def fonts_of(series, english, library):
         found["files"] = series_fonts.prepare(found, library, folder, series)
     write(note, found)
     return found
+
+
+def apart(work, *args):
+    """The result of work(*args) from a process of its own, which gives its memory back at the end."""
+    with ProcessPoolExecutor(1, mp_context=get_context("spawn")) as pool:
+        return pool.submit(work, *args).result()
 
 
 def run(command, log, accept=(0,)):
@@ -153,7 +161,7 @@ def main(argv=None):
     def lap(name):
         times[name] = round(time.monotonic() - begun - sum(times.values()))
 
-    table = edition_choice.measure(a.english, editions)
+    table = apart(edition_choice.measure, a.english, editions)
     choice = edition_choice.choose(table) | dict(editions=table)
     lap("edition")
     if not choice["source"]:
@@ -162,7 +170,7 @@ def main(argv=None):
         return 3
     print(f"edition: {choice['source']}, {choice['gain']} times the detail; borrowing from "
           f"{', '.join(choice['donors']) or 'none'}", flush=True)
-    fonts = fonts_of(a.series, a.english, a.fonts)
+    fonts = apart(fonts_of, a.series, a.english, a.fonts)
     lap("fonts")
     if not fonts["main"]:
         tell(result="English stays", reason=fonts["reason"], edition=choice, fonts=fonts)

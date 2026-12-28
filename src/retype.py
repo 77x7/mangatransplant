@@ -1361,7 +1361,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         offset += english[i].shape[1]
     lines = margin_repair.tidy_lines(lines, ref)
     lines += [r for r in margin_repair.unread(ref, lines, margin_repair.glyph_reader(typesetter)) if r[0]]
-    original = page.copy()
+    original, settled_corner = page.copy(), None
     if sources:
         height, width = page.shape
         seen = cv2.warpAffine(np.full(guide.shape, 255, "uint8"), warp, (width, height),
@@ -1425,6 +1425,11 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             else:  # What the first pass drew there is final. The repair would follow the plate of the English page.
                 page = np.where(closing.zone(page.shape, lines), original, page)
             page = closing.without_effect(page, sources[i], closing.zone(page.shape, lines))
+            settled_corner = closing.zone(page.shape, lines)
+            for k, (text, (x, y, u, v), _, h) in enumerate(lines):  # Dialogue beside it is still to be set.
+                if k not in closing.plate_lines(page.shape, lines):
+                    settled_corner[max(0, y - 9) : v + 9, max(0, x - 9) : u + 9] = False
+            corner = page.copy()
             if report.get("plate"):
                 gone = closing.plate_lines(page.shape, lines)
                 lines = [r for i, r in enumerate(lines)
@@ -1453,6 +1458,9 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             report["english_pictures"] = int(area.sum())
     if keep_sfx and sources and effects is not None:
         page, report["torn"] = without_torn_letters(page, sources[own], ref, effects)
+    if settled_corner is not None:
+        # The English page shows its closing strip there. No later repair may follow it.
+        page = np.where(settled_corner, corner, page)
     ref, settled = settle(ref, page, lines)
     # Only lettering which stands on the page already may be replaced.
     there = [row[4] > 0.8 and standing(ref, page, row[:4]) is not False for row in settled]
