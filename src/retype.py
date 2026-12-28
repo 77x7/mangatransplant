@@ -807,6 +807,24 @@ def english_drawing(ref, warp, size, lines):
     return crisp, seen & ~closing.zone(ref.shape, lines)
 
 
+def without_loose(page, original, area):
+    """Without ink in this area which the first pass does not have and which touches nothing it has."""
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((page < 180).astype("uint8"))
+    new = np.bincount(labels[area & (original > 200)], minlength=n) > 0.95 * stats[:, 4]
+    new[0] = False
+    return np.where(qa.grow(new[labels], 2) & area & (original > 200), original, page)
+
+
+def closing_corner(shape, lines):
+    """Where English prints its closing strip with the frame around it, without the dialogue beside it."""
+    corner = closing.zone(shape, lines, 6.5, 3.2)
+    plate = closing.plate_lines(shape, lines)
+    for k, (_, (x, y, u, v), _, h) in enumerate(lines):
+        if k not in plate:
+            corner[max(0, y - 9) : v + 9, max(0, x - 9) : u + 9] = False
+    return corner
+
+
 def caption_gone(page, source, rows):
     """Whether the first pass already drew what the foreign closing caption covered."""
     marks = [r for r in rows if r["y"] > 0.82 * len(source) and transplant.SRC_END.search(r["text"])]
@@ -1423,12 +1441,13 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
                 report["plate"] = clear_plate(page, ref, found[i], lines, sources[i], cv2.erode(
                     seen.astype("uint8"), np.ones((9, 9), "uint8"), borderValue=1) > 0)
             else:  # What the first pass drew there is final. The repair would follow the plate of the English page.
-                page = np.where(closing.zone(page.shape, lines), original, page)
+                page = np.where(closing_corner(page.shape, lines), original, page)
             page = closing.without_effect(page, sources[i], closing.zone(page.shape, lines))
-            settled_corner = closing.zone(page.shape, lines)
-            for k, (text, (x, y, u, v), _, h) in enumerate(lines):  # Dialogue beside it is still to be set.
-                if k not in closing.plate_lines(page.shape, lines):
-                    settled_corner[max(0, y - 9) : v + 9, max(0, x - 9) : u + 9] = False
+            settled_corner = closing_corner(page.shape, lines)
+            # Paper on the foreign page and after the first pass: only the frame of the strip could stand there.
+            blank = (cv2.erode(sources[i], np.ones((3, 3), "uint8")) > 200) & (original > 200)
+            page = np.where(settled_corner & blank, original, page)
+            page = without_loose(page, original, settled_corner)
             corner = page.copy()
             if report.get("plate"):
                 gone = closing.plate_lines(page.shape, lines)

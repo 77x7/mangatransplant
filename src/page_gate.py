@@ -62,7 +62,7 @@ def kept_effect(finding, ours, source, page, english, known, placed=()):
             size and v - y > 1.5 * size and not any(w in known for w in check.words(text)))
     if finding["kind"] == "missing text":
         return len(set(check.words(finding["text"]))) <= 2 and check.named(finding["text"], suppressed)
-    if finding["kind"] in ("lost ink", "smudged"):  # where English letters that effect
+    if finding["kind"] in ("lost ink", "cut line", "smudged"):  # where English letters that effect
         return any(len(set(check.words(t))) <= 2 and check.named(t, suppressed) and x >= a - 4 and y >= b - 4
                    and u <= c + 4 and v <= d + 4 for t, (a, b, c, d) in english)
     return False
@@ -111,7 +111,7 @@ def spoiled(ours, base, ref, seen, english, least=250, shades=None):
 
 def printed(finding, ours, prints):
     """Whether another edition prints just what our page shows there, where English shows an effect."""
-    if finding["kind"] not in ("lost ink", "smudged"):
+    if finding["kind"] not in ("lost ink", "cut line", "smudged"):
         return False
     import page_audit
 
@@ -125,7 +125,7 @@ def printed(finding, ours, prints):
 def beside_effect(finding, effects, share=0.7):
     """Whether a loss lies on a whole effect of the foreign edition, where English shows its own."""
     x, y, u, v = finding["box"]
-    return finding["kind"] in ("lost ink", "smudged") and float(effects[y:v, x:u].mean()) > share
+    return finding["kind"] in ("lost ink", "cut line", "smudged") and float(effects[y:v, x:u].mean()) > share
 
 
 def closing_plate(finding, read, rows, height):
@@ -275,7 +275,10 @@ def judged(job):
     found += mixed_art.found(ours, source, ref.astype("uint8"), seen, boxes + [
         (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]) for r in job["source_read"]])
     found += check.lines(ours, ref, records) + check.marks(ours, ref.astype("uint8"), records)
-    found += check.broken(ours, ref.astype("uint8"), records, read, english, source)
+    # Lines which kept the print of the first pass are read letter by letter as well.
+    kept = check.kept_lines([e for e in english if not plate(*e) and not any(e[1] == k for _, k in names)],
+                            records, job["known"])
+    found += check.broken(ours, ref.astype("uint8"), records + kept, read, english, source)
     strip = qa.grow(retype.foreign_plate(ours.shape, job["source_read"]), 70)  # Taken away on purpose.
     found += spoiled(ours, base, ref.astype("uint8"), seen & ~strip, english,
                      shades=printed_shades(ours, ref.astype("uint8"), source))
@@ -306,14 +309,14 @@ def judged(job):
     found = [f for f in found if not closing_plate(f, read, job["source_read"], height)
              and not kept_effect(f, ours, source, job["report"], english, job["known"],
                                     [b for _, b in placed])]
-    if any(f["kind"] in ("lost ink", "smudged") for f in found):
+    if any(f["kind"] in ("lost ink", "cut line", "smudged") for f in found):
         effects = retype.kept_effects(ref.astype("uint8"), source, ours)
         # What an effect left of an English letter beside it was taken away on purpose.
         rest, count = retype.without_torn_letters(base, source, ref.astype("uint8"), qa.grow(effects, 14))
         gone = rest != base if count else np.zeros(base.shape, bool)
         found = [f for f in found if not beside_effect(f, effects)
-                 and not (f["kind"] == "lost ink" and beside_effect(f, gone, 0.35))]
-    if job["donors"] and any(f["kind"] in ("lost ink", "smudged") for f in found):
+                 and not (f["kind"] in ("lost ink", "cut line") and beside_effect(f, gone, 0.35))]
+    if job["donors"] and any(f["kind"] in ("lost ink", "cut line", "smudged") for f in found):
         prints = [(d[0], d[1] > 0) for d in editions()]
         found = [f for f in found if not printed(f, ours, prints)]
     return [dict(f, page=k + 1) for f in found], (ours, printed_source, ref.astype("uint8"), seen, records)

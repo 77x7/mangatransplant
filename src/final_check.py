@@ -16,6 +16,7 @@ import page_audit
 import visual_qa as qa
 
 STRONG = 45
+CUT = 100
 TONE = 14
 
 
@@ -51,7 +52,10 @@ def art(ours, ref, source, seen=None):
     # Print is always crisper than the soft English scan. Where it is not, it was smeared.
     own, full = detail(ours), detail(ref)
     blurred = changed & (full > 18) & (own < 0.75 * full) & ((own < 0.75 * detail(source)) | (source > 250))
-    return (spots(lost, -gap, 40, "lost ink") + spots(extra, gap, 60, "extra ink")
+    # What excess() forgives, because there is paper within 3 pixels: a cut in a line as thin as a panel border.
+    cut = page_audit.excess(ref, ours)
+    thin = changed & (cut > CUT) & (ours > 200) & ~lost
+    return (spots(lost, -gap, 40, "lost ink") + spots(thin, cut, 40, "cut line") + spots(extra, gap, 60, "extra ink")
             + spots(pale, a - g, 500, "wiped tone") + spots(blurred, full - own, 300, "smudged"))
 
 
@@ -133,6 +137,19 @@ def lines(ours, ref, records, share=0.004):
 # of three series and above .026 wherever one of 864 letters was taken out.
 BROKEN = .006
 DOUBTED = .0012  # Enough where the line also reads differently.
+
+
+def kept_lines(english, records, known):
+    """The English lines of real words which were not set in type, in the form of typeset ones."""
+    done = [r["box"] for r in records if r.get("accepted")]
+    result = []
+    for text, (x, y, u, v) in english:
+        real = [w for w in words(text) if len(w) > 1]
+        inside = any(min(u, c) - max(x, a) > 0.6 * (u - x) and min(v, d) - max(y, b) > 0.5 * (v - y)
+                     for a, b, c, d in done)
+        if not inside and 14 <= v - y <= 90 and real and sum(w in known for w in real) >= 0.6 * len(real):
+            result.append(dict(text=text, box=[x, y, u, v], accepted=True))
+    return result
 
 
 def apart(ours, ref):
@@ -256,7 +273,7 @@ def blocking(finding):
 WITHHELD = "held hybrid"  # The first pass's reason for a page which it did not get right.
 BAD_PAGE = 20  # From this score on a reader notices, so page_gate mends the page.
 UNUSABLE = 50  # From here on the softer English page is the better one. Between sharp pages it stands out itself.
-INK = ("lost ink", "extra ink", "left in plate", "closing drawing", "worse than before", "smudged", "wiped tone",
+INK = ("lost ink", "cut line", "extra ink", "left in plate", "closing drawing", "worse than before", "smudged", "wiped tone",
        "flat grey")
 
 
