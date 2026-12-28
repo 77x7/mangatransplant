@@ -125,10 +125,10 @@ def apart(ours, ref):
     return np.maximum(np.abs(page_audit.excess(ours, ref)), page_audit.excess(ref, ours))
 
 
-def broken(ours, ref, records, read=(), english=()):
+def broken(ours, ref, records, read=(), english=(), source=None):
     """A missing or wrong letter in a typeset line. In a long line it is too small a share for lines().
 
-    read and english are the lines read on both pages, as (text, box).
+    read and english are the lines read on both pages, as (text, box). source is the foreign page.
     """
     found = []
 
@@ -145,8 +145,18 @@ def broken(ours, ref, records, read=(), english=()):
         if not r.get("accepted") or not (middle < 20 if r.get("white") else middle > 235):
             continue  # On a drawing the drawing differs as well.
         sl = np.s_[max(0, y - 8) : v + 8, max(0, x - 8) : u + 8]
-        n, _, stats, _ = cv2.connectedComponentsWithStats((apart(ours[sl], ref[sl]) > 60).astype("uint8"))
-        if n < 2:
+        gap = (apart(ours[sl], ref[sl]) > 60).astype("uint8")
+        # The box is taller than its letters. The next line or a drawing can stand at its edges.
+        rim = round(0.18 * (v - y))
+        gap[: y - sl[0].start + rim] = 0
+        gap[v - sl[0].start - rim :] = 0
+        n, marks_, stats, _ = cv2.connectedComponentsWithStats(gap)
+        stats[1:, 4][stats[1:, 2:4].min(1) < 2] = 0
+        if source is not None:  # What the foreign page prints there as well is a drawing beside the letters.
+            drawn = (source[sl] < 170) & (cv2.absdiff(ours[sl], source[sl]) < 60)
+            drawn = cv2.dilate(drawn.astype("uint8"), np.ones((3, 3), "uint8"))
+            stats[1:, 4][np.bincount(marks_.ravel(), drawn.ravel(), n)[1:] > 0.4 * stats[1:, 4]] = 0
+        if not stats[1:, 4].any():
             continue
         a, b, w, h, area = (int(i) for i in stats[1 + stats[1:, 4].argmax()])
         off = area / (v - y) ** 2

@@ -275,7 +275,7 @@ def judged(job):
     found += mixed_art.found(ours, source, ref.astype("uint8"), seen, boxes + [
         (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]) for r in job["source_read"]])
     found += check.lines(ours, ref, records) + check.marks(ours, ref.astype("uint8"), records)
-    found += check.broken(ours, ref.astype("uint8"), records, read, english)
+    found += check.broken(ours, ref.astype("uint8"), records, read, english, source)
     strip = qa.grow(retype.foreign_plate(ours.shape, job["source_read"]), 70)  # Taken away on purpose.
     found += spoiled(ours, base, ref.astype("uint8"), seen & ~strip, english,
                      shades=printed_shades(ours, ref.astype("uint8"), source))
