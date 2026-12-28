@@ -49,6 +49,24 @@ def plain_screen(guide):
     return (spread < 7) & (mean > 25) & (mean < 243)
 
 
+def even_grey(image):
+    """Places of one even grey. Print is made of dots, but digital volumes are often smoothed."""
+    a = image.astype("f")
+    mean = cv2.blur(a, (7, 7))
+    spread = np.sqrt(np.maximum(0, cv2.blur(a * a, (7, 7)) - mean * mean))
+    flat = ((mean > 40) & (mean < 238) & (spread < 9)).astype("uint8")
+    return cv2.morphologyEx(flat, cv2.MORPH_OPEN, np.ones((5, 5), "uint8")) > 0
+
+
+def smoothed(print_, valid, source):
+    """Shading of an edition whose dots were smoothed to grey. Its lines are as good as any,
+    but this would stand out among the dots of the source."""
+    grey = even_grey(print_) & valid
+    if grey.mean() < 0.005 or grey.mean() < 3 * even_grey(source).mean():
+        return np.zeros(valid.shape, bool)
+    return cv2.dilate(grey.astype("uint8"), np.ones((9, 9), "uint8")) > 0
+
+
 def fill(source, guide, image, hole, letters, donors, worst=26.0, least=60, lines=None):
     """Put the drawing of other editions into the hole. Returns the image and what is filled.
 

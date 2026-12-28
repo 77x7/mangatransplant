@@ -239,7 +239,7 @@ def pack(paths, info, target):
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
         for path, style in zip(paths, STYLES):
             data = Path(path).read_bytes()
-            with TTFont(BytesIO(data)) as font:
+            with TTFont(BytesIO(data), recalcTimestamp=False) as font:
                 names = font["name"]
                 if names.getBestSubFamilyName() != style or names.getBestFamilyName() != info[path]["family"]:
                     for record in (16, 17, 21, 22):
@@ -255,18 +255,41 @@ def pack(paths, info, target):
             z.writestr(entry, data)
 
 
-def search(paths, library, words=None, workers=None):
-    """Everything known about the fonts of these English pages."""
+def load(paths):
+    """Take the lines of this chapter as the ones to explain."""
     global _lines
-    workers = workers or min(5, os.cpu_count() or 1)
-    if words is None:
-        words = transplant.EnglishWords(paths).result()
-    if not words:
+    if not (words := transplant.EnglishWords(paths).result()):
         raise RuntimeError("OCR unavailable")
+    cv2.setNumThreads(1)
     _lines = sample(paths, words)
+
+
+def explained(faces, workers=None):
+    """The share of the loaded lines which these faces fit."""
+    paths = list(dict.fromkeys(p for members in faces.values() for p, _ in members))
+    scores = table(paths, list(range(len(_lines))), "all", workers or min(5, os.cpu_count() or 1))
+    return float(np.mean([max(s[i] or 0 for s in scores.values()) >= SURE for i in range(len(_lines))]))
+
+
+def more_voices(known, found):
+    """What an earlier chapter told about a series together with what this one tells.
+
+    The main font stays, so that chapters look alike. Its style model fits no other one.
+    """
+    if not found["main"]:
+        return known
+    merged = dict(known, faces=known["faces"] | found["faces"], hashes=known["hashes"] | found["hashes"])
+    mine = {plain(f) for f in [known["base"], known["main"], *known["dialogue"]]}
+    merged["dialogue"] = known["dialogue"] + [f for f in [found["main"], *found["dialogue"]] if plain(f) not in mine]
+    return merged
+
+
+def search(paths, library, workers=None):
+    """Everything known about the fonts of these English pages."""
+    workers = workers or min(5, os.cpu_count() or 1)
+    load(paths)
     if len(_lines) < 12:
         return dict(main=None, reason=f"only {len(_lines)} clear lines", lines=len(_lines))
-    cv2.setNumThreads(1)
     files = dict(faces_of(library))
     scouts = list(range(min(SCOUTS, len(_lines))))
     # Judged by its better half: a chapter mixes italics, shouts and other voices.
@@ -309,6 +332,7 @@ def search(paths, library, words=None, workers=None):
             # The lettering needs three styles to start from. The right font then joins as a second voice.
             whole = [f for _, f in sorted(((np.mean(v), f) for f, v in rows.items()), reverse=True) if trio(faces[f])]
             base = whole[0] if whole else None
+        result["explained"] = round(1 - len(left) / len(_lines), 3)
         result.update(base=base, faces={f: faces[f] for f in dict.fromkeys([main, *used, *([base] if base else [])])},
                       hashes={p: files[p] for f in faces for p, _ in faces[f]},
                       usage=dict(Counter(info[max(second, key=lambda p: second[p][i] or 0)]["style"]
@@ -322,7 +346,8 @@ def prepare(found, library, out, series, train=True):
     """Write the files retype.py needs. The inventory goes to the library, the rest to out."""
     out, library = Path(out), Path(library).resolve()
     info = {p: describe(p) for faces in found["faces"].values() for p, _ in faces}
-    pack(trio(found["faces"][found["base"]]), info, out / "fonts.zip")
+    if train:  # The model only fits the very archive it was trained with.
+        pack(trio(found["faces"][found["base"]]), info, out / "fonts.zip")
     inventory = json.loads((library / "inventory.json").read_text())
     have = {f["sha256"] for f in inventory["faces"]}
     for path, about in info.items():

@@ -88,7 +88,7 @@ def measure(english, editions):
                           detail=float(np.median(seen)) if seen else 0.0, covered=None)
     # Laying the editions on each other is slow, so only those are compared which could be chosen.
     for key in rivals(table):
-        rest = [k for k in folders if k != key]
+        rest = [k for k in folders if k != key and k not in LENDERS]
         donors = transplant.Donors([folders[k] for k in rest])
         donors.measured = True  # Every edition has a say here, soft ones too.
         shares = []

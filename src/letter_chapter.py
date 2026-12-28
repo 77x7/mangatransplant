@@ -44,21 +44,35 @@ def workers(first, each, most):
     return max(1, min(most, 1 + int((free_memory() - RESERVE - first) / each)))
 
 
+def write(path, data):
+    part = path.with_suffix(".part")
+    part.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n")
+    part.replace(path)
+
+
 def fonts_of(series, english, library):
     """What series_fonts found for this series, from an earlier chapter or now."""
     folder = Path(library) / "series" / series_key(series)
     note = folder / "fonts.json"
     if note.exists():
         found = json.loads(note.read_text())
-        if found["main"] and all(Path(p).exists() for p in found["files"].values()):
+        if found["main"] and "explained" in found and all(Path(p).exists() for p in found["files"].values()):
+            pages = transplant.list_pages(english)
+            series_fonts.load(pages)
+            if len(series_fonts._lines) < 12 or series_fonts.explained(found["faces"]) > found["explained"] - .12:
+                return found
+            print("the known fonts do not explain this chapter, looking for more", flush=True)
+            before = found["dialogue"]
+            found = series_fonts.more_voices(found, series_fonts.search(pages, library))
+            if found["dialogue"] != before:
+                found["files"] = series_fonts.prepare(found, library, folder, series, train=False)
+                write(note, found)
             return found
     folder.mkdir(parents=True, exist_ok=True)
     found = series_fonts.search(transplant.list_pages(english), library)
     if found["main"]:
         found["files"] = series_fonts.prepare(found, library, folder, series)
-    part = note.with_suffix(".part")
-    part.write_text(json.dumps(found, indent=1, ensure_ascii=False) + "\n")
-    part.replace(note)
+    write(note, found)
     return found
 
 

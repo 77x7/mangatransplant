@@ -1849,6 +1849,7 @@ class Donors:
         return pages[i], np.linalg.inv(up @ warp @ np.linalg.inv(up)), 10**6
 
     def for_page(self, src_g, k):
+        import other_editions
         H, W = src_g.shape
         src_small = []
         lock, sift_src = threading.Lock(), []
@@ -1932,7 +1933,7 @@ class Donors:
                     _align_put(key, cur)
             if q > 0 and not self.measured:
                 sh.append(q)
-            return w, valid
+            return w, valid & ~other_editions.smoothed(w, valid, src_g)
 
         # editions in parallel threads: SIFT matching and ECC release the GIL (each page's
         # features are cached per path, so threads never race on the same entry's creation result)
