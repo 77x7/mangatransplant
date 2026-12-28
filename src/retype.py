@@ -1574,7 +1574,8 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         page = bleached
         import mixed_art
         read = [(w["x"], w["y"], w["x"] + w["w"], w["y"] + w["h"]) for w in (found[own] if found else ())]
-        page, area = mixed_art.with_english_pictures(page, sources[own], ref, seen, [r[1] for r in lines] + read, enlarged)
+        page, area = mixed_art.with_english_pictures(page, sources[own], ref, seen, [r[1] for r in lines] + read, enlarged,
+                                                     None if enlarged is None else original, donors is None)
         if area.any():
             report["english_pictures"] = int(area.sum())
     if keep_sfx and sources and effects is not None:

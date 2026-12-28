@@ -68,8 +68,24 @@ def laid(pages, warp, shape):
     big = cv2.GaussianBlur(big, (0, 0), max(0.3, 0.35 * step))
     out = cv2.warpAffine(big, move, (shape[1], shape[0]), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                          borderMode=cv2.BORDER_REPLICATE)
-    # Print is ink or paper. Making it smaller left grey rims around every dot.
-    return np.clip((out.astype("f") - 128) * HARD + 128, 0, 255).astype("uint8")
+    scan = cv2.warpAffine(np.hstack(pages), warp, (shape[1], shape[0]), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                          borderMode=cv2.BORDER_REPLICATE)
+    return hardened(out, scan)
+
+
+def hardened(image, scan):
+    """Print is ink or paper, but making it smaller left grey rims around every dot.
+
+    Without them a screen would look lighter or darker, so its dots grow or shrink until it is as grey as the scan.
+    """
+    tone = lambda a: cv2.GaussianBlur(a.astype("f"), (0, 0), 5)
+    want, shift = tone(scan), np.zeros(image.shape, "f")
+    for _ in range(8):
+        out = np.clip((image + shift - 128) * HARD + 128, 0, 255)
+        shift = np.clip(shift + 0.8 * (want - tone(out)), -110, 110)
+    # Pure paper and solid ink stay what they are.
+    out = np.clip((image + shift - 128) * HARD + 128, 0, 255)
+    return np.where((image > 250) & (scan > 245), 255, np.where((image < 5) & (scan < 10), 0, out)).astype("uint8")
 
 
 def main(paths):
