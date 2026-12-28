@@ -187,6 +187,20 @@ printed height of letters such as `h` relative to capitals.
 - Node.js (for the Google Lens check)
 - Optional, recommended: `pip install --user spandrel` for AI-upscaled lettering. A CUDA build of `torch` makes it fast (~1 s per page); without one it runs on the CPU. `--sr mangajanai` turns it on.
 
+## Any series with one command
+
+`src/letter_chapter.py ENGLISH OUT fr=DIR th=DIR ... --series NAME --fonts LIBRARY` does everything below by itself. Its steps can also be run alone:
+
+1. **`edition_choice.py ENGLISH fr=DIR ...`** compares the fine detail of all editions at the same height, so an enlarged scan gains nothing. The best one must hold twice the detail of the English edition, or English stays. In practice it is 5 to 50 times as much, or about the same. Between editions of similar sharpness the one wins which covers the least art with its lettering. The others lend their art. A Japanese edition (`ja=DIR`) only ever lends: its lines are used where the others cover them, but not its shading if that was smoothed to grey.
+2. **`series_fonts.py ENGLISH LIBRARY OUT --series NAME`** takes the clearest lines of the chapter and tries every font file below `LIBRARY/fonts` on them, first roughly, then the best ones as rigid outlines. It names the main font, further ones with at least two lines of their own, and the lines which none fits. Two cuts of one design count as one until the choice between them. The main font needs a regular, an italic and a bold italic face; if it lacks one, the next best complete family becomes the base and the right font joins as another voice. Then it trains the small style model, which takes seconds. The result is kept in `LIBRARY/series/NAME`. A later chapter is checked against it in about 10 seconds, and searched again only if the known fonts explain too few of its lines.
+3. The two passes and the check, as described below. A page which scores 50 or more is replaced by its English original, and its rejected version stays beside it as `.rejected`.
+
+Tested on Kagurabachi, One Piece, Ichi the Witch and Akane-banashi, it arrives at the editions and fonts which had been chosen by hand before.
+
+## How reliable the check is
+
+`tools/plant_damage.py ENGLISH SOURCE FIRST_PASS FINISHED WORK` plants known damage in good pages: a lost line, letter or dot, a swapped letter, a shifted line, a hole, a smear, displaced art, shading gone grey, and foreign words left standing. Then it counts what `page_gate.py` finds. `--show DIR` saves a picture of each miss. Run it after every change of the checks, and look at what it reports for the undamaged pages too.
+
 ## How it works
 
 1. The page folders of both editions are read.
