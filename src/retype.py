@@ -1056,10 +1056,13 @@ def notes_beyond(source, seen, rows):
             continue
         m = max(4, round(0.35 * r["h"]))
         a, b, c, d = max(0, x - m), max(0, y - m), min(width, u + m), min(height, v + m)
-        rim = source[b:d, a:c].copy()
-        rim[y - b : v - b, x - a : u - a] = 255
         # The lines of one note stand close together, so the letters above and below may reach in.
-        if (rim > 200).mean() > 0.9 and (source[y:v, x:u] > 200).mean() > 0.5:
+        # Anything else there is a drawing, and small words beside an effect are no note.
+        rim = source[b:d, a:c].copy()
+        for o in rows:
+            left, top, right, foot = (round(k) for k in (o["x"], o["y"], o["x"] + o["w"], o["y"] + o["h"]))
+            rim[max(0, top - 4 - b) : max(0, foot + 4 - b), max(0, left - 4 - a) : max(0, right + 4 - a)] = 255
+        if (rim > 200).mean() > 0.985 and (source[y:v, x:u] > 200).mean() > 0.5:
             result.append((a, b, c, d))
     return result
 
