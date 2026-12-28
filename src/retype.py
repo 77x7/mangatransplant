@@ -1288,9 +1288,13 @@ def type_area(shape, lines):
     return near
 
 
-def without_stray(out, before, stray, most=60):
-    """Put back a few pixels changed beside the text. More than a few mean that the typesetting went wrong."""
+def without_stray(out, before, stray, most=60, share=0.05):
+    """Put back a few pixels changed beside the text. More than a few mean that the typesetting went wrong.
+
+    A page full of text over drawings has more of them, so what is few depends on how much was set.
+    """
     count = int(stray.sum())
+    most = max(most, min(3000, share * int((out != before).sum())))
     if not 0 < count <= most:
         return out, 0
     return np.where(stray, before, out), count
