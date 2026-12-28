@@ -276,7 +276,10 @@ def judged(job):
         (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]) for r in job["source_read"]])
     found += check.lines(ours, ref, records) + check.marks(ours, ref.astype("uint8"), records)
     # Lines which kept the print of the first pass are read letter by letter as well.
-    kept = check.kept_lines([e for e in english if not plate(*e) and not any(e[1] == k for _, k in names)],
+    # What was found not to stand there, as a kept effect says it, is no print to read.
+    absent = set(job["retype"].get("absent") or ())
+    kept = check.kept_lines([e for e in english if not plate(*e) and e[0] not in absent
+                             and not any(e[1] == k for _, k in names)],
                             records, job["known"])
     found += check.broken(ours, ref.astype("uint8"), records + kept, read, english, source)
     strip = qa.grow(retype.foreign_plate(ours.shape, job["source_read"]), 70)  # Taken away on purpose.
@@ -322,6 +325,11 @@ def judged(job):
     return [dict(f, page=k + 1) for f in found], (ours, printed_source, ref.astype("uint8"), seen, records)
 
 
+def helps(before, after):
+    """Soft English in a sharp page is itself a flaw, so a repair has to settle most of what was wrong."""
+    return after < check.BAD_PAGE and after < before or after <= before / 2
+
+
 def mend_page(job):
     """Replace what makes a page bad with the English scan. Returns the findings which are left.
 
@@ -345,7 +353,8 @@ def mend_page(job):
             if (rows := transplant.EnglishWords([trial], scale=1, script=job.get("script", transplant.LATIN)).result()) is None:
                 raise RuntimeError("OCR unavailable")
             left = judge_page(dict(job, files=dict(job["files"], ours=trial), read=rows.get(trial, []), mended=where))
-            if check.score(left) < check.score(found if best is None else best):
+            if helps(check.score(found), check.score(left)) and (
+                    best is None or check.score(left) < check.score(best)):
                 where.replace(place)  # First, so that an interruption leaves no change without its record.
                 trial.replace(target)
                 best = left

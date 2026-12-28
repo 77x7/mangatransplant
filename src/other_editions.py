@@ -205,10 +205,12 @@ def panels_in_place(print_, valid, source, side=160, reach=36):
     lost = moved & (alike < 3) & (crowd > 3.5)
     moved &= alike >= 3
     out, sure = print_.copy(), valid.copy()
+    if not moved.any():
+        # Where no panel stands elsewhere, the edition has the same layout, and what does not fit is
+        # its own lettering, such as a closing strip. Others see that by themselves.
+        return print_, valid
     for i, j in zip(*np.nonzero(lost)):  # Drawn anew at another size, or bent. It fits nowhere as a whole.
         sure[tops[i] : tops[i] + side, lefts[j] : lefts[j] + side] = False
-    if not moved.any():
-        return print_, sure
     error = cv2.blur(np.abs(a - b), (41, 41))
     room = reach + 4
     wide = cv2.copyMakeBorder(b, *[room] * 4, cv2.BORDER_REPLICATE)
