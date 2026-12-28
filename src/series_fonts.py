@@ -32,12 +32,16 @@ from vector_type import Fonts, Typesetter, series_key
 HEIGHT = 2100
 LINES = 36  # The longest clear lines of the chapter which have a say.
 SCOUTS = 8  # So many of them look at every font there is.
-GLANCED = 240  # The faces which look most alike are then fitted to the scouts.
+GLANCED = 600  # The faces which look most alike are then fitted to the scouts. The right one can come 300th.
 ROUGH = 40  # So many of those are compared on all lines.
 SURE = .945  # A line this well fitted by rigid letters is set in that font.
 LEAD = .008  # Closer than this, two fonts are the same for a line.
 LEADING = .3  # The main font must explain this share of the lines,
 SHARE = .55  # and all fonts of the series together this one.
+STRANGE = 24  # So many lines which the main font does not fit are searched for other voices,
+KEPT = 30  # each with this many fonts of its own from the glance,
+CLOSE = 6  # of which so many are compared closely.
+VOICE = 14  # Letters which a voice needs in all, as a short line fits many fonts by chance.
 STYLES = ("Regular", "Italic", "Bold Italic")
 
 _lines = []
@@ -70,7 +74,7 @@ def faces_of(library):
     return result
 
 
-def sample(paths, words, count=LINES):
+def sample(paths, words, count=LINES, least=7):
     """The lines which say most about the font: long, level, in capitals and made of known words."""
     vocabulary = block_type.vocabulary()
     rows = []
@@ -88,7 +92,7 @@ def sample(paths, words, count=LINES):
             text = block_type.clean_text(r["text"])
             letters = sum(c.isalpha() for c in text)
             tokens = re.findall(r"[A-Z]+", text.replace("'", ""))
-            if (letters < 7 or text.upper() != text or abs(r["r"]) > 2 or not re.fullmatch(r"[A-Z ,.!?'-]+", text)
+            if (letters < least or text.upper() != text or abs(r["r"]) > 2 or not re.fullmatch(r"[A-Z ,.!?'-]+", text)
                     or sum(t.lower() in vocabulary for t in tokens) < .7 * len(tokens)):
                 continue
             x, y, w, h = (r[k] * scale for k in "xywh")
@@ -131,7 +135,7 @@ def fits(job):
                                     span=block_type.poly_span(r["poly"]))
             # A bold drawn thinner fits a regular line as well, so changing the weight costs something.
             scores[n] = round(float(block_type.as_drawn(f[0], f[2])), 4) if f else None
-            if not patient and n == 2 and max(s or 0 for s in scores[:3]) < .7:
+            if how == "scout" and n == 2 and max(s or 0 for s in scores[:3]) < .7:
                 break  # Not even alike.
     except Exception:  # Broken fonts raise all kinds of errors.
         pass
@@ -151,7 +155,15 @@ def note(*words):
 def table(paths, indices, how, workers):
     context = multiprocessing.get_context("fork")
     with ProcessPoolExecutor(workers, mp_context=context) as pool:
-        return dict(pool.map(fits, [(p, indices, how) for p in paths], chunksize=4))
+        if len(paths) >= 8 * workers:
+            return dict(pool.map(fits, [(p, indices, how) for p in paths], chunksize=4))
+        # Few fonts and many lines: the lines are shared out.
+        size = max(3, min(24, len(indices) // workers + 1))
+        jobs = [(p, indices[k:k + size], how) for p in paths for k in range(0, len(indices), size)]
+        result = defaultdict(list)
+        for path, scores in pool.map(fits, jobs):
+            result[path] += scores
+        return dict(result)
 
 
 def describe(path):
@@ -182,6 +194,31 @@ def families(scores, info):
     return result
 
 
+def voices_beside(main, top, cut, letters=None):
+    """Further fonts with lines of their own beside the main design, and the lines which nobody fits.
+
+    top has the scores of each design for each line, cut names the best family of a design for some lines.
+    """
+    count = len(top[main])
+    best = [max(r[i] for r in top.values()) for i in range(count)]
+    wins = lambda d, i: top[d][i] >= SURE and top[d][i] >= best[i] - LEAD and top[d][i] >= top[main][i] + 2 * LEAD
+    voices, left = [], [i for i in range(count) if top[main][i] < SURE]
+    refused = set()
+    while left and len(refused) < len(top):
+        design = max((d for d in top if d not in refused),
+                     key=lambda d: (sum(wins(d, i) for i in left), np.mean([top[d][i] for i in left])))
+        mine = [i for i in left if wins(design, i)]
+        # One line may fit a strange font by chance.
+        if len(mine) < 2:
+            break
+        if letters and sum(letters[i] for i in mine) < VOICE:
+            refused.add(design)
+            continue
+        voices.append(cut(design, mine))
+        left = [i for i in left if i not in mine]
+    return voices, left
+
+
 def decide(rows):
     """The main family, further ones with lines of their own, and the lines which nobody fits.
 
@@ -203,15 +240,7 @@ def decide(rows):
     nobody = [i for i in range(count) if best[i] < SURE]
     if len(support[main]) < LEADING * count:
         return None, [], nobody
-    voices, left = [], [i for i in range(count) if top[main][i] < SURE]
-    while left:
-        design = max(top, key=lambda d: (sum(wins(d, i) for i in left), np.mean([top[d][i] for i in left])))
-        mine = [i for i in left if wins(design, i) and top[design][i] >= top[main][i] + 2 * LEAD]
-        # One line may fit a strange font by chance.
-        if len(mine) < 2:
-            break
-        voices.append(cut(design, mine))
-        left = [i for i in left if i not in mine]
+    voices, left = voices_beside(main, top, cut)
     if count - len(left) < SHARE * count:
         return None, [], nobody
     return cut(main, support[main]), voices, left
@@ -284,6 +313,54 @@ def more_voices(known, found):
     return merged
 
 
+def strangers(paths, known, files, workers):
+    """Voices which only have short lines, such as a villain with a font of his own.
+
+    known are the faces of the main font. The lines they do not fit look at every font there is, each
+    for itself, as a font which suits one voice suits no other. Returns family: [(path, style)].
+    """
+    global _lines
+    before = _lines
+    try:
+        _lines = sample(paths, transplant.EnglishWords(paths).result(), 200, 4)
+        ours = table(known, list(range(len(_lines))), "all", workers)
+        own = [max(s[i] or 0 for s in ours.values()) for i in range(len(_lines))]
+        # Large and long lines tell most.
+        odd = sorted((i for i, v in enumerate(own) if v < SURE - .015),
+                     key=lambda i: -_lines[i]["letters"] * min(_lines[i]["size"], 40))
+        _lines, own = [_lines[i] for i in odd[:STRANGE]], [own[i] for i in odd[:STRANGE]]
+        note(len(odd), "lines in another font, or unclear")
+        if len(_lines) < 2:
+            return {}
+        everyone = list(range(len(_lines)))
+
+        def leaders(scores, count):
+            return list(dict.fromkeys(p for i in everyone for p in sorted(scores, key=lambda p: -(scores[p][i] or 0))[:count]))
+
+        seen = table(files, everyone, "glance", workers)
+        first = table(leaders(seen, KEPT), everyone, "each", workers)  # One line in a voice is enough to stay.
+        info = {p: d for p in leaders(first, CLOSE) if (d := describe(p)) and d["uppercase"]}
+        note(len(info), "compared on", len(_lines), "of them")
+        rows = families(table(info, everyone, "all", workers), info)
+        designs = defaultdict(list)
+        for family in rows:
+            designs[plain(family)].append(family)
+        top = {d: [max(rows[f][i] for f in cuts) for i in everyone] for d, cuts in designs.items()}
+        top["(main)"] = own
+        cut = lambda d, lines: max(designs[d], key=lambda f: float(np.mean([rows[f][i] for i in lines])))
+        voices, _ = voices_beside("(main)", top, cut, [r["letters"] for r in _lines])
+        note("voices:", ", ".join(voices) or "none")
+        # All cuts of a voice take part, for its bold and italic words.
+        siblings = defaultdict(dict)
+        names = {plain(v): v for v in voices}
+        for path in files:
+            if (family := family_of(path)) and plain(family) in names and (d := describe(path)) and d["family"] in voices:
+                siblings[d["family"]].setdefault(style_of(d["style"]), path)
+        return {f: [(p, style) for style, p in found.items()] for f, found in siblings.items()}
+    finally:
+        _lines = before
+
+
 def search(paths, library, workers=None):
     """Everything known about the fonts of these English pages."""
     workers = workers or min(5, os.cpu_count() or 1)
@@ -333,6 +410,11 @@ def search(paths, library, workers=None):
             whole = [f for _, f in sorted(((np.mean(v), f) for f, v in rows.items()), reverse=True) if trio(faces[f])]
             base = whole[0] if whole else None
         result["explained"] = round(1 - len(left) / len(_lines), 3)
+        extra = strangers(paths, [p for p, _ in faces[main]], files, workers)
+        for family in extra:
+            if plain(family) not in {plain(f) for f in (main, *used)}:
+                used.append(family)
+            faces.setdefault(family, extra[family])
         result.update(base=base, faces={f: faces[f] for f in dict.fromkeys([main, *used, *([base] if base else [])])},
                       hashes={p: files[p] for f in faces for p, _ in faces[f]},
                       usage=dict(Counter(info[max(second, key=lambda p: second[p][i] or 0)]["style"]
