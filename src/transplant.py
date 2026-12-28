@@ -1933,7 +1933,7 @@ class Donors:
                     _align_put(key, cur)
             if q > 0 and not self.measured:
                 sh.append(q)
-            return w, valid & ~other_editions.smoothed(w, valid, src_g)
+            return other_editions.as_print(w, valid, src_g)
 
         # editions in parallel threads: SIFT matching and ECC release the GIL (each page's
         # features are cached per path, so threads never race on the same entry's creation result)

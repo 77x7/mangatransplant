@@ -301,7 +301,8 @@ def damage(finding):
     elif strength > 99 and "duplicate" not in kind:  # Faded print, whose strength is its size.
         cost = 1.3 * (0.3 * strength) ** 0.5
     else:
-        cost = {"wrong letter": 30, "broken letter": 30, "lost mark": 8, "torn mark": 3, "letter tip": 3}.get(kind, 100)
+        cost = {"wrong letter": 30, "broken letter": 30, "lost mark": 8, "torn mark": 3, "letter tip": 3,
+                "not lettered": 30}.get(kind, 100)
     return min(100.0, cost)
 
 

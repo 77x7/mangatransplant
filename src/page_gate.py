@@ -394,7 +394,14 @@ def judge(english, source, base, finished, workers=3, donors=(), mend=True):
             if left is not None:
                 print(f"mended p{jobs[n]['page'] + 1}: score {check.score(found[n])} -> {check.score(left)}")
                 found[n] = left
-    return [f for page in found for f in page]
+    return [f for page in found for f in page] + unlettered(report, typeset)
+
+
+def unlettered(report, typeset):
+    """Pages whose new lettering was thrown away as a whole. They still carry the soft one of the scan."""
+    return [dict(kind="not lettered", box=[0, 0, 200, 200], text="", strength=int(typeset[k + 1]["stray"]), page=k + 1)
+            for k, page in enumerate(report) if check.judgeable(page) and typeset[k + 1].get("stray")
+            and not typeset[k + 1].get("retyped")]
 
 
 def sheet(found, source, finished, report, path):

@@ -385,11 +385,11 @@ def rebuild_art(page, ref, sources, lines, seen, series="", donors=None):
             source, ref, page, hole, letters, donors(source, max(pairs)[1]), lines=drawn)
         hole, drawn = hole & ~given, drawn & ~given
         if not (hole | drawn | own).any():
-            return page, dict(rebuilt=size, donated=1.0, real_print=1.0)
+            return page, dict(rebuilt=size, donated=1.0, real_print=1.0, lent=given)
     hole |= own
     out, real = print_quilt.rebuild(source, plain, page, hole, bare, lines=drawn)
     out = np.where(own, np.rint(out * (1 - ink)), out).astype("uint8")
-    return out, dict(rebuilt=size, **({} if given is None else dict(donated=round(float(given.sum()) / size, 3))),
+    return out, dict(rebuilt=size, **({} if given is None else dict(donated=round(float(given.sum()) / size, 3), lent=given & ~hole)),
                      real_print=round(float(real[hole].mean()), 3) if hole.any() else 0.0)
 
 
@@ -430,6 +430,11 @@ def without_residue(page, ref, original):
     return np.where(qa.grow(ink, 2) & (original > 200) | qa.grow(gap, 2) & (original < 50), original, page)
 
 
+def keeping(area, page, changed):
+    """The changed page, but the area as it was."""
+    return changed if area is None else np.where(area, page, changed)
+
+
 def flat_grey(image):
     """Fill of one even grey. Print is made of ink and paper only."""
     ones = np.ones((7, 7), "uint8")
@@ -437,11 +442,12 @@ def flat_grey(image):
     return cv2.dilate(((low > 30) & (high < 225) & (high - low < 40)).astype("uint8"), ones) > 0
 
 
-def harmed(page, original, guide):
+def harmed(page, original, guide, lent=None):
     """Where a repair fits English clearly worse than what the first pass had there.
 
     The scan was laid onto the first pass, so even a ragged edge shows without any tolerance.
-    Shading is compared by its tone, since the scan does not show its dots.
+    Shading is compared by its tone, since the scan does not show its dots. lent marks real print
+    of another edition. That may be softer than the old fill, but not show anything else.
     """
     out = np.zeros(page.shape, bool)
     changed = cv2.dilate((cv2.absdiff(page, original) > 40).astype("uint8"), np.ones((5, 5), "uint8"))
@@ -451,6 +457,7 @@ def harmed(page, original, guide):
     # Nothing further away than this has a part in what is asked here.
     sl = np.s_[max(0, y - 48) : y + h + 48, max(0, x - 48) : x + w + 48]
     page, original, guide = page[sl], original[sl], guide[sl]
+    own = np.ones(page.shape, bool) if lent is None else ~lent[sl]
     soft = lambda image, sigma: cv2.GaussianBlur(image.astype("f"), (0, 0), sigma)
     fine_guide, wide_guide = soft(guide, 1.2), soft(guide, 4)
 
@@ -467,11 +474,11 @@ def harmed(page, original, guide):
     (line, tone, spread, grey, fine), (line0, tone0, spread0, grey0, fine0) = look(page), look(original)
     before = flat_grey(original)
     worse = (line > 1.25 * line0 + 1) | (tone > tone0 + 10)
-    worse |= flat_grey(page) & ~before
+    worse |= flat_grey(page) & ~before & own
     # Dots which faded without coming closer to English.
-    worse |= (spread0 > 40) & (spread < 0.7 * spread0) & (tone > tone0 - 2)
+    worse |= (spread0 > 40) & (spread < 0.7 * spread0) & (tone > tone0 - 2) & own
     # A soft copy of a crisp line follows the soft scan better, and is still worse print.
-    worse |= (grey > 0.3) & (grey > 1.5 * grey0) & (fine0 > 1.3 * fine) & (tone > tone0 - 12)
+    worse |= (grey > 0.3) & (grey > 1.5 * grey0) & (fine0 > 1.3 * fine) & (tone > tone0 - 12) & own
     # Soft fill of the first pass follows a soft guide well, and is still wrong.
     out[sl] = worse & (changed[sl] > 0) & ~(cv2.dilate(before.astype("uint8"), np.ones((9, 9), "uint8")) > 0)
     return out
@@ -512,9 +519,12 @@ def without_bleaching(page, original, guide, source, least=4):
     return np.where(qa.grow(worse, 6), original, page)
 
 
-def without_harm(page, original, guide):
-    """Take back every repair which made the page worse, with the whole stroke or patch it belongs to."""
-    worse = harmed(page, original, guide)
+def without_harm(page, original, guide, lent=None):
+    """Take back every repair which made the page worse, with the whole stroke or patch it belongs to.
+
+    lent marks real print of another edition, in which scraps of the old fill would show as specks.
+    """
+    worse = harmed(page, original, guide, lent)
     changed = (cv2.absdiff(page, original) > 40).astype("uint8")
     n, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(changed, np.ones((3, 3), "uint8")))
     small = np.bincount(labels[worse], minlength=n) > 0.4 * stats[:, 4]
@@ -1276,6 +1286,14 @@ def type_area(shape, lines):
     return near
 
 
+def without_stray(out, before, stray, most=60):
+    """Put back a few pixels changed beside the text. More than a few mean that the typesetting went wrong."""
+    count = int(stray.sum())
+    if not 0 < count <= most:
+        return out, 0
+    return np.where(stray, before, out), count
+
+
 def on_black(ref, line):
     """Whether a line is white lettering on solid black. A white keyline does not count."""
     text, (x, y, u, v), poly, height = line
@@ -1410,14 +1428,15 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             art_guide = np.rint(ref + target - cv2.GaussianBlur(ref.astype("f"), (0, 0), 4)).clip(0, 255).astype(ref.dtype)
         page, art = rebuild_art(page, art_guide, list(sources), lines, cv2.erode(
             seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0, typesetter.series, donors)
+        lent = art.pop("lent", None)
         report.update(art)
         if keep_sfx and same and found:
             i = own
             page = np.where(blank, art_guide, page)
-            page = without_residue(page, art_guide, original)
+            page = keeping(lent, page, without_residue(page, art_guide, original))
             strip = foreign_plate(page.shape, found[i])
             page = np.where(removed_text(original, sources[i], found[i]) & ~strip, page, original)
-            page = without_harm(page, original, art_guide)
+            page = without_harm(page, original, art_guide, lent)
             page = np.where(effects & ~strip, original, page)
             page = mended_marks(page, art_guide, sources[i], (original, sources[i]), seen, [r[1] for r in lines if final_check.words(r[0])])
             if strip.any() and donors is not None:
@@ -1432,9 +1451,9 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         elif same and found:
             i = own
             # Only what stood under foreign text needs repair, and only where that is an improvement.
-            page = without_residue(page, ref, original)
+            page = keeping(lent, page, without_residue(page, ref, original))
             page = np.where(removed_text(original, sources[i], found[i]), page, original)
-            page = without_harm(page, original, ref)
+            page = without_harm(page, original, ref, lent)
             page = mended_marks(page, ref, sources[i], (original, sources[i]), seen,
                                 [r[1] for r in lines if final_check.words(r[0])])
             if not caption_gone(original, sources[i], found[i]):
@@ -1535,6 +1554,8 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         before = np.where(whole != out, whole, before)  # This is no stray typesetting.
         out = whole
     near = type_area(page.shape, lines)
+    changed = out != before
+    out, report["put_back"] = without_stray(out, before, changed & ~near)
     changed = out != before
     total = out != original
     report.update(
