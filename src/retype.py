@@ -1104,6 +1104,7 @@ def letter_tips(page, before, records):
         sl = np.s_[max(0, y - m) : v + m, max(0, x - m) : u + m]
         new, old, owner = page[sl], before[sl], was[sl]
         kept = cv2.absdiff(new, old) < 9
+        marks_at = [x + (i + 0.5) * (u - x) / len(r["text"]) for i, ch in enumerate(r["text"]) if ch in "'\u2019\""]
         # The other letters of the line are no drawing beside a sliver.
         l, t, w, h = stats[:, 0], stats[:, 1], stats[:, 2], stats[:, 3]
         letter = ((np.minimum(u, l + w) - np.maximum(x, l) > 0.9 * w) & (np.minimum(v, t + h) - np.maximum(y, t) > 0.8 * h)
@@ -1117,6 +1118,10 @@ def letter_tips(page, before, records):
             sliver = sizes[k, 3] > 0.45 * (v - y) and sizes[k, 2] < 0.25 * sizes[k, 3]
             if sizes[k, 4] > (60 if sliver else 30) * most or new[piece].min() > 170 or not kept[piece].all():
                 continue
+            middle = sizes[k, 0] + sizes[k, 2] / 2 + sl[1].start
+            if not sliver and sizes[k, 1] + sl[0].start < (y + v) / 2 and any(
+                    abs(middle - place) < 1.5 * (u - x) / len(r["text"]) for place in marks_at):
+                continue  # This can be the apostrophe itself, once joined to the letter beside it.
             c = int(np.bincount(owner[piece]).argmax())
             left, top, wide, high, size = stats[c]
             inside = min(u, left + wide) - max(x, left) > 0.7 * wide and min(v, top + high) - max(y, top) > 0.7 * high
