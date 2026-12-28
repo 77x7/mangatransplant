@@ -322,7 +322,9 @@ def judged(job):
     if job["donors"] and any(f["kind"] in ("lost ink", "cut line", "smudged") for f in found):
         prints = [(d[0], d[1] > 0) for d in editions()]
         found = [f for f in found if not printed(f, ours, prints)]
-    return [dict(f, page=k + 1) for f in found], (ours, printed_source, ref.astype("uint8"), seen, records)
+    # A repair copies from English, which shows its closing strip there, with a frame wider than its words.
+    usable = seen & ~retype.closing_corner(ours.shape, rows)
+    return [dict(f, page=k + 1) for f in found], (ours, printed_source, ref.astype("uint8"), usable, records)
 
 
 def helps(before, after):

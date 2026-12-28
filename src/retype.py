@@ -835,6 +835,15 @@ def closing_corner(shape, lines):
     return corner
 
 
+def near_words(shape, rows, reach=14):
+    """Around everything read on the foreign page. Elsewhere its print is the drawing itself."""
+    out = np.zeros(shape, bool)
+    for r in rows:
+        x, y, u, v = (round(c) for c in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+        out[max(0, y - reach) : max(0, v + reach), max(0, x - reach) : max(0, u + reach)] = True
+    return out
+
+
 def caption_gone(page, source, rows):
     """Whether the first pass already drew what the foreign closing caption covered."""
     marks = [r for r in rows if r["y"] > 0.82 * len(source) and transplant.SRC_END.search(r["text"])]
@@ -1482,6 +1491,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
                 page = np.where(closing_corner(page.shape, lines), original, page)
             page = closing.without_effect(page, sources[i], closing.zone(page.shape, lines))
             settled_corner = closing_corner(page.shape, lines)
+            page = np.where(settled_corner & ~near_words(page.shape, found[i]), sources[i], page)
             # Paper on the foreign page and after the first pass: only the frame of the strip could stand there.
             blank = (cv2.erode(sources[i], np.ones((3, 3), "uint8")) > 200) & (original > 200)
             page = np.where(settled_corner & blank, original, page)
