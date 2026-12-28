@@ -88,7 +88,10 @@ class GInp(nn.Module):
             en = F.conv2d(en, g.view(1, 1, k, 1))
         x = torch.cat([en, src * (1 - mask) + 0.5 * mask, mask], 1)
         if s.noise:
-            x = torch.cat([x, torch.rand(x.shape[0], s.noise, *x.shape[2:], device=x.device, dtype=x.dtype) * mask], 1)
+            # The same grain every time, or the same page would come out better or worse by luck.
+            grain = torch.Generator(device=x.device).manual_seed(0)
+            x = torch.cat([x, torch.rand(x.shape[0], s.noise, *x.shape[2:], device=x.device, dtype=x.dtype,
+                                         generator=grain) * mask], 1)
         e0 = s.e0(x)
         e1 = s.e1(e0)
         e2 = s.e2(e1)

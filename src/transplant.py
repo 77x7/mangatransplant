@@ -119,6 +119,7 @@ class SuperRes:
                              f"this needs a 3-channel one")
         self.scale = int(desc.scale)
         self.cuda = not cpu and torch.cuda.is_available()
+        torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = True, False
         self.device = "cuda" if self.cuda else "cpu"
         self.dtype = torch.float16 if self.cuda else torch.float32
         self.model = desc.model.eval().to(self.device, dtype=self.dtype)
@@ -199,6 +200,7 @@ def match(en, th):
     if en.des is None or th.des is None or len(en.kp) < 10 or len(th.kp) < 10:
         return None, 0
     good = []
+    cv2.setRNGSeed(0)  # Its search trees are drawn by lot. The same pages have to match the same way every time.
     for pair in _matcher.knnMatch(en.des, th.des, k=2):
         if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance:
             good.append(pair[0])
@@ -2028,6 +2030,7 @@ def ginp_model():
             _GINP[SY_MODEL] = None
             return None
         dev = "cuda" if torch.cuda.is_available() else "cpu"
+        torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = True, False
         ck = torch.load(SY_MODEL, map_location=dev, weights_only=True)
         if ck["cfg"].get("arch") == "lama":
             # pretrained manga LaMa with an English channel (lamag.py: next to the model's folder,
