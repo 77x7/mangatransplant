@@ -88,6 +88,25 @@ def under_plate(ours, source, rows, lines):
     return spots((gap > 60) & here, gap, 40, "closing drawing")
 
 
+def closing_rest(ours, source, lines):
+    """Pieces of the English closing plate on a page which should have none.
+
+    The other checks leave its place out, so nothing else would notice them. lines are (text, box, _, height).
+    """
+    import transplant
+
+    here = np.zeros(ours.shape, bool)
+    for text, (x, y, u, v), _, h in lines:
+        if transplant.END_PLATE.search(text) and y > 0.85 * len(ours):
+            m = round(2.2 * h)
+            here[max(0, y - m) : v + m, max(0, x - m) : u + m] = True
+    for text, (x, y, u, v), _, h in lines:
+        if not transplant.END_PLATE.search(text):
+            here[max(0, y - 9) : v + 9, max(0, x - 9) : u + 9] = False
+    new = here & (ours < 110) & (cv2.erode(source, np.ones((5, 5), "uint8")) > 200)
+    return spots(new, 255 - ours.astype("f"), 60, "left in plate")
+
+
 def detail(a, sigma=9):
     a = a.astype("f")
     return np.sqrt(cv2.GaussianBlur((a - cv2.GaussianBlur(a, (0, 0), 2)) ** 2, (0, 0), sigma))

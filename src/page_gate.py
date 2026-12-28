@@ -301,6 +301,8 @@ def judged(job):
     rows = [(t, b, None, b[3] - b[1] - 8) for t, b in english]
     if closing.zone(ours.shape, rows).any():
         found += check.under_plate(ours, source, job["source_read"], rows)
+    if job["retype"].get("closing") == "none":
+        found += check.closing_rest(ours, source, rows)
     found = [f for f in found if not closing_plate(f, read, job["source_read"], height)
              and not kept_effect(f, ours, source, job["report"], english, job["known"],
                                     [b for _, b in placed])]

@@ -1422,11 +1422,17 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             if not caption_gone(original, sources[i], found[i]):
                 report["plate"] = clear_plate(page, ref, found[i], lines, sources[i], cv2.erode(
                     seen.astype("uint8"), np.ones((9, 9), "uint8"), borderValue=1) > 0)
+            else:  # What the first pass drew there is final. The repair would follow the plate of the English page.
+                page = np.where(closing.zone(page.shape, lines), original, page)
             page = closing.without_effect(page, sources[i], closing.zone(page.shape, lines))
             if report.get("plate"):
                 gone = closing.plate_lines(page.shape, lines)
                 lines = [r for i, r in enumerate(lines)
                          if i not in gone and not transplant.END_PLATE.search(r[0])]
+            # The first pass has removed them on other pages. Then they must not come back either.
+            gone = closing.plate_lines(page.shape, lines)
+            lines = [r for i, r in enumerate(lines) if i not in gone]
+            report["closing"] = "none"
     broken = page
     if sources:
         import page_audit
