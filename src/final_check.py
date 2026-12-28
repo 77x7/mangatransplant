@@ -136,6 +136,8 @@ def lines(ours, ref, records, share=0.004):
 # The largest difference in one place of a line, in parts of its height squared. It is below .0034 in 966 good lines
 # of three series and above .026 wherever one of 864 letters was taken out.
 BROKEN = .006
+NICK = 20  # A deviation of a letter in thousandths of its height squared. A lost thin letter has 25 and more.
+PALE = 100  # Lighter than this is no letter.
 DOUBTED = .0012  # Enough where the line also reads differently.
 
 
@@ -196,12 +198,16 @@ def broken(ours, ref, records, read=(), english=(), source=None):
             continue
         a, b, w, h, area = (int(i) for i in stats[1 + stats[1:, 4].argmax()])
         off = area / (v - y) ** 2
+        # Letters are black. A trace of grey is the drawing behind a caption, which only English shows there.
+        spot = marks_ == 1 + stats[1:, 4].argmax()
+        ink = float(np.percentile(np.minimum(ours[sl], ref[sl])[spot], 20))
         want = plain(r["text"])
         misread = bool(want) and reads(english, want, (x, y, u, v)) and reads(read, want, (x, y, u, v)) is False
         if off > BROKEN or off > DOUBTED and misread:
             left, top = sl[1].start + a, sl[0].start + b
             found.append(dict(kind="broken letter", box=[left, top, left + w, top + h], text=r["text"],
-                              strength=round(min(99, 1000 * off), 1), misread=misread))
+                              strength=round(min(99, 1000 * off), 1), misread=misread,
+                              ink=round(ink)))
     return found
 
 
@@ -298,6 +304,8 @@ def damage(finding):
         cost = 0.6 * strength ** 0.5
     elif kind == "small print":
         cost = strength / 2
+    elif kind == "broken letter" and not finding.get("misread") and strength < NICK and finding.get("ink", 0) > PALE:
+        cost = 12.0  # The word reads as it should. A soft patch over the caption would be worse.
     elif strength > 99 and "duplicate" not in kind:  # Faded print, whose strength is its size.
         cost = 1.3 * (0.3 * strength) ** 0.5
     else:
