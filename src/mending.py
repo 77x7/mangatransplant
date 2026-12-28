@@ -48,7 +48,7 @@ def same_print(source, ref, area):
     return out
 
 
-def mended(ours, source, ref, seen, findings, records, reach=40):
+def mended(ours, source, ref, seen, findings, records, reach=40, enlarged=None):
     """The page with those spots replaced, and which of them are from English. None if that is no small part.
 
     A spot without letters, which the sharp source edition prints the same way, is taken from there.
@@ -59,7 +59,7 @@ def mended(ours, source, ref, seen, findings, records, reach=40):
     if not area.any() or area.mean() > LARGEST:
         return None
     sharp = same_print(source, ref, area)
-    return mixed_art.blended(np.where(sharp, source, ours), ref, area & ~sharp), area & ~sharp
+    return mixed_art.blended(np.where(sharp, source, ours), ref if enlarged is None else enlarged, area & ~sharp), area & ~sharp
 
 
 def record(finished, name):

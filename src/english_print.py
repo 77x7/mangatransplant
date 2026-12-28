@@ -1,0 +1,101 @@
+"""The English scan enlarged to print: sharp lines and real dots, for whatever only English shows.
+
+english_print.py PAGE... enlarges these pages into the cache, on the graphics card and one process at a time.
+
+The scan has about half the lines of a print. A model trained on manga pages draws the missing half. It is not the
+print itself, so other editions come first, but it fits between print, which the soft scan never does.
+"""
+
+import fcntl
+import hashlib
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+MODEL = "4x_MangaJaNai_1200p_V1_ESRGAN_70k.pth"
+CACHE = Path(os.environ.get("MT_ENLARGED_CACHE", Path.home() / ".cache/mangatransplant/enlarged"))
+KEPT = 600  # Pages. A chapter has about 20, each of some megabytes.
+HARD = 1.8
+TALLEST = 1500  # A larger page is no scan which needs this.
+
+
+def weights():
+    """The model, if somebody put it there. It is part of a large archive, so it is not fetched on the quiet."""
+    for folder in (Path.home() / ".cache/mangatransplant/models", Path.home() / ".cache/mangatransplant/models/mangajanai"):
+        if (folder / MODEL).is_file():
+            return folder / MODEL
+    return None
+
+
+def place(page):
+    return CACHE / (hashlib.sha1(MODEL.encode() + str(page.shape).encode() + page.tobytes()).hexdigest() + ".png")
+
+
+def prepare(paths):
+    """Enlarge the pages which are not yet in the cache. Without a graphics card or model nothing happens."""
+    if weights() is None:
+        return
+    missing = [p for p in paths if (page := cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)) is not None
+               and page.shape[0] <= TALLEST and not place(page).is_file()]
+    if missing:
+        # In a process of its own, because a graphics card session cannot be split among workers.
+        done = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), *map(str, missing)],
+                              capture_output=True, text=True, check=False)
+        if done.returncode:
+            print("English is not enlarged:", (done.stderr.strip().splitlines() or ["unknown"])[-1][:200], flush=True)
+
+
+def laid(pages, warp, shape):
+    """The enlarged scan of these pages side by side on our page, or None if one is missing."""
+    parts = []
+    for page in pages:
+        big = None
+        if page.shape[0] <= TALLEST and (file := place(page)).is_file():
+            big = cv2.imread(str(file), cv2.IMREAD_GRAYSCALE)
+        if big is None or big.shape[0] % page.shape[0]:
+            return None
+        parts.append(big)
+    if len({p.shape[0] for p in parts}) != 1:
+        return None
+    big, times = np.hstack(parts), parts[0].shape[0] // pages[0].shape[0]
+    scale = np.float64([[times, 0, (times - 1) / 2], [0, times, (times - 1) / 2], [0, 0, 1]])
+    move = (scale @ np.vstack([warp, [0, 0, 1]]))[:2]
+    step = np.sqrt(abs(np.linalg.det(move[:, :2])))  # So many of its pixels make one of ours.
+    big = cv2.GaussianBlur(big, (0, 0), max(0.3, 0.35 * step))
+    out = cv2.warpAffine(big, move, (shape[1], shape[0]), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                         borderMode=cv2.BORDER_REPLICATE)
+    # Print is ink or paper. Making it smaller left grey rims around every dot.
+    return np.clip((out.astype("f") - 128) * HARD + 128, 0, 255).astype("uint8")
+
+
+def main(paths):
+    import torch
+    import transplant
+
+    if not torch.cuda.is_available():
+        sys.exit("no graphics card")
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with open(CACHE / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        model = None
+        for path in paths:
+            page = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+            target = place(page)
+            if target.is_file():
+                continue
+            model = model or transplant.SuperRes(str(weights()))
+            big = cv2.cvtColor(model.upscale(page), cv2.COLOR_BGR2GRAY)
+            part = target.with_name(f"{target.stem}.{os.getpid()}.png")
+            cv2.imwrite(str(part), big, [cv2.IMWRITE_PNG_COMPRESSION, 3])
+            part.replace(target)
+        old = sorted(CACHE.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)[KEPT:]
+        for path in old:
+            path.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

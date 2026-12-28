@@ -61,14 +61,14 @@ def blended(ours, ref, area):
     return np.where(area, np.rint(share * ref + (1 - share) * ours), ours).clip(0, 255).astype("uint8")
 
 
-def with_english_pictures(ours, source, ref, seen, boxes):
+def with_english_pictures(ours, source, ref, seen, boxes, sharp=None):
     """Our page with each garbled picture taken from English as a whole.
 
-    It is taken as it was scanned. Sharpened, fine screen lines fall apart into beads.
+    It is taken enlarged, or else as it was scanned. Sharpened, fine screen lines fall apart into beads.
     """
     area = np.zeros(ours.shape, bool)
     for own, _, _ in groups(garbled(ours, source, ref, seen, boxes)):
         area |= pictures(source, ref, seen, own)
     if not area.any():
         return ours, area
-    return blended(ours, ref, area), area
+    return blended(ours, ref if sharp is None else sharp, area), area

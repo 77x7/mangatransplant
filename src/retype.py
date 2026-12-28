@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 
 import closing
+import english_print
 import final_check
 import margin_repair
 import native
@@ -91,6 +92,12 @@ def partner(page, english):
         if moved[0] > 0.8:
             return moved
     return best if best[0] > 0.6 else (best[0], ())
+
+
+def sharpened_scan(ref):
+    import page_audit
+
+    return np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8")
 
 
 def register(page, guide):
@@ -344,7 +351,7 @@ def is_logo(line, series):
     return bool(series) and line[3] > 50 and difflib.SequenceMatcher(None, text, series.lower()).ratio() > 0.8
 
 
-def rebuild_art(page, ref, sources, lines, seen, series="", donors=None):
+def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarged=None):
     """Replace the fill under removed foreign lettering by print of the same page.
 
     seen marks where the English scan really shows something. Its crop can be tighter.
@@ -379,15 +386,17 @@ def rebuild_art(page, ref, sources, lines, seen, series="", donors=None):
     plain, ink, own = print_quilt.thin_lines(ref, hole | drawn)
     own &= hole | drawn
     hole, drawn = hole & ~own, drawn & ~own
-    if donors is not None:
+    if donors is not None or enlarged is not None:
         # What another edition shows needs no rebuilding. Even drawn lines come from print.
         page, given = other_editions.fill(
-            source, ref, page, hole, letters, donors(source, max(pairs)[1]), lines=drawn)
+            source, ref, page, hole, letters, donors(source, max(pairs)[1]) if donors else (), lines=drawn,
+            last=enlarged)
         hole, drawn = hole & ~given, drawn & ~given
         if not (hole | drawn | own).any():
             return page, dict(rebuilt=size, donated=1.0, real_print=1.0, lent=given)
     hole |= own
-    out, real = print_quilt.rebuild(source, plain, page, hole, bare, lines=drawn)
+    out, real = print_quilt.rebuild(source, plain, page, hole, bare, lines=drawn, under=None if enlarged is None else (
+        enlarged[0], enlarged[1] & ~own))
     out = np.where(own, np.rint(out * (1 - ink)), out).astype("uint8")
     return out, dict(rebuilt=size, **({} if given is None else dict(donated=round(float(given.sum()) / size, 3), lent=given & ~hole)),
                      real_print=round(float(real[hole].mean()), 3) if hole.any() else 0.0)
@@ -707,6 +716,26 @@ def effect_labels(lines, suppressed):
 
     others = [r for r in lines if not any(r is k for k in names)]
     return [r for r in names if not any(stacked(r, o) for o in others)]
+
+
+def without_label_scraps(page, source, lines, suppressed, read, ref):
+    """Give the drawing back where the first pass took an English effect label away.
+
+    The label stood on bare drawing, which the foreign print shows. Scraps of it can be left there.
+    """
+    names = effect_labels(lines, suppressed)
+    if not names:
+        return page
+    placed = placed_names(ref, source, page, names)[1]
+    spot = np.zeros(page.shape, bool)
+    for _, (x, y, u, v), *_ in names:
+        spot[max(0, y - 6) : v + 6, max(0, x - 6) : u + 6] = True
+    for row in lines:
+        if not any(row is n for n in names):
+            x, y, u, v = row[1]
+            m = (v - y) // 3
+            spot[max(0, y - m) : v + m, max(0, x - m) : u + m] = False
+    return np.where(spot & ~placed & ~near_words(page.shape, read), source, page)
 
 
 def placed_names(ref, source, page, names):
@@ -1125,7 +1154,7 @@ def letter_tips(page, before, records):
             piece = labels == k
             # The side of a letter is tall and thin. An apostrophe, which must stay, is much shorter.
             sliver = sizes[k, 3] > 0.45 * (v - y) and sizes[k, 2] < 0.25 * sizes[k, 3]
-            if sizes[k, 4] > (60 if sliver else 30) * most or new[piece].min() > 170 or not kept[piece].all():
+            if sizes[k, 4] > (60 if sliver or most > 2 else 30) * most or new[piece].min() > 170 or not kept[piece].all():
                 continue
             middle = sizes[k, 0] + sizes[k, 2] / 2 + sl[1].start
             if not sliver and sizes[k, 1] + sl[0].start < (y + v) / 2 and any(
@@ -1310,6 +1339,24 @@ def type_area(shape, lines):
     return near
 
 
+def soft_lines(page, enlarged, ref, records, seen, height=110):
+    """Lines which could not be set anew and still are a soft copy of the scan, taken from its enlarged version."""
+    out, count = page.copy(), 0
+    grey = lambda image: float(((image > 45) & (image < 210)).mean())
+    for r in records:
+        x, y, u, v = (max(0, int(c)) for c in r["box"])
+        if r.get("accepted") or not 12 <= v - y <= height or not page[y:v, x:u].size:
+            continue
+        box = np.s_[max(0, y - 2) : v + 2, max(0, x - 4) : u + 4]
+        mine, sharp, want = (cv2.GaussianBlur(i[box].astype("f"), (0, 0), 2) for i in (page, enlarged, ref))
+        # Only on paper, where the line is there already and nothing but its sharpness changes.
+        if ((want > 200).mean() < 0.35 or not seen[box].all() or np.abs(mine - want).mean() > 14
+                or np.abs(mine - sharp).mean() > 14 or grey(page[box]) < grey(enlarged[box]) + 0.04):
+            continue
+        out[box], count = enlarged[box], count + 1
+    return out, count
+
+
 def without_stray(out, before, stray, most=60, share=0.05):
     """Put back a few pixels changed beside the text. More than a few mean that the typesetting went wrong.
 
@@ -1424,8 +1471,10 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
                 lines.append((row["text"], *item))
         offset += english[i].shape[1]
     lines = margin_repair.tidy_lines(lines, ref)
+    enlarged = english_print.laid([english[i] for i in reversed(choice)], warp, page.shape)
+    scan = lambda: enlarged if enlarged is not None else sharpened_scan(ref)
     lines += [r for r in margin_repair.unread(ref, lines, margin_repair.glyph_reader(typesetter)) if r[0]]
-    original, settled_corner = page.copy(), None
+    original, settled_corner, given = page.copy(), None, page.copy()
     if sources:
         height, width = page.shape
         seen = cv2.warpAffine(np.full(guide.shape, 255, "uint8"), warp, (width, height),
@@ -1439,9 +1488,11 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             i = own
             prints = [(d[0], d[1] > 0) for d in donors(sources[i], i)] if donors is not None else []
             tidy = lines
+            read = found[i] if found else ()
+            original = without_label_scraps(original, sources[i], tidy, suppressed, read, ref)
+            page = original.copy()
             art_guide, lines, blank = without_effects(ref, sources[i], original, lines, suppressed, prints)
             # English shows other strokes there, so close to an effect it cannot guide a repair.
-            read = found[i] if found else ()
             effects = qa.grow(kept_effects(ref, sources[i], original), 14) & ~(
                 removed_text(original, sources[i], read, 1) & ~removed_text(original, sources[i], (), 1))
             # Nor is there anything to repair around a name set onto print which had no words.
@@ -1455,7 +1506,10 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             target, _ = true_tone(ref, sources[own], cv2.absdiff(original, sources[own]) < 24)
             art_guide = np.rint(ref + target - cv2.GaussianBlur(ref.astype("f"), (0, 0), 4)).clip(0, 255).astype(ref.dtype)
         page, art = rebuild_art(page, art_guide, list(sources), lines, cv2.erode(
-            seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0, typesetter.series, donors)
+            seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0, typesetter.series, donors, None if enlarged is None else (
+                # Where English has a label of its own the guide shows the print.
+                enlarged, seen & ~qa.grow(cv2.absdiff(art_guide.astype("uint8"), ref.astype("uint8")) > 90, 6)
+                if keep_sfx else seen))
         lent = art.pop("lent", None)
         report.update(art)
         if keep_sfx and same and found:
@@ -1509,7 +1563,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     if sources:
         import page_audit
         page, report["restored"] = restore_lettering(
-            page, ref, lines, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"),
+            page, ref, lines, scan(),
             sources[own] if keep_sfx and same else None, effects, None if keep_sfx else original)
     if sources and same and not keep_sfx:
         bleached = without_bleaching(page, original, ref, sources[own])
@@ -1520,7 +1574,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         page = bleached
         import mixed_art
         read = [(w["x"], w["y"], w["x"] + w["w"], w["y"] + w["h"]) for w in (found[own] if found else ())]
-        page, area = mixed_art.with_english_pictures(page, sources[own], ref, seen, [r[1] for r in lines] + read)
+        page, area = mixed_art.with_english_pictures(page, sources[own], ref, seen, [r[1] for r in lines] + read, enlarged)
         if area.any():
             report["english_pictures"] = int(area.sum())
     if keep_sfx and sources and effects is not None:
@@ -1542,6 +1596,11 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
                                np.ones(page.shape, bool), contours=[],
                                reader=lambda g, l: second_reader.check(g, l, 2))
     covered = getattr(typesetter, "owned", out != before)
+    if enlarged is not None and sources:
+        lifted, report["enlarged_lines"] = soft_lines(out, enlarged, ref, records, seen)
+        lifted = np.where(covered, out, lifted)  # Never over a neighbour which was set.
+        before = np.where(lifted != out, lifted, before)
+        out = lifted
     if white:
         negative = 255 - out
         records += [dict(r, white=True) for r in typesetter.apply(
@@ -1551,7 +1610,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     out = crisp(out, ref, lines, out != before, sources[own] if sources and same else None)
     if sources and same:
         import page_audit
-        out = with_marks(out, ref, np.rint(page_audit.sharpened(ref, ref, ref < 0)).clip(0, 255).astype("uint8"), records)
+        out = with_marks(out, ref, scan(), records)
         # The repair of torn lettering can have replaced an old letter as well.
         out = without_tips(without_tips(out, before, records), original, records)
         out = without_scraps(out, before, broken, ref, records, covered)
@@ -1586,7 +1645,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     changed = out != before
     out, report["put_back"] = without_stray(out, before, changed & ~near)
     changed = out != before
-    total = out != original
+    total = out != given
     report.update(
         lines=len(lines), typeset=sum(bool(r["accepted"]) for r in records),
         stray=int((changed & ~near).sum()), changed=int(changed.sum()),
@@ -1680,7 +1739,9 @@ def main(argv=None):
     folder = Path(a.english)
     paths = sorted(p for p in folder.iterdir() if p.suffix.lower() in IMAGES)
     english = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in paths]
-    found = transplant.EnglishWords(paths).result()
+    found = transplant.EnglishWords(paths)
+    english_print.prepare(paths)
+    found = found.result()
     if found is None:
         sys.exit("English OCR failed")
     words = [found.get(p, []) for p in paths]

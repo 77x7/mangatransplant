@@ -116,16 +116,20 @@ def misses(piece, here, guide, hole, top, left):
     return off[inner].sum() > 14
 
 
-def rebuild(source, guide, image, hole, clean, limit=20.0, lines=None):
+def rebuild(source, guide, image, hole, clean, limit=20.0, lines=None, under=None):
     """Fill the hole. Returns the image and the area which got real print.
 
     clean marks pixels where the source shows bare art and English shows the same.
     lines marks drawn lines which only the English scan shows. They get no copied pieces.
+    under is an enlarged scan and where it holds. It shows wherever no print fits.
     """
     height, width = image.shape
     out = image.astype("f")
     soft = hole if lines is None else hole | lines
     out[soft] = toned(guide, source, clean)[soft]
+    if under is not None:
+        sharp = soft & under[1]
+        out[sharp] = under[0][sharp]
     page = cv2.GaussianBlur(guide.astype("f"), (0, 0), 1.0)
     level = cv2.GaussianBlur(guide.astype("f"), (0, 0), 2.5)
     print_ = source.astype("f")

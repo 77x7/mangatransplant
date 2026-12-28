@@ -25,6 +25,7 @@ APART = 48  # Greys which differ by less look the same.
 REACH = 31  # Differences this close to each other are one spot, so that no word is made of both versions.
 GAIN, SHARE = 25, 0.15  # Lettering on paper: so much lower must the cost of the earlier version be. The new one wins a tie.
 SURE = 0.93  # In a drawing one version must cost less than this share of the other to be the better one.
+CLOSE, CRISP = 0.87, 0.025  # Closer than this, the one with so much less grey is the sharper print and wins.
 # Between equals the one without a single bad point wins, such as a trace of a letter, and else the earlier one.
 
 
@@ -38,7 +39,7 @@ def greys(image):
 
 
 def spots(old, new, ref, source, seen, kept=()):
-    """[(box, mask, cost of old, cost of new, whether it is on plain paper, their worst points)] of every place where the two versions differ.
+    """[(box, mask, cost of old, cost of new, whether it is on plain paper, their worst points, their greys)] of every place where the two versions differ.
 
     English tells what has to be there, and the foreign print how it is drawn wherever no words cover it.
     kept are boxes in which the foreign effect stays, so that the print is right and English is not.
@@ -53,11 +54,11 @@ def spots(old, new, ref, source, seen, kept=()):
         place = np.s_[max(0, y - 12) : v + 12, max(0, x - 12) : u + 12]
         free[place], want[place] = True, print_[place]
     near = cv2.dilate(apart, np.ones((9, 9), "uint8")) > 0  # What both show alike says nothing about either.
-    costs = []
-    for image in (old, new):
+    costs, grey = [], [greys(image) for image in (old, new)]
+    for image, mid in zip((old, new), grey):
         look = soft(image, 1.6)
         cost = np.maximum(0, np.abs(look - want) - 16) * np.where(free, 0.5, 1)
-        costs.append(cost + np.abs(look - print_) * free * 0.6 + np.maximum(0, greys(image) - 0.42) * 90)
+        costs.append(cost + np.abs(look - print_) * free * 0.6 + np.maximum(0, mid - 0.42) * 90)
     found = []
     for k in range(1, n):
         x, y, w, h = (int(c) for c in stats[k][:4])
@@ -70,16 +71,19 @@ def spots(old, new, ref, source, seen, kept=()):
         # The worst point of each, compared with the other one there.
         gap = cv2.blur((costs[0] - costs[1])[max(0, y - 9) : y + h + 9, max(0, x - 9) : x + w + 9], (15, 15))
         worst = float(gap.max()), float(-gap.min())
+        blur = [float(mid[place][judged].mean()) for mid in grey]
         paper = float((ref[place][inside] > 235).mean()) > 0.55
-        found.append(((x, y, x + w, y + h), inside, *(float(c[place][judged].sum()) / 255 for c in costs), paper, worst))
+        found.append(((x, y, x + w, y + h), inside, *(float(c[place][judged].sum()) / 255 for c in costs), paper, worst, blur))
     return found
 
 
 def joined(old, new, found):
     """The new page with the spots which the old one shows better, and what was taken."""
     out, taken = new.copy(), []
-    for (x, y, u, v), inside, before, after, paper, worst in found:
-        if paper:
+    for (x, y, u, v), inside, before, after, paper, worst, blur in found:
+        if CLOSE * before <= after <= before / CLOSE and abs(blur[0] - blur[1]) > CRISP:
+            keep = blur[0] < blur[1]
+        elif paper:
             keep = before + GAIN < after and before < (1 - SHARE) * after
         elif SURE * before <= after <= before / SURE:
             keep = worst[0] < 1.3 * worst[1]

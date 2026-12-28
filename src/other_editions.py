@@ -248,10 +248,11 @@ def as_print(print_, valid, source):
     return out.astype(print_.dtype), valid & ~(cv2.dilate(lost, np.ones((9, 9), "uint8")) > 0)
 
 
-def fill(source, guide, image, hole, letters, donors, worst=26.0, least=60, lines=None):
+def fill(source, guide, image, hole, letters, donors, worst=26.0, least=60, lines=None, last=None):
     """Put the drawing of other editions into the hole. Returns the image and what is filled.
 
     lines marks thin drawn lines. One edition has to show such a line as a whole.
+    last is an enlarged scan and where it holds. It draws what no edition shows.
     """
     clean = print_quilt.bare_art(source, guide, letters)
     ready = []
@@ -272,7 +273,10 @@ def fill(source, guide, image, hole, letters, donors, worst=26.0, least=60, line
     wanted = hole & ~plain_screen(guide)
     if lines is not None:
         count, strokes, sizes, _ = cv2.connectedComponentsWithStats((lines & ~hole).astype("uint8"))
-    for _, print_, bare in sorted(ready, key=lambda r: r[0]):
+    ready.sort(key=lambda r: r[0])
+    if last is not None:
+        ready.append((np.inf, last[0], print_quilt.bare_art(last[0], guide, letters) & last[1]))
+    for _, print_, bare in ready:
         # Crumbs of print between other fill would break up thin lines.
         part = wanted & bare & ~filled
         solid = cv2.morphologyEx(part.astype("uint8"), cv2.MORPH_OPEN, np.ones((9, 9), "uint8"))
@@ -292,7 +296,7 @@ def fill(source, guide, image, hole, letters, donors, worst=26.0, least=60, line
         old &= cv2.dilate(filled.astype("uint8"), np.ones((25, 25), "uint8")) > 0
         soft = lambda a: cv2.GaussianBlur(a.astype("f"), (0, 0), 1.2)
         off = lambda a: cv2.blur(np.abs(soft(a) - soft(guide)), (5, 5))
-        for _, print_, bare in sorted(ready, key=lambda r: r[0]):
+        for _, print_, bare in ready:
             # Bare art keeps away from every small difference. Here it only has to be no worse.
             valid = cv2.morphologyEx(bare.astype("uint8"), cv2.MORPH_CLOSE, np.ones((21, 21), "uint8")) > 0
             part = old & valid & ~filled & (off(print_) <= off(out) + 2)

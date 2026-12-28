@@ -20,6 +20,7 @@ import numpy as np
 
 import block_type
 import closing
+import english_print
 import final_check as check
 import letter_check
 import mending
@@ -235,8 +236,9 @@ def judged(job):
     if ref is None or agreement < 0.8:
         return whole("not aligned", f"{agreement:.2f}"), None
     printed_source = source
+    enlarged = english_print.laid([p for p, _ in pages], warp, ours.shape)
     if (area := cv2.imread(str(job["mended"]), 0) if Path(job.get("mended") or "-").is_file() else None) is not None:
-        base, source = (mending.expected(i, ref.astype("uint8"), area > 0) for i in (base, source))
+        base, source = (mending.expected(i, ref.astype("uint8") if enlarged is None else enlarged, area > 0) for i in (base, source))
     height, width = ours.shape
     seen = cv2.warpAffine(np.full(guide.shape, 255, "uint8"), warp, (width, height),
                           flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
@@ -324,7 +326,7 @@ def judged(job):
         found = [f for f in found if not printed(f, ours, prints)]
     # A repair copies from English, which shows its closing strip there, with a frame wider than its words.
     usable = seen & ~retype.closing_corner(ours.shape, rows)
-    return [dict(f, page=k + 1) for f in found], (ours, printed_source, ref.astype("uint8"), usable, records)
+    return [dict(f, page=k + 1) for f in found], (ours, printed_source, ref.astype("uint8"), usable, records, enlarged)
 
 
 def helps(before, after):
@@ -340,7 +342,7 @@ def mend_page(job):
     found, parts = judged(job)
     if parts is None:
         return None
-    ours, source, ref, seen, records = parts
+    ours, source, ref, seen, records, enlarged = parts
     target, place = Path(job["files"]["ours"]), Path(job["mended"])
     place.parent.mkdir(exist_ok=True)
     trial, where = (place.with_name(f"{place.stem}-{n}.png") for n in ("trial", "area"))
@@ -348,7 +350,7 @@ def mend_page(job):
     try:
         for reach in (40, 120):
             if (made := mending.mended(ours, source, ref, seen, [f for f in found if check.blocking(f)],
-                                       records, reach)) is None:
+                                       records, reach, enlarged)) is None:
                 break
             cv2.imwrite(str(trial), made[0])
             cv2.imwrite(str(where), made[1].astype("uint8") * 255)
@@ -380,6 +382,7 @@ def judge(english, source, base, finished, workers=3, donors=(), mend=True):
     used = [k for k, p in enumerate(report) if check.judgeable(p)]
     if not used or len(pages(finished)) != len(report) or sorted(typeset) != list(range(1, len(report) + 1)):
         raise ValueError("finished pages do not match the first pass")
+    english_print.prepare(english)
     reads = [transplant.EnglishWords(english), transplant.EnglishWords(ours, scale=1)]
     foreign, script = transplant.foreign_words(source)
     # What is left of the foreign text has to be noticed on our page, whatever its letters are.
