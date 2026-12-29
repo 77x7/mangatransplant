@@ -97,8 +97,15 @@ def spots(old, new, ref, source, seen, kept=(), covered=None):
         # The worst point of each, compared with the other one there.
         gap = cv2.blur((costs[0] - costs[1])[max(0, y - 9) : y + h + 9, max(0, x - 9) : x + w + 9], (15, 15))
         worst = float(gap.max()), float(-gap.min())
-        blur = [-float(edge[place][judged].mean()) / 255 for edge in hard]
         paper = float((np.where(seen, ref, source)[place][inside] > 235).mean()) > 0.55
+        blur = [-float(edge[place][judged].mean()) / 255 for edge in hard]
+        # Bolder strokes have more hard edge as well. That makes them bolder and not sharper.
+        # A smear also changes the ink, but there the softer one has more.
+        ink = [float(image[place][judged].mean()) / 255 for image in (old, new)]
+        thin = max(1e-3, min(*ink, 1 - max(ink)))
+        hardest = blur.index(min(blur))
+        if paper and (ink[1 - hardest] - ink[hardest]) / thin >= abs(blur[0] - blur[1]) / max(1e-3, -max(blur)):
+            blur = [min(blur)] * 2
         found.append(((x, y, x + w, y + h), inside, *(float(c[place][judged].sum()) / 255 for c in costs), paper, worst, blur))
     return found
 

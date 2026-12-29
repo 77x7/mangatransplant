@@ -1797,6 +1797,11 @@ def recover(engine, ref, image, lines, records, allowed, owned, *, groups=None, 
                 break
 
 
+def ink_ratio(guide, cover):
+    """How much ink the scan has where a line stands, compared with the line as drawn. cover runs from 0 to 1."""
+    return float(((255 - guide.astype("f")) * qa.grow(cover > 0.3, 2)).sum() / max(1, (255 * cover).sum()))
+
+
 def even_weight(engine, ref, image, lines, records, allowed, owned):
     """Set a line in the weight of the lines around it when the print agrees.
 
@@ -1833,9 +1838,16 @@ def even_weight(engine, ref, image, lines, records, allowed, owned):
             if not words:
                 break
             cover = np.max([w[4] for w in words], axis=0)
-            dark = ((255 - guide.astype("f")) * qa.grow(cover > 0.3, 2)).sum() / max(1, (255 * cover).sum())
-            trials.append((min(w[3] for w in words), abs(float(dark) - 1), cover, words))
-        if len(trials) < 2 or trials[1][0] < max(0.95, trials[0][0] - 0.002) or trials[1][1] > trials[0][1]:
+            trials.append((min(w[3] for w in words), ink_ratio(guide, cover), cover, words))
+        if len(trials) < 2 or trials[1][0] < max(0.95, trials[0][0] - 0.002):
+            continue
+        # The scan darkens all lines of a balloon alike. The right weight is as dark as those around it.
+        beside = []
+        for r in near:
+            a, b, c, d = r["box"]
+            beside.append(ink_ratio(ref[b:d, a:c], (255 - image[b:d, a:c].astype("f")) / 255 * owned[b:d, a:c]))
+        level = float(np.median(beside))
+        if abs(trials[1][1] - level) > abs(trials[0][1] - level):
             continue
         if "Bold" in face and trials[1][0] < trials[0][0] + 0.01:
             continue  # A single bold line is emphasis, unless the print clearly says otherwise.
