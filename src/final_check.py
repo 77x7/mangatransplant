@@ -113,6 +113,25 @@ def closing_rest(ours, source, lines):
     return spots(new, 255 - ours.astype("f"), 60, "left in plate")
 
 
+def words_left(ours, source, rows, english, guide=None):
+    """What is left of foreign closing words on plain ground, where nothing at all should be seen.
+
+    rows are those read on the foreign page, english the boxes of the English dialogue.
+    """
+    gap = cv2.absdiff(closing.on_even_ground(ours, source, rows, english, guide), ours)
+    return spots(gap > 90, gap.astype("f"), 25, "foreign rest")
+
+
+def erased_lines(ours, ref, source, seen):
+    """Drawn strokes which both editions show and our page has lost."""
+    inked = cv2.erode(ref, np.ones((3, 3), "uint8")) < 150
+    gone = (source < 110) & inked & (ref < 190) & (cv2.erode(ours, np.ones((3, 3), "uint8")) > 190) & seen
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(gone.astype("uint8"))
+    long = (np.maximum(stats[:, 2], stats[:, 3]) >= 12) & (stats[:, 4] >= 20)
+    long[0] = False
+    return spots(long[labels], 255.0 - source, 20, "erased line")
+
+
 def detail(a, sigma=9):
     a = a.astype("f")
     return np.sqrt(cv2.GaussianBlur((a - cv2.GaussianBlur(a, (0, 0), 2)) ** 2, (0, 0), sigma))
@@ -282,7 +301,7 @@ WITHHELD = "held hybrid"  # The first pass's reason for a page which it did not 
 BAD_PAGE = 20  # From this score on a reader notices, so page_gate mends the page.
 UNUSABLE = 50  # From here on the softer English page is the better one. Between sharp pages it stands out itself.
 INK = ("lost ink", "cut line", "extra ink", "left in plate", "closing drawing", "worse than before", "smudged", "wiped tone",
-       "flat grey")
+       "flat grey", "foreign rest", "erased line")
 
 
 def damage(finding):

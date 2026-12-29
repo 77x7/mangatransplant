@@ -18,11 +18,13 @@ import cv2
 import numpy as np
 
 import retype
+import screen_run
 import transplant
 import visual_qa as qa
 
 APART = 48  # Greys which differ by less look the same,
 FAINT = 20  # unless many together make a line soft.
+LINE = 12  # Pixels. A difference this long is seen, however thin it is.
 REACH = 31  # Differences this close to each other are one spot, so that no word is made of both versions.
 SOFTER = (1.6, 2.0, 2.4)
 SOFTNESS = 0.25
@@ -48,6 +50,28 @@ def edges(image):
     return cv2.blur(np.abs(image.astype("f") - soft(image, 1)), (9, 9))
 
 
+def as_printed(want, ref, source, free):
+    """The scan with its greys as light as the print has them around each place. Editions differ in that by a good deal."""
+    tones = retype.print_tones(np.clip(ref, 0, 255).astype("uint8"), source, free)
+    aim = np.interp(soft(ref, 2.5), np.arange(256), tones)
+    offset, _ = screen_run.own_tone(source, aim, np.zeros(source.shape, bool))
+    # Only screens. Black and paper are the same in all of them, and so is everything at an edge.
+    grey = (aim > 30) & (aim < 235) & screen_run.even(ref)
+    level = np.clip(soft(ref, 2.5), 0, 255)
+    seen = np.histogram(level[free], 256, (0, 256))[0]
+    known = np.convolve(seen, np.ones(13), "same") > 400  # Of other greys the page tells nothing.
+    grey &= known[level.astype("uint8")]
+    change = np.where(grey, np.clip(aim - soft(ref, 2.5) + offset, -45, 45), 0)
+    return want + soft(change, 2)
+
+
+def usual(value, free):
+    """What a measure of the print is around each place, from where it shows the same art as English."""
+    weight = free.astype("f")
+    share = cv2.blur(weight, (121, 121))
+    return np.where(share > 0.05, cv2.blur(value * weight, (121, 121)) / (share + 1e-4), np.nan)
+
+
 def spots(old, new, ref, source, seen, kept=(), covered=None):
     """[(box, mask, cost of old, cost of new, whether it is on plain paper, their worst points, how soft they are,
     which one (1 or 2) alone fits the scan, or False)] of every place where the two versions differ.
@@ -58,6 +82,12 @@ def spots(old, new, ref, source, seen, kept=(), covered=None):
     """
     judge = seen if covered is None else seen | ~covered
     apart = cv2.morphologyEx((cv2.absdiff(old, new) > APART).astype("uint8"), cv2.MORPH_OPEN, np.ones((2, 2), "uint8"))
+    # A line one pixel wide is still a line. Dots which moved differ in short pieces only.
+    count, parts, sizes, _ = cv2.connectedComponentsWithStats((cv2.absdiff(old, new) > 110).astype("uint8"))
+    fine = (np.maximum(sizes[:, 2], sizes[:, 3]) >= LINE) & (sizes[:, 4] >= LINE)
+    fine[0] = False
+    fine = fine[parts]
+    apart |= fine.astype("uint8")
     # The same letters, soft in one and sharp in the other, differ only a little and only along their edges.
     grey = [greys(image) for image in (old, new)]
     softer = (cv2.absdiff(old, new) > FAINT) & (np.abs(grey[0] - grey[1]) > 0.12)
@@ -67,6 +97,7 @@ def spots(old, new, ref, source, seen, kept=(), covered=None):
         return []
     want, print_ = soft(ref, 1.6), soft(source, 1.6)
     free = np.abs(soft(source, 3) - soft(ref, 3)) < 22
+    want = as_printed(want, ref, source, free & judge)
     for x, y, u, v in kept:
         place = np.s_[max(0, y - 12) : v + 12, max(0, x - 12) : u + 12]
         free[place], want[place] = True, print_[place]
@@ -84,9 +115,14 @@ def spots(old, new, ref, source, seen, kept=(), covered=None):
     # price. Where they do not, the scan decides, because shaded lettering is grey and right.
     same = np.abs(soft(old, 2.5) - soft(new, 2.5)) < 24
     hard = [edges(image) for image in (old, new)]
-    softness = [np.maximum(0, other - own) * same * SOFTNESS for own, other in (hard, hard[::-1])]
+    # In a screen, sharper than the print around is no better, and as grey as that is no smear.
+    crisp = usual(edges(source), free & judge)
+    dotted = usual((greys(source) > 0.15).astype("f"), free & judge) > 0.6
+    crisp = np.where(dotted, crisp, 255)
+    softness = [np.maximum(0, np.minimum(other, np.maximum(crisp, own)) - own) * same * SOFTNESS for own, other in (hard, hard[::-1])]
+    smear = np.fmax(0.42, usual(greys(source), free & judge) + 0.12)
     fits = [[np.maximum(0, np.maximum(look - most, least - look) - 8) * np.where(free, 0.5, 1) for look in image] for image in looks]
-    trials = [[fit + np.abs(image[0] - print_) * print_counts * 0.6 + np.maximum(0, mid - 0.42) * 90 * same + price for fit in own]
+    trials = [[fit + np.abs(image[0] - print_) * print_counts * 0.6 + np.maximum(0, mid - smear) * 90 * same + price for fit in own]
               for own, image, mid, price in zip(fits, looks, grey, softness)]
     found = []
     for k in range(1, n):
@@ -95,7 +131,7 @@ def spots(old, new, ref, source, seen, kept=(), covered=None):
         inside = labels[place] == k
         judged = inside & judge[place] & near[place]
         # Under foreign words beyond the English scan nobody can tell.
-        if apart[place][inside].sum() < 40 or judged.sum() < 0.7 * (inside & near[place]).sum():
+        if apart[place][inside].sum() < 40 and not fine[place][inside].any() or judged.sum() < 0.7 * (inside & near[place]).sum():
             continue
         costs = [min(t, key=lambda c: float(c[place][judged].sum())) for t in trials]
         # What fits the scan far better is right, however grey or soft it is. A smear and sharp print both fit.

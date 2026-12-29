@@ -28,6 +28,7 @@ import native
 from page_workers import Ahead, share_pages, tidy, turns
 import other_editions
 import second_reader
+import screen_run
 import transplant
 import visual_qa as qa
 
@@ -375,11 +376,24 @@ def print_tones(guide, source, bare):
     return np.interp(np.arange(256), steps[known], np.maximum.accumulate(found[known]))
 
 
+def dark_print(enlarged, source, guide, bare):
+    """Nearly black art of the enlarged scan with the shares of black, grey and white which the print has there."""
+    soft = lambda image, sigma: cv2.GaussianBlur(image.astype("f"), (0, 0), sigma)
+    if bare.sum() < 20000:
+        return enlarged
+    fine = soft(enlarged, 0.6)
+    ranks = np.linspace(0, int(bare.sum()) - 1, 512).astype(int)
+    own, at = np.unique(np.round(np.sort(fine[bare])[ranks], 2), return_index=True)
+    out = np.interp(fine, own, np.sort(source[bare].astype("f"))[ranks][at])
+    # The scan tells how bright each place is.
+    return np.clip(out * np.clip((soft(guide, 8) + 4) / (soft(out, 8) + 4), 0.5, 1.3), 0, 255)
+
+
 def like_print(enlarged, source, bare, guide=None):
     """The enlarged scan with dots as soft and greys as dark as those of the print, both learnt where they show the same.
 
     The model draws hard dots and follows the tone of the scan. Beside a softer edition they would be a patch.
-    guide is the scan. Where it is nearly black, the sharp strokes of the model stay.
+    guide is the scan. Where it is nearly black, fine strokes matter more than dots.
     """
     def spread(image):
         a = image.astype("f")
@@ -399,9 +413,9 @@ def like_print(enlarged, source, bare, guide=None):
     looks = [255 - (ink if not sigma else soft(ink, sigma)) for sigma in (0, 0.5, 0.65, 0.8, 0.95, 1.1)]
     best = min(looks, key=lambda image: abs(harder(image) - 1))
     if guide is not None:
-        # Fine white strokes on black are a drawing. Softened they would only smudge.
+        # Fine light strokes on black are a drawing. Blurred like dots they would smudge, and hard they glitter.
         even = np.clip((soft(guide, 20) - 55) / 30, 0, 1)
-        best = best * even + enlarged * (1 - even)
+        best = best * even + dark_print(enlarged, source, guide, bare & (even < 0.5)) * (1 - even)
     return best.clip(0, 255).astype("uint8")
 
 
@@ -427,6 +441,14 @@ def clean_outlines(page, ref, source, lines, covered, keep=None):
     print_ = np.abs(page.astype("f") - source) < 24
     if keep is not None:
         fixed |= keep
+    # A sharp line is darker than its soft copy in the scan, but no crumb: the scan shows a line there as well.
+    line = (cv2.morphologyEx(ref, cv2.MORPH_BLACKHAT, np.ones((11, 11), "uint8")) > 55) & ~letter
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(line.astype("uint8"))
+    # The ground between two outlines looks like one too, but a drawn line goes on away from the letters.
+    away = np.bincount(labels[~qa.grow(letter, 9)], minlength=n)
+    drawn = (np.maximum(stats[:, 2], stats[:, 3]) >= 16) & (away >= 8)
+    drawn[0] = False
+    fixed |= qa.grow(drawn[labels], 2) & (page < 235)
     paper = float(np.percentile(ref[qa.grow(letter, 5) & ~letter], 70))
     wide = soft(ref, 2.5)
     ground = (~qa.grow(letter, 6) & (wide > 60) & (wide < paper - 5)).astype("f")
@@ -455,6 +477,65 @@ def clean_outlines(page, ref, source, lines, covered, keep=None):
     return out
 
 
+def rims(hole, ref, letters):
+    """The last pixels of the white rim around removed letters, where it stood on an even screen.
+
+    They differ too little from a light screen to be found, but in a row they draw the letter again.
+    """
+    tone = cv2.GaussianBlur(ref.astype("f"), (0, 0), 3)
+    solid = cv2.morphologyEx(hole.astype("uint8"), cv2.MORPH_OPEN, np.ones((7, 7), "uint8")) > 0
+    drawn = qa.grow(np.abs(cv2.GaussianBlur(ref.astype("f"), (0, 0), 1) - tone) > 22, 1)
+    return qa.grow(solid, 3) & ~hole & ~letters & ~drawn & (tone > 60) & (tone < 252)
+
+
+def undotted(source, ref, letters):
+    """Paper of a white rim around foreign letters on a light screen, which differs too little from the scan to be told by tone.
+
+    Around it the same screen has dots everywhere, so a patch without any was put there.
+    """
+    five = np.ones((5, 5), "uint8")
+    low, high = cv2.erode(source, five), cv2.dilate(source, five)
+    blank = (low > 232) & (high.astype("int16") - low < 14)
+    tone = cv2.GaussianBlur(ref.astype("f"), (0, 0), 3)
+    screen = (tone > 150) & (tone < 252)
+    ink = cv2.dilate((source < 60).astype("uint8"), np.ones((41, 41), "uint8")) > 0  # Words are near, or it is just paper.
+    clean = (screen & ~letters & ~ink).astype("f")
+    share = cv2.blur(clean, (161, 161))
+    usual = cv2.blur(blank * clean, (161, 161)) / (share + 1e-4)
+    return qa.grow(blank & screen & ink & (share > 0.05) & (usual < 0.02), 2) & ~letters
+
+
+def better_drawn(page, original, ref, near):
+    """Repairs beside removed text which show a drawing of the English page that the first pass has only in pieces."""
+    soft = lambda image, sigma: cv2.GaussianBlur(image.astype("f"), (0, 0), sigma)
+    off = lambda image: cv2.blur(np.maximum(0, np.abs(soft(image, 1.6) - soft(ref, 1.6)) - 14), (9, 9))
+    better = (off(page) < 0.4 * off(original)) & (off(original) > 12) & (cv2.absdiff(page, original) > 40)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(better.astype("uint8"), np.ones((9, 9), "uint8")))
+    touches = np.bincount(labels[near], minlength=count) > 0
+    touches[0] = False
+    seeds = (touches & (stats[:, 4] > 150))[labels]
+    # What belongs to the same repair comes along, or half a stroke would be left of it.
+    along = (cv2.absdiff(page, original) > 16) & qa.grow(seeds, 24) & (off(page) <= off(original) + 3)
+    return cv2.morphologyEx((seeds | along).astype("uint8"), cv2.MORPH_CLOSE, np.ones((9, 9), "uint8")) > 0
+
+
+def with_glow(big, ref, logos):
+    """The enlarged scan with title logos as smooth as in the scan. The model draws a soft glow as several edges."""
+    out = big.astype("f")
+    scan = 0.5 * sharpened_scan(ref).astype("f") + 0.5 * ref  # Sharpened alone it would lose the glow.
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((ref > 110).astype("uint8"))
+    for x, y, u, v in logos:
+        m = round(0.1 * (v - y))
+        box = np.s_[max(0, y - m) : v + m, max(0, x - m) : u + m]
+        # The outline of a logo hangs together, and the art around it does not.
+        parts = [k for k in np.unique(labels[box]) if k and stats[k][4] > 0.15 * (v - y) ** 2 and stats[k][3] > 0.4 * (v - y)]
+        logo = np.isin(labels, parts).astype("uint8")
+        logo = cv2.morphologyEx(logo, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (41, 41)))
+        share = cv2.GaussianBlur(qa.grow(logo > 0, 5).astype("f"), (0, 0), 2)
+        out = out * (1 - share) + scan * share
+    return np.clip(out, 0, 255).astype("uint8")
+
+
 def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarged=None):
     """Replace the fill under removed foreign lettering by print of the same page.
 
@@ -468,6 +549,7 @@ def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarge
         return page, dict(art="no source page")
     source = sources[max(pairs)[1]]
     # The series logo is a drawing. It is never typeset, so it must not be kept as lettering.
+    logos = [r[1] for r in lines if is_logo(r, series)]
     lines = [r for r in lines if not is_logo(r, series)]
     letters = without_specks(print_mosaic.lettering_zone(ref, lines), ref, lines)
     letters &= ~spoiled(page, ref)
@@ -476,11 +558,13 @@ def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarge
     bare = print_quilt.bare_art(source, ref, letters) & ~blank
     # Print which shows what English shows is better than any repair of it. The old fill
     # around foreign lettering often covered a little of it.
-    intact = untouched(source, ref, page, bare, letters) & seen & ~blank
+    bald = undotted(source, ref, letters) & seen
+    intact = untouched(source, ref, page, bare, letters) & seen & ~blank & ~bald
     intact |= shifted_edges(source, ref, np.where(intact, source, page), letters)
     page = np.where(intact, source, page)
     hole |= empty_tone(page, ref) & seen & ~letters
     hole, drawn = split_slivers(page, ref, hole & ~intact, drawn & ~intact)
+    hole |= (rims(hole | drawn, ref, letters) & seen) | bald & ~drawn
     cleared = print_quilt.clear_plain(source, ref, page, letters)
     page = clear_margin(source, np.where(seen, cleared, page), seen, ref)
     if not (hole | drawn).any():
@@ -491,12 +575,21 @@ def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarge
     own &= hole | drawn
     hole, drawn = hole & ~own, drawn & ~own
     if enlarged is not None:
-        enlarged = like_print(enlarged[0], source, bare & enlarged[1], ref), enlarged[1]
+        big = like_print(enlarged[0], source, bare & enlarged[1], ref)
+        if big is not enlarged[0]:
+            big = with_glow(big, ref, logos)
+        tones = print_tones(ref, source, bare & enlarged[1])
+        enlarged = screen_run.toned(big, source, ref, letters, tones), enlarged[1]
     if donors is not None or enlarged is not None:
         # What another edition shows needs no rebuilding. Even drawn lines come from print.
         page, given = other_editions.fill(
             source, ref, page, hole, letters, donors(source, max(pairs)[1]) if donors else (), lines=drawn,
             last=enlarged)
+        if enlarged is not None:
+            # Dots in step with those around are better than any the model draws.
+            drawn_big = given & (page == enlarged[0]) & (page != source)
+            page, _ = screen_run.fill(source, plain, page, cv2.morphologyEx(
+                drawn_big.astype("uint8"), cv2.MORPH_CLOSE, np.ones((5, 5), "uint8")) > 0, letters, tones)
         hole, drawn = hole & ~given, drawn & ~given
         if not (hole | drawn | own).any():
             return page, dict(rebuilt=size, donated=1.0, real_print=1.0, lent=given)
@@ -505,6 +598,9 @@ def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarge
         enlarged[0], enlarged[1] & ~own))
     # Without print the bare tone of the scan would show, a flat patch in a screen of dots. The page can
     # have its dots there already, and even the line.
+    if enlarged is not None:
+        out, run = screen_run.fill(source, plain, out.astype("uint8"), (hole | drawn) & ~real, letters, tones)
+        real = real | run
     bare_tone = own & ~real
     out = np.where(bare_tone & shows(page, plain), page, out)
     out = np.where(own, np.rint(out * (1 - ink)), out)
@@ -1711,8 +1807,10 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             i = own
             # Only what stood under foreign text needs repair, and only where that is an improvement.
             page = keeping(lent, page, without_residue(page, ref, original))
-            page = np.where(removed_text(original, sources[i], found[i]), page, original)
-            page = without_harm(page, original, ref, lent)
+            near = removed_text(original, sources[i], found[i])
+            better = better_drawn(page, original, ref, near)
+            page = np.where(near | better, page, original)
+            page = np.where(better, page, without_harm(page, original, ref, lent))
             page = mended_marks(page, ref, sources[i], (original, sources[i]), seen,
                                 [r[1] for r in lines if final_check.words(r[0])])
             shown = closing.under_caption(sources[i], found[i], donors(sources[i], i), transplant.SRC_END) if donors else None
@@ -1733,6 +1831,18 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             page = without_loose(page, original, settled_corner)
             if shown:
                 page, settled_corner = np.where(shown[1], shown[0], page), settled_corner | shown[1]
+            else:
+                strip = closing.plate_lines(page.shape, lines)
+                if strip or any(transplant.SRC_END.search(r["text"]) for r in found[i]):
+                    bare = closing.on_even_ground(page, sources[i], found[i], [r[1] for k, r in enumerate(lines) if k not in strip],
+                                                  closing.without_strip_of(ref, lines))
+                    behind = closing.without_strip_of(ref, lines) != np.clip(ref, 0, 255).astype("uint8")
+                    bare = closing.without_traces(bare, sources[i], ref, behind)
+                    # Where each edition has its closing words no one shows the drawing, but its lines go on.
+                    unseen = qa.grow(cv2.absdiff(bare, sources[i]) > 60, 12) & (settled_corner | behind)
+                    bare = closing.joined_lines(bare, unseen)
+                    settled_corner = settled_corner | (bare != page)
+                    page = bare
             corner = page.copy()
             if report.get("plate"):
                 gone = closing.plate_lines(page.shape, lines)

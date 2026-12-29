@@ -157,6 +157,148 @@ def with_rim(letters, ink):
     return away <= next((k for k in range(2, 20) if share[k] < 0.3), 2) + 1
 
 
+def without_traces(page, source, ref, hidden):
+    """page without the dim outlines of removed lettering in what the scan shows as plain black.
+
+    hidden marks its closing strip, behind which only our own page around a trace can tell.
+    """
+    black = cv2.dilate(np.clip(ref, 0, 255).astype("uint8"), np.ones((5, 5), "uint8")) < 16
+    ours = qa.grow(cv2.absdiff(page, source) > 60, 4)
+    dim = hidden & (cv2.GaussianBlur(page.astype("f"), (0, 0), 8) < 14) & (page < 40)
+    return np.where(ours & (black & (page < 80) | dim), 0, page).astype("uint8")
+
+
+def strokes(light, ink):
+    """The straight thin strokes of a mask: (upper end, lower end, direction, width) of each.
+
+    ink runs from 0 to 1. Its sum tells the width, which the mask of a line two pixels wide does not.
+    """
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(light.astype("uint8"))
+    found = []
+    for k in range(1, n):
+        x, y, w, h, size = (int(c) for c in stats[k])
+        long = float(np.hypot(w, h))
+        if long < 24 or size > 7 * long:
+            continue
+        ys, xs = np.nonzero(labels[y : y + h, x : x + w] == k)
+        points = np.stack([xs + x, ys + y], 1).astype("f")
+        dx, dy, cx, cy = cv2.fitLine(points, cv2.DIST_L2, 0, 0.01, 0.01).ravel()
+        if dy < 0 or dy == 0 and dx < 0:
+            dx, dy = -dx, -dy
+        along = (points - (cx, cy)) @ (dx, dy)
+        off = np.abs((points - (cx, cy)) @ (-dy, dx))
+        if np.percentile(off, 95) > 3.5:
+            continue
+        way = np.array([dx, dy])
+        found.append((np.array([cx, cy]) + along.min() * way, np.array([cx, cy]) + along.max() * way, way,
+                      float(ink[y : y + h, x : x + w][cv2.dilate((labels[y : y + h, x : x + w] == k).astype("uint8"), np.ones((3, 3), "uint8")) > 0].sum()) / long))
+    return found
+
+
+def joined_lines(page, area, reach=90):
+    """page with the straight lines which break off in the area drawn through to where they go on.
+
+    Neither edition shows them where each has its closing words, but both ends lie on one line.
+    """
+    out = page.copy()
+    ys, xs = np.nonzero(area)
+    if not len(xs):
+        return out
+    box = np.s_[max(0, ys.min() - 160) : ys.max() + 160, max(0, xs.min() - 160) : xs.max() + 160]
+    here, inside = page[box], area[box]
+    ground = cv2.GaussianBlur(here.astype("f"), (0, 0), 6)
+    for ink, even in (((here > 90), ground < 75), ((here < 165), ground > 180)):
+        own = strokes(ink & even, here / 255.0 if ink[even].size and ground[even].mean() < 128 else 1 - here / 255.0)
+        for a in own:
+            best = None
+            for b in own:
+                gap = b[0] - a[1]
+                length = float(np.hypot(*gap))
+                if b is a or not 3 < length < reach or gap @ a[2] < 0.97 * length:
+                    continue
+                side = lambda p, q, way: abs(float((p - q) @ np.array([-way[1], way[0]])))
+                if a[2] @ b[2] > 0.9985 and side(b[0], a[1], a[2]) < 2.2 and side(a[1], b[0], b[2]) < 2.2:
+                    best = min(best or (1e9,), (length, tuple(a[1]), tuple(b[0]), a[3], b[3]))
+            if best is None:
+                continue
+            _, p, q, thick, thin = best
+            p, q = np.array(p) - 2 * a[2], np.array(q) + 2 * a[2]
+            side = np.array([-a[2][1], a[2][0]])
+            corners = np.array([p - side * thick / 2, p + side * thick / 2, q + side * thin / 2, q - side * thin / 2]) + 0.5
+            big = np.zeros((8 * here.shape[0], 8 * here.shape[1]), "uint8")
+            cv2.fillConvexPoly(big, np.round(8 * corners).astype("int32"), 255)
+            line = cv2.resize(big, here.shape[::-1], interpolation=cv2.INTER_AREA)
+            if not (line > 128).any():
+                continue
+            if inside[line > 128].mean() < 0.8 or ink[(line > 128)].mean() > 0.5:
+                continue
+            blank = np.abs(here.astype("f") - (0 if ground[line > 128].mean() < 128 else 255)) < 40
+            if blank[line > 128].mean() < 0.6:
+                continue  # Something else is drawn there.
+            share = line / 255.0
+            tone = 255 if ground[line > 128].mean() < 128 else 0
+            drawn = np.rint(out[box] * (1 - share) + tone * share).astype("uint8")
+            out[box] = np.maximum(out[box], drawn) if tone else np.minimum(out[box], drawn)
+    return out
+
+
+def without_strip_of(ref, lines):
+    """The English scan with paper where its black closing strip lies. Around that it still shows the drawing."""
+    out = np.clip(ref, 0, 255).astype("uint8").copy()
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((out < 80).astype("uint8"))
+    for i in plate_lines(ref.shape, lines):
+        x, y, u, v = (max(0, int(c)) for c in lines[i][1])
+        inside = np.bincount(labels[y:v, x:u].ravel(), minlength=n)
+        inside[0] = 0
+        if not inside.any():
+            continue
+        strip = (labels == inside.argmax()).astype("uint8")
+        outlines, _ = cv2.findContours(strip, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(strip, outlines, -1, 1, -1)
+        # A drawn line can touch the strip. It is thin, and the strip is not.
+        strip = cv2.morphologyEx(strip, cv2.MORPH_OPEN, np.ones((21, 21), "uint8"))
+        out[qa.grow(strip > 0, 7)] = 255
+    return out
+
+
+def on_even_ground(page, source, rows, others=(), guide=None):
+    """page without anything left of foreign closing words which stand on plain paper.
+
+    There is no drawing under them, so no repair can be right but the paper itself. Black can be a plate of
+    their own, which hides a drawing. others are boxes of English dialogue. A row they touch is no closing word.
+    guide is the English scan, white where its closing strip lies. What it draws there is not wiped.
+    """
+    own = [r for r in rows if r["y"] > 0.85 * len(source) and not any(
+        min(u, r["x"] + r["w"]) > max(x, r["x"]) and min(v, r["y"] + r["h"]) > max(y, r["y"]) for x, y, u, v in others)]
+    words = lettering(source, own, np.ones(source.shape, bool))
+    for r in own:  # Letters which touch the edge of their box belong to them as well.
+        x, y, u, v = (max(0, round(k)) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+        n, labels, stats, _ = cv2.connectedComponentsWithStats((source[y:v, x:u] < 128).astype("uint8"))
+        words[y:v, x:u] |= np.isin(labels, [k for k in range(1, n) if stats[k][2] < 1.6 * r["h"] and stats[k][4] > 12])
+    out, covered = page.copy(), qa.grow(words, 4)
+    ys, xs = np.nonzero(covered)
+    if not len(xs):
+        return out
+    # Joined letters can begin on paper and end on a drawing, so the ground is judged piece by piece.
+    for top in range(int(ys.min()), int(ys.max()) + 1, 16):
+        for left in range(int(xs.min()), int(xs.max()) + 1, 16):
+            cell = np.s_[top : top + 16, left : left + 16]
+            if not covered[cell].any():
+                continue
+            for reach in (22, 32, 44):  # In the middle of a large word the ground is further away.
+                around = np.s_[max(0, top - reach) : top + 16 + reach, max(0, left - reach // 2 - 11) : left + 27 + reach // 2]
+                ring = source[around][~covered[around]]
+                if ring.size >= 150:
+                    break
+            else:
+                continue
+            ground = float(np.median(ring))
+            if ground > 235 and (np.abs(ring - ground) < 30).mean() > 0.985 and (
+                    guide is None or (guide[cell] < 170).mean() < 0.02):
+                out[cell][covered[cell]] = round(ground)
+    return out
+
+
 def without_effect(page, source, near):
     """page with even paper or black where only the rest of a foreign effect stood."""
     out = page.copy()

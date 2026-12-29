@@ -220,6 +220,18 @@ def judge_page(job):
     return judged(job)[0]
 
 
+def sharp_words(soft, hard, ref, boxes):
+    """The enlarged scan made like the print, but with its English words as sharp as the model draws them."""
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((ref < 140).astype("uint8"))
+    inside = np.zeros(ref.shape, bool)
+    for x, y, u, v in boxes:
+        inside[max(0, y - 3) : v + 3, max(0, x - 3) : u + 3] = True
+    glyph = (np.bincount(labels[inside], minlength=n) > 0.7 * stats[:, 4]) & (stats[:, 4] > 12)
+    glyph[0] = False
+    share = cv2.GaussianBlur(qa.grow(glyph[labels], 3).astype("f"), (0, 0), 1)
+    return np.rint(soft * (1 - share) + hard * share).astype("uint8")
+
+
 def judged(job):
     """The findings of one page, and the images and lines needed to mend it."""
     k, files = job["page"], job["files"]
@@ -237,8 +249,12 @@ def judged(job):
         return whole("not aligned", f"{agreement:.2f}"), None
     printed_source = source
     enlarged = english_print.laid([p for p, _ in pages], warp, ours.shape)
-    if (area := cv2.imread(str(job["mended"]), 0) if Path(job.get("mended") or "-").is_file() else None) is not None:
-        base, source = (mending.expected(i, ref.astype("uint8") if enlarged is None else enlarged, area > 0) for i in (base, source))
+    if enlarged is not None:
+        # As hard as the model draws it, a mended spot would stand out more than most faults.
+        tone = [cv2.GaussianBlur(i.astype("f"), (0, 0), 3) for i in (source, ref)]
+        shared = (np.abs(tone[0] - tone[1]) < 22) & (cv2.warpAffine(np.full(guide.shape, 255, "uint8"), warp, ours.shape[::-1],
+                                                                    flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0)
+        hard, enlarged = enlarged, retype.like_print(enlarged, source, shared, np.clip(ref, 0, 255).astype("uint8"))
     height, width = ours.shape
     seen = cv2.warpAffine(np.full(guide.shape, 255, "uint8"), warp, (width, height),
                           flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
@@ -251,6 +267,10 @@ def judged(job):
             if item := qa.line_box(rect, 1.0, ours.shape):
                 english.append((row["text"], [int(v) for v in item[0]]))
         offset += page.shape[1]
+    if enlarged is not None and enlarged is not hard:
+        enlarged = sharp_words(enlarged, hard, ref, [b for _, b in english])
+    if (area := cv2.imread(str(job["mended"]), 0) if Path(job.get("mended") or "-").is_file() else None) is not None:
+        base, source = (mending.expected(i, ref.astype("uint8") if enlarged is None else enlarged, area > 0) for i in (base, source))
     plate = lambda text, box: transplant.END_PLATE.search(text) and box[1] > 0.85 * height
     for text, (x, y, u, v) in english:
         if plate(text, (x, y, u, v)):
@@ -311,6 +331,17 @@ def judged(job):
         found += check.under_plate(ours, source, job["source_read"], rows)
     if job["retype"].get("closing") == "none":
         found += check.closing_rest(ours, source, rows)
+    strips, leftover, cleared = closing.plate_lines(ours.shape, rows), [], np.zeros(ours.shape, bool)
+    if strips or any(transplant.SRC_END.search(r["text"]) for r in job["source_read"]):
+        told = [r[1] for i, r in enumerate(rows) if i not in strips], closing.without_strip_of(ref, rows)
+        leftover = check.words_left(ours, source, job["source_read"], *told)
+        cleared = qa.grow(cv2.absdiff(closing.on_even_ground(source, source, job["source_read"], *told), source) > 60, 6)
+    # Foreign closing words on plain paper are gone on purpose, and what the first pass left of them as well.
+    def taken_away(f):
+        x, y, u, v = f["box"]
+        lost = (cv2.absdiff(ours, base) > 60)[y:v, x:u]
+        return f["kind"] in check.INK and lost.any() and cleared[y:v, x:u][lost].mean() > 0.8 and (ours[y:v, x:u][lost] > 200).mean() > 0.8
+    found = [f for f in found if not taken_away(f)]
     found = [f for f in found if not closing_plate(f, read, job["source_read"], height)
              and not kept_effect(f, ours, source, job["report"], english, job["known"],
                                     [b for _, b in placed])]
@@ -321,6 +352,8 @@ def judged(job):
         gone = rest != base if count else np.zeros(base.shape, bool)
         found = [f for f in found if not beside_effect(f, effects)
                  and not (f["kind"] in ("lost ink", "cut line") and beside_effect(f, gone, 0.35))]
+    found += leftover + check.erased_lines(ours, ref.astype("uint8"), source, seen & ~retype.near_words(
+        ours.shape, job["source_read"], wide=True) & ~retype.closing_corner(ours.shape, rows))
     if job["donors"] and any(f["kind"] in ("lost ink", "cut line", "smudged") for f in found):
         prints = [(d[0], d[1] > 0) for d in editions()]
         found = [f for f in found if not printed(f, ours, prints)]
