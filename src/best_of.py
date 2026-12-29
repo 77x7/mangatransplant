@@ -21,11 +21,15 @@ import retype
 import transplant
 import visual_qa as qa
 
-APART = 48  # Greys which differ by less look the same.
+APART = 48  # Greys which differ by less look the same,
+FAINT = 20  # unless many together make a line soft.
 REACH = 31  # Differences this close to each other are one spot, so that no word is made of both versions.
+SOFTER = (1.6, 2.0, 2.4)
+SOFTNESS = 0.25
 GAIN, SHARE = 25, 0.15  # Lettering on paper: so much lower must the cost of the earlier version be. The new one wins a tie.
+VISIBLE = 6  # Greys. A worst point below this is none.
 SURE = 0.93  # In a drawing one version must cost less than this share of the other to be the better one.
-CLOSE, CRISP = 0.87, 0.025  # Closer than this, the one with so much less grey is the sharper print and wins.
+CLOSE, EVEN, CRISP = 0.87, 12, 0.004  # Closer than this, as a share or in black pixels, the one with so much harder edges is the sharper print and wins.
 # Between equals the one without a single bad point wins, such as a trace of a letter, and else the earlier one.
 
 
@@ -38,8 +42,13 @@ def greys(image):
     return cv2.blur(((image > 45) & (image < 210)).astype("f"), (9, 9))
 
 
+def edges(image):
+    """How hard the edges around each pixel are. Unlike the greys it does not take small dots for a smear."""
+    return cv2.blur(np.abs(image.astype("f") - soft(image, 1)), (9, 9))
+
+
 def spots(old, new, ref, source, seen, kept=(), covered=None):
-    """[(box, mask, cost of old, cost of new, whether it is on plain paper, their worst points, their greys)] of every place where the two versions differ.
+    """[(box, mask, cost of old, cost of new, whether it is on plain paper, their worst points, how soft they are)] of every place where the two versions differ.
 
     English tells what has to be there, and the foreign print how it is drawn wherever no words cover it.
     kept are boxes in which the foreign effect stays, so that the print is right and English is not.
@@ -47,6 +56,10 @@ def spots(old, new, ref, source, seen, kept=(), covered=None):
     """
     judge = seen if covered is None else seen | ~covered
     apart = cv2.morphologyEx((cv2.absdiff(old, new) > APART).astype("uint8"), cv2.MORPH_OPEN, np.ones((2, 2), "uint8"))
+    # The same letters, soft in one and sharp in the other, differ only a little and only along their edges.
+    grey = [greys(image) for image in (old, new)]
+    softer = (cv2.absdiff(old, new) > FAINT) & (np.abs(grey[0] - grey[1]) > 0.12)
+    apart |= (softer & (cv2.blur(softer.astype("f"), (15, 15)) > 0.12)).astype("uint8")
     n, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(apart, np.ones((REACH, REACH), "uint8")))
     if n < 2:
         return []
@@ -58,11 +71,19 @@ def spots(old, new, ref, source, seen, kept=(), covered=None):
     beyond = judge & ~seen
     free[beyond], want[beyond] = True, print_[beyond]
     near = cv2.dilate(apart, np.ones((9, 9), "uint8")) > 0  # What both show alike says nothing about either.
-    costs, grey = [], [greys(image) for image in (old, new)]
-    for image, mid in zip((old, new), grey):
-        look = soft(image, 1.6)
-        cost = np.maximum(0, np.abs(look - want) - 16) * np.where(free, 0.5, 1)
-        costs.append(cost + np.abs(look - print_) * free * 0.6 + np.maximum(0, mid - 0.42) * 90)
+    # Beside words of another language their edges reach into what else is the same.
+    print_counts = free & (cv2.dilate((~free).astype("uint8"), np.ones((13, 13), "uint8")) == 0)
+    # The scan is soft itself, so sharp print has to be softened as much before it can be compared with it.
+    looks = [[soft(image, sigma) for sigma in SOFTER] for image in (old, new)]
+    # Nobody sees that a letter stands a pixel beside its place, but everybody sees a soft one.
+    square = np.ones((3, 3), "uint8")
+    most, least = cv2.dilate(want, square), cv2.erode(want, square)
+    # A soft copy of the scan is always closest to it. Where both show the same, being softer has its price.
+    same = np.abs(soft(old, 2.5) - soft(new, 2.5)) < 24
+    hard = [edges(image) for image in (old, new)]
+    softness = [np.maximum(0, other - own) * same * SOFTNESS for own, other in (hard, hard[::-1])]
+    trials = [[np.maximum(0, np.maximum(look - most, least - look) - 8) * np.where(free, 0.5, 1) + np.abs(image[0] - print_) * print_counts * 0.6
+               + np.maximum(0, mid - 0.42) * 90 + price for look in image] for image, mid, price in zip(looks, grey, softness)]
     found = []
     for k in range(1, n):
         x, y, w, h = (int(c) for c in stats[k][:4])
@@ -72,10 +93,11 @@ def spots(old, new, ref, source, seen, kept=(), covered=None):
         # Under foreign words beyond the English scan nobody can tell.
         if apart[place][inside].sum() < 40 or judged.sum() < 0.7 * (inside & near[place]).sum():
             continue
+        costs = [min(t, key=lambda c: float(c[place][judged].sum())) for t in trials]
         # The worst point of each, compared with the other one there.
         gap = cv2.blur((costs[0] - costs[1])[max(0, y - 9) : y + h + 9, max(0, x - 9) : x + w + 9], (15, 15))
         worst = float(gap.max()), float(-gap.min())
-        blur = [float(mid[place][judged].mean()) for mid in grey]
+        blur = [-float(edge[place][judged].mean()) / 255 for edge in hard]
         paper = float((np.where(seen, ref, source)[place][inside] > 235).mean()) > 0.55
         found.append(((x, y, x + w, y + h), inside, *(float(c[place][judged].sum()) / 255 for c in costs), paper, worst, blur))
     return found
@@ -85,12 +107,13 @@ def joined(old, new, found):
     """The new page with the spots which the old one shows better, and what was taken."""
     out, taken = new.copy(), []
     for (x, y, u, v), inside, before, after, paper, worst, blur in found:
-        if CLOSE * before <= after <= before / CLOSE and abs(blur[0] - blur[1]) > CRISP:
+        close = CLOSE * before <= after <= before / CLOSE or abs(before - after) < EVEN
+        if close and abs(blur[0] - blur[1]) > CRISP:
             keep = blur[0] < blur[1]
         elif paper:
             keep = before + GAIN < after and before < (1 - SHARE) * after
-        elif SURE * before <= after <= before / SURE:
-            keep = worst[0] < 1.3 * worst[1]
+        elif SURE * before <= after <= before / SURE or abs(before - after) < EVEN / 2:
+            keep = worst[0] <= max(1.3 * worst[1], VISIBLE)
         else:
             keep = before < after
         if keep:
