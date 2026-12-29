@@ -16,6 +16,9 @@ BROKEN = 2000  # So much of it before the repair, and patching will not do.
 DRAWN = 15000  # Pixels without lettering, about an effect of the size of a balloon.
 
 
+MOSTLY = 0.3  # Of a picture so much has to be the same drawing, or it is taken from English as a whole.
+
+
 def soft(image, sigma):
     return cv2.GaussianBlur(image.astype("f"), (0, 0), sigma)
 
@@ -226,6 +229,9 @@ def with_english_pictures(ours, source, ref, seen, boxes, sharp=None, first=None
         return ours, area
     # Sharp print is better than any enlarged scan of the same drawing.
     kept = same_drawing(source, ref, area, boxes)
+    if kept.sum() < MOSTLY * area.sum():
+        # Scraps of print within a picture which English draws otherwise would only add borders to it.
+        return blended(ours, ref if sharp is None else sharp, area), area
     picture = in_step(ref if sharp is None else sharp, source, area, kept, boxes,
                       labels=cv2.dilate(small_labels(source, ref, area).astype("uint8"), np.ones((9, 9), "uint8")) > 0)
     if sharp is not None and kept.any():

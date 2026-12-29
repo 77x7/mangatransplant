@@ -33,6 +33,13 @@ def spots(ours, source, seen, findings, records, reach):
             if area[y:v, x:u].any():
                 area[max(0, y - 6) : v + 6, max(0, x - 6) : u + 6] = True
     area = cv2.morphologyEx(area.astype("uint8"), cv2.MORPH_CLOSE, np.ones((25, 25), "uint8"))
+    # An island of the old page in the middle of what is mended would be a patch itself.
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((area == 0).astype("uint8"), connectivity=4)
+    height, width = area.shape
+    for k in range(1, n):
+        x, y, w, h, size = (int(c) for c in stats[k])
+        if x and y and x + w < width and y + h < height and size < 0.15 * area.sum():
+            area[y : y + h, x : x + w][labels[y : y + h, x : x + w] == k] = 1
     return (area > 0) & seen
 
 
