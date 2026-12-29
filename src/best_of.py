@@ -78,12 +78,13 @@ def spots(old, new, ref, source, seen, kept=(), covered=None):
     # Nobody sees that a letter stands a pixel beside its place, but everybody sees a soft one.
     square = np.ones((3, 3), "uint8")
     most, least = cv2.dilate(want, square), cv2.erode(want, square)
-    # A soft copy of the scan is always closest to it. Where both show the same, being softer has its price.
+    # A soft copy of the scan is always closest to it. Where both show the same, being softer or a smear has its
+    # price. Where they do not, the scan decides, because shaded lettering is grey and right.
     same = np.abs(soft(old, 2.5) - soft(new, 2.5)) < 24
     hard = [edges(image) for image in (old, new)]
     softness = [np.maximum(0, other - own) * same * SOFTNESS for own, other in (hard, hard[::-1])]
     trials = [[np.maximum(0, np.maximum(look - most, least - look) - 8) * np.where(free, 0.5, 1) + np.abs(image[0] - print_) * print_counts * 0.6
-               + np.maximum(0, mid - 0.42) * 90 + price for look in image] for image, mid, price in zip(looks, grey, softness)]
+               + np.maximum(0, mid - 0.42) * 90 * same + price for look in image] for image, mid, price in zip(looks, grey, softness)]
     found = []
     for k in range(1, n):
         x, y, w, h = (int(c) for c in stats[k][:4])
