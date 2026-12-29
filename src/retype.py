@@ -361,6 +361,100 @@ def shows(page, guide):
     return dots & (np.abs(level(page) - level(guide)) < 14)
 
 
+def print_tones(guide, source, bare):
+    """How grey the print is for every grey of the scan, learnt where both show the same art."""
+    a, b = (cv2.GaussianBlur(image.astype("f"), (0, 0), 3)[bare] for image in (guide, source))
+    steps, found = np.arange(4, 256, 8), []
+    for k in steps:
+        near = np.abs(a - k) < 6
+        found.append(float(np.median(b[near])) if near.sum() > 400 else np.nan)
+    found = np.array(found)
+    if np.isnan(found).all():
+        return np.arange(256, dtype="f")
+    known = ~np.isnan(found)
+    return np.interp(np.arange(256), steps[known], np.maximum.accumulate(found[known]))
+
+
+def like_print(enlarged, source, bare, guide=None):
+    """The enlarged scan with dots as soft and greys as dark as those of the print, both learnt where they show the same.
+
+    The model draws hard dots and follows the tone of the scan. Beside a softer edition they would be a patch.
+    guide is the scan. Where it is nearly black, the sharp strokes of the model stay.
+    """
+    def spread(image):
+        a = image.astype("f")
+        return np.sqrt(np.maximum(0, cv2.blur(a * a, (9, 9)) - cv2.blur(a, (9, 9)) ** 2))
+
+    soft = lambda image, sigma: cv2.GaussianBlur(image.astype("f"), (0, 0), sigma)
+    tone, dots = soft(source, 4), spread(source)
+    screen = bare & (tone > 40) & (tone < 240) & (soft(source, 12) < 238) & (dots > 12)
+    if screen.sum() < 20000:
+        return enlarged
+    harder = lambda image: float(np.median(spread(image)[screen] / dots[screen]))
+    if harder(enlarged) < 1.25:
+        return enlarged
+    level = soft(enlarged, 3)
+    aim = np.interp(level, np.arange(256), print_tones(enlarged, source, bare))
+    ink = (255 - enlarged.astype("f")) * np.clip((255 - aim) / np.maximum(4, 255 - level), 0, 1.3)
+    looks = [255 - (ink if not sigma else soft(ink, sigma)) for sigma in (0, 0.5, 0.65, 0.8, 0.95, 1.1)]
+    best = min(looks, key=lambda image: abs(harder(image) - 1))
+    if guide is not None:
+        # Fine white strokes on black are a drawing. Softened they would only smudge.
+        even = np.clip((soft(guide, 20) - 55) / 30, 0, 1)
+        best = best * even + enlarged * (1 - even)
+    return best.clip(0, 255).astype("uint8")
+
+
+def clean_outlines(page, ref, source, lines, covered, keep=None):
+    """The white outline of the letters as clean as in the scan, without the crumbs which repairs leave along it.
+
+    A repair ends where the outline begins, and what is left between the two reads as a second, broken outline.
+    covered marks the type itself. keep marks what must not change, such as effects which stay foreign.
+    """
+    soft = lambda image, sigma: cv2.GaussianBlur(image.astype("f"), (0, 0), sigma)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((ref < 140).astype("uint8"))
+    boxes = np.zeros(ref.shape, bool)
+    for line in lines:
+        x, y, u, v = (int(k) for k in line[1])
+        boxes[max(0, y - 3) : v + 3, max(0, x - 3) : u + 3] = True
+    glyph = (np.bincount(labels[boxes], minlength=n) > 0.7 * stats[:, 4]) & (stats[:, 4] > 25)
+    glyph[0] = False
+    if not glyph.any():
+        return page
+    letter = qa.grow(glyph[labels], 2)
+    fixed = letter | covered & (page < 250)
+    # Other editions which show the same art as the page prove that it is drawn there.
+    print_ = np.abs(page.astype("f") - source) < 24
+    if keep is not None:
+        fixed |= keep
+    paper = float(np.percentile(ref[qa.grow(letter, 5) & ~letter], 70))
+    wide = soft(ref, 2.5)
+    ground = (~qa.grow(letter, 6) & (wide > 60) & (wide < paper - 5)).astype("f")
+    share = cv2.blur(ground, (9, 9))
+    # The lightest screen nearby counts, or a light tile beside a dark one would be taken for the outline.
+    tone = cv2.dilate(np.where(share > 0.5, cv2.blur(wide * ground, (9, 9)) / (share + 1e-4), 0).astype("f"),
+                      cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (81, 81)))
+    limit = np.clip((paper + np.minimum(tone, paper)) / 2, 200, 251)
+    light = (soft(ref, 0.8) > limit) & (tone > 0) & (tone < paper - 6) & qa.grow(letter, 10) | letter
+    count, parts = cv2.connectedComponents(cv2.morphologyEx(light.astype("uint8"), cv2.MORPH_OPEN, np.ones((3, 3), "uint8")))
+    joined = np.zeros(count, bool)
+    joined[np.unique(parts[letter])] = True
+    joined[0] = False
+    out = np.where(joined[parts] & ~fixed, 255, page).astype("uint8")
+    # Fine dark lines beside a letter which neither the scan nor the foreign print has.
+    rim, want = qa.grow(letter, 16) & ~fixed, soft(ref, 1.2)
+    for dark in (150, 170, 120):
+        drop = want - soft(out, 1.2)
+        count, parts, sizes, _ = cv2.connectedComponentsWithStats(((out < dark) & rim).astype("uint8"))
+        area = np.maximum(1, sizes[:, 4])
+        crumb = ((np.maximum(sizes[:, 2], sizes[:, 3]) >= 4) & (area < 200)
+                 & (np.bincount(parts.ravel(), drop.ravel(), minlength=count) / area > 26)
+                 & (np.bincount(parts[print_], minlength=count) / area < 0.5))
+        crumb[0] = False
+        out = np.where(qa.grow(crumb[parts], 1) & rim & (out < want), 255, out).astype("uint8")
+    return out
+
+
 def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarged=None):
     """Replace the fill under removed foreign lettering by print of the same page.
 
@@ -396,6 +490,8 @@ def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarge
     plain, ink, own = print_quilt.thin_lines(ref, hole | drawn)
     own &= hole | drawn
     hole, drawn = hole & ~own, drawn & ~own
+    if enlarged is not None:
+        enlarged = like_print(enlarged[0], source, bare & enlarged[1], ref), enlarged[1]
     if donors is not None or enlarged is not None:
         # What another edition shows needs no rebuilding. Even drawn lines come from print.
         page, given = other_editions.fill(
@@ -1740,6 +1836,11 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             report["notes"] = report.get("notes", 0) + 1
         before = np.where(whole != out, whole, before)  # This is no stray typesetting.
         out = whole
+    if sources and same:
+        made = clean_outlines(out, np.clip(ref, 0, 255).astype("uint8"), sources[own], lines, covered, (
+            np.abs(out.astype("f") - sources[own]) < 24) & (out < 250) if keep_sfx else settled_corner)
+        made = np.where(seen, made, out)
+        before, out = np.where(made != out, made, before), made
     near = type_area(page.shape, lines)
     changed = out != before
     out, report["put_back"] = without_stray(out, before, changed & ~near)

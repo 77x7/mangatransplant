@@ -28,6 +28,7 @@ SOFTER = (1.6, 2.0, 2.4)
 SOFTNESS = 0.25
 GAIN, SHARE = 25, 0.15  # Lettering on paper: so much lower must the cost of the earlier version be. The new one wins a tie.
 VISIBLE = 6  # Greys. A worst point below this is none.
+CLEAR = 0.4, 60  # A distance from the scan under this share of the other one, and by so many black pixels, decides alone.
 SURE = 0.93  # In a drawing one version must cost less than this share of the other to be the better one.
 CLOSE, EVEN, CRISP = 0.87, 12, 0.004  # Closer than this, as a share or in black pixels, the one with so much harder edges is the sharper print and wins.
 # Between equals the one without a single bad point wins, such as a trace of a letter, and else the earlier one.
@@ -48,7 +49,8 @@ def edges(image):
 
 
 def spots(old, new, ref, source, seen, kept=(), covered=None):
-    """[(box, mask, cost of old, cost of new, whether it is on plain paper, their worst points, how soft they are)] of every place where the two versions differ.
+    """[(box, mask, cost of old, cost of new, whether it is on plain paper, their worst points, how soft they are,
+    which one (1 or 2) alone fits the scan, or False)] of every place where the two versions differ.
 
     English tells what has to be there, and the foreign print how it is drawn wherever no words cover it.
     kept are boxes in which the foreign effect stays, so that the print is right and English is not.
@@ -83,8 +85,9 @@ def spots(old, new, ref, source, seen, kept=(), covered=None):
     same = np.abs(soft(old, 2.5) - soft(new, 2.5)) < 24
     hard = [edges(image) for image in (old, new)]
     softness = [np.maximum(0, other - own) * same * SOFTNESS for own, other in (hard, hard[::-1])]
-    trials = [[np.maximum(0, np.maximum(look - most, least - look) - 8) * np.where(free, 0.5, 1) + np.abs(image[0] - print_) * print_counts * 0.6
-               + np.maximum(0, mid - 0.42) * 90 * same + price for look in image] for image, mid, price in zip(looks, grey, softness)]
+    fits = [[np.maximum(0, np.maximum(look - most, least - look) - 8) * np.where(free, 0.5, 1) for look in image] for image in looks]
+    trials = [[fit + np.abs(image[0] - print_) * print_counts * 0.6 + np.maximum(0, mid - 0.42) * 90 * same + price for fit in own]
+              for own, image, mid, price in zip(fits, looks, grey, softness)]
     found = []
     for k in range(1, n):
         x, y, w, h = (int(c) for c in stats[k][:4])
@@ -95,6 +98,9 @@ def spots(old, new, ref, source, seen, kept=(), covered=None):
         if apart[place][inside].sum() < 40 or judged.sum() < 0.7 * (inside & near[place]).sum():
             continue
         costs = [min(t, key=lambda c: float(c[place][judged].sum())) for t in trials]
+        # What fits the scan far better is right, however grey or soft it is. A smear and sharp print both fit.
+        fit = [min(float(f[place][judged].sum()) for f in own) / 255 for own in fits]
+        right = min(fit) < CLEAR[0] * max(fit) and max(fit) - min(fit) > CLEAR[1] and 1 + int(fit[1] < fit[0])
         # The worst point of each, compared with the other one there.
         gap = cv2.blur((costs[0] - costs[1])[max(0, y - 9) : y + h + 9, max(0, x - 9) : x + w + 9], (15, 15))
         worst = float(gap.max()), float(-gap.min())
@@ -107,16 +113,18 @@ def spots(old, new, ref, source, seen, kept=(), covered=None):
         hardest = blur.index(min(blur))
         if paper and (ink[1 - hardest] - ink[hardest]) / thin >= abs(blur[0] - blur[1]) / max(1e-3, -max(blur)):
             blur = [min(blur)] * 2
-        found.append(((x, y, x + w, y + h), inside, *(float(c[place][judged].sum()) / 255 for c in costs), paper, worst, blur))
+        found.append(((x, y, x + w, y + h), inside, *(float(c[place][judged].sum()) / 255 for c in costs), paper, worst, blur, right))
     return found
 
 
 def joined(old, new, found):
     """The new page with the spots which the old one shows better, and what was taken."""
     out, taken = new.copy(), []
-    for (x, y, u, v), inside, before, after, paper, worst, blur in found:
+    for (x, y, u, v), inside, before, after, paper, worst, blur, right in found:
         close = CLOSE * before <= after <= before / CLOSE or abs(before - after) < EVEN
-        if close and abs(blur[0] - blur[1]) > CRISP:
+        if right:
+            keep = right == 1
+        elif close and abs(blur[0] - blur[1]) > CRISP:
             keep = blur[0] < blur[1]
         elif paper:
             keep = before + GAIN < after and before < (1 - SHARE) * after
@@ -160,6 +168,9 @@ def page(job):
     # neither tells what belongs there. The new version has taken both away.
     corner = retype.closing_corner(new.shape, lines)
     guide_ = np.clip(ref, 0, 255).astype("uint8")
+    # An earlier version has crumbs along the outlines of its letters, which must not come back with a spot.
+    old = np.where(seen & ~corner, retype.clean_outlines(
+        old, guide_, source, lines, np.zeros(new.shape, bool), (cv2.absdiff(old, source) < 24) & (old < 250)), old)
     out, taken = joined(np.where(corner, new, old), new, spots(
         np.where(corner, new, old), new, guide_, source, seen, kept,
         retype.near_words(new.shape, job["read"], wide=True) if job.get("read") is not None else None))
