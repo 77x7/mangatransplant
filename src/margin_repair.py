@@ -114,6 +114,8 @@ def tidy_lines(lines, guide=None):
         clean = re.sub(r"[。、]+$", "", text)
         clean = re.sub(r"^[|_¦]\s*|\s*[|_¦]$", "", clean)
         clean = re.sub(r"\.{4,}", "...", clean).strip()
+        # A drawn line above one of its dots makes a mark of it, RAAAAH..!. for RAAAAH...
+        clean = re.sub(r"(?<=[A-Za-z])(?:\.{1,2}[!|:;']\.{1,2}|[!|:;']\.{2})$", "...", clean)
         result.append((clean or text, *rest))
 
     def cuts(line):
@@ -131,7 +133,14 @@ def tidy_lines(lines, guide=None):
         return any(o[0] == line[0] and line[3] > 1.5 * o[3] and x - 20 < o[1][0] < u
                    and y - 20 < o[1][1] < v and cuts(o) < 0.1 * (o[1][2] - o[1][0]) for o in result)
 
-    result = [line for line in without_outliers(result) if not oversized(line)]
+    def cut_short(line):
+        # Read twice, once with a dot less. Its box ends too early, and the dots would be crowded into it.
+        x, y, u, v = line[1]
+        return line[0].endswith("..") and any(
+            o is not line and o[0] == line[0] + "." and min(o[1][2], u) - max(o[1][0], x) > 0.7 * (u - x)
+            and min(o[1][3], v) - max(o[1][1], y) > 0.7 * (v - y) for o in result)
+
+    result = [line for line in without_outliers(result) if not oversized(line) and not cut_short(line)]
     result = opened_brackets(continued_words(result))
     if guide is not None:
         result = [full_height(guide, line, result) or line for line in result]
