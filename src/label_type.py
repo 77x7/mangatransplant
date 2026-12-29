@@ -390,7 +390,7 @@ def apply(engine, ref, page, sharp, lines, records, owned, seen):
         if not seen[place].all():
             continue
         # The page may show a soft copy of the label. The type goes onto the sharpest drawing there is.
-        ground = out[place] if sharp is None else sharpened_copy(out[place], sharp[place])
+        ground = out[place] if sharp is None else sharpened_copy(out[place], sharp[place], ref[place])
         made, zone, facts = set_label(
             spoken if talk else faces + spoken, text, ref[place].astype("uint8"), ground, points - (place[1].start, place[0].start), sure)
         row["label"] = {k: v for k, v in facts.items() if k in ("score", "reason", "far", "mean", "rim", "grow")}
@@ -415,16 +415,26 @@ def greys(image):
     return cv2.blur(((image > 45) & (image < 210)).astype("f"), (9, 9))
 
 
-def sharpened_copy(page, sharp):
-    """The page with every soft copy of the scan in it replaced by the enlarged scan. Print stays."""
+def relief(image):
+    """How much the brightness varies around each pixel."""
+    image = image.astype("f")
+    return np.sqrt(np.maximum(cv2.blur(image * image, (9, 9)) - cv2.blur(image, (9, 9)) ** 2, 0)) + 4
+
+
+def sharpened_copy(page, sharp, ref):
+    """The page with every soft copy of the scan in it replaced by the enlarged scan. Print stays.
+
+    ref is the scan itself. Where it has a plain grey and the page has dots, they are those of another edition.
+    """
     soft = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 2)
     copy = (np.abs(soft(page) - soft(sharp)) < 24) & (greys(page) > greys(sharp) + 0.06)
+    screen = cv2.dilate((relief(ref) < 0.6 * relief(page)).astype("uint8"), np.ones((9, 9), "uint8")) > 0
     copy = cv2.morphologyEx(copy.astype("uint8"), cv2.MORPH_CLOSE, np.ones((9, 9), "uint8"))
     copy = cv2.morphologyEx(copy, cv2.MORPH_OPEN, np.ones((5, 5), "uint8")) > 0
-    return np.where(copy, sharp, page)
+    return np.where(copy & ~screen, sharp, page)
 
 
-def sharper_lines(page, sharp, lines, records, covered, seen):
+def sharper_lines(page, sharp, ref, lines, records, covered, seen):
     """The same around every line which could not be set, wherever it lies. Returns the page and their number."""
     out, count = page.copy(), 0
     unset = {(r["text"], *r["box"]) for r in records if not r.get("accepted")}
@@ -436,7 +446,7 @@ def sharper_lines(page, sharp, lines, records, covered, seen):
         zone = cv2.dilate(zone, np.ones((2 * round(0.35 * height) + 1,) * 2, "uint8")) > 0
         x, y, w, h = cv2.boundingRect(zone.astype("uint8"))
         place = np.s_[y : y + h, x : x + w]
-        better = sharpened_copy(out[place], sharp[place])
+        better = sharpened_copy(out[place], sharp[place], ref[place])
         use = zone[place] & seen[place] & ~covered[place] & (better != out[place])
         if use.sum() > 30:
             out[place], count = np.where(use, better, out[place]), count + 1

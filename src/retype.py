@@ -1402,7 +1402,11 @@ def soft_lines(page, enlarged, ref, records, seen, height=110):
         if ((want > 200).mean() < 0.35 or not seen[box].all() or np.abs(mine - want).mean() > 14
                 or np.abs(mine - sharp).mean() > 14 or grey(page[box]) < grey(enlarged[box]) + 0.04):
             continue
-        out[box], count = enlarged[box], count + 1
+        # Print beside the line, such as dots, stays as it is. The enlarged scan has it paler.
+        wide = np.s_[max(0, y - 14) : v + 14, max(0, x - 16) : u + 16]
+        better = page.copy()
+        better[wide] = label_type.sharpened_copy(page[wide], enlarged[wide], ref[wide])
+        out[box], count = better[box], count + 1
     return out, count
 
 
@@ -1672,7 +1676,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         before = np.where(made != out, made, before)
         out = made
         if enlarged is not None:
-            made, report["enlarged_spots"] = label_type.sharper_lines(out, enlarged, lines, records, covered, seen)
+            made, report["enlarged_spots"] = label_type.sharper_lines(out, enlarged, ref, lines, records, covered, seen)
             before, out = np.where(made != out, made, before), made
     out = crisp(out, ref, lines, out != before, sources[own] if sources and same else None)
     if sources and same:
