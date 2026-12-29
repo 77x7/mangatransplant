@@ -107,6 +107,8 @@ def closing_rest(ours, source, lines):
     for text, (x, y, u, v), _, h in lines:
         if not transplant.END_PLATE.search(text):
             here[max(0, y - 9) : v + 9, max(0, x - 9) : u + 9] = False
+    # White letters of a foreign effect which reached into this place gave way to what is behind them.
+    here &= ~qa.grow(closing.cut_effect(ours, source, here), 3)
     new = here & (ours < 110) & (cv2.erode(source, np.ones((5, 5), "uint8")) > 200)
     return spots(new, 255 - ours.astype("f"), 60, "left in plate")
 

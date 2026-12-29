@@ -25,6 +25,7 @@ import cv2
 import numpy as np
 
 import block_type
+import label_type
 import transplant
 from font_library import IMPORT_ERRORS, inspect_face
 from vector_type import Fonts, Typesetter, series_key
@@ -92,7 +93,8 @@ def sample(paths, words, count=LINES, least=7):
             text = block_type.clean_text(r["text"])
             letters = sum(c.isalpha() for c in text)
             tokens = re.findall(r"[A-Z]+", text.replace("'", ""))
-            if (letters < least or text.upper() != text or abs(r["r"]) > 2 or not re.fullmatch(r"[A-Z ,.!?'-]+", text)
+            tilted = abs(np.degrees(r.get("r", 0))) > 2
+            if (letters < least or text.upper() != text or tilted and least >= 7 or not re.fullmatch(r"[A-Z ,.!?'-]+", text)
                     or sum(t.lower() in vocabulary for t in tokens) < .7 * len(tokens)):
                 continue
             x, y, w, h = (r[k] * scale for k in "xywh")
@@ -104,6 +106,11 @@ def sample(paths, words, count=LINES, least=7):
             poly = np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]]) - (left, top)
             if any(o["page"] == number and abs(o["place"] - (x, y)).max() < h for o in rows):
                 continue  # Read twice.
+            if tilted:  # Names of effects. Turned level they can be compared like any line.
+                corners = cv2.boxPoints(((x + w / 2, y + h / 2), (w, h), float(np.degrees(r["r"]))))
+                m = round(max(w, h))
+                left, top = max(0, round(x) - m), max(0, round(y) - m)
+                guide, poly, h, _ = label_type.level(page[top : round(y + h) + m, left : round(x + w) + m], corners - (left, top))
             box = block_type.ink_box(guide, poly, h)
             if box is None or box[3] - box[1] < 9 or (guide > 200).mean() < .4:
                 continue

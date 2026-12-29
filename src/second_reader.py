@@ -47,7 +47,7 @@ def tesseract(images):
         listed.write_text("".join(n + "\n" for n in names))
         result = subprocess.run(
             ["tesseract", str(listed), "stdout", "--psm", "7", "-l", "eng"],
-            capture_output=True, timeout=30 + 5 * len(images), check=True,
+            capture_output=True, timeout=300 + 20 * len(images), check=True,
             env={"OMP_THREAD_LIMIT": "1", "PATH": "/usr/local/bin:/usr/bin:/bin"},
         )
     reads = result.stdout.decode("utf8", "replace").split("\f")

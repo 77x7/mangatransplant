@@ -21,6 +21,7 @@ import numpy as np
 import closing
 import english_print
 import final_check
+import label_type
 import margin_repair
 import native
 from page_workers import Ahead, share_pages, tidy, turns
@@ -854,6 +855,46 @@ def without_loose(page, original, area):
     return np.where(qa.grow(new[labels], 2) & area & (original > 200), original, page)
 
 
+def without_foreign_rest(page, source, ref, rows, corner):
+    """Without pieces of foreign lettering, such as its outline, which stand alone since the rest is gone.
+
+    In the source they hang together with more. A mark of the drawing stands as alone there as here, and
+    English shows it, except in the corner of its closing strip. Only on solid black or bare paper:
+    the dots and strokes of shading stand alone as well.
+    """
+    out = page.copy()
+    zone = near_words(page.shape, rows, wide=True)
+    if not zone.any():
+        return out
+    unclear = np.zeros(page.shape, bool) if corner is None else corner
+    for sign in (1, -1):  # White pieces on black, and black ones on white.
+        ours, theirs, guide = ((i if sign > 0 else 255 - i) for i in (page, source, ref.astype("uint8")))
+        n, labels, stats, _ = cv2.connectedComponentsWithStats((ours > 80).astype("uint8"))
+        size = stats[:, 4]
+        inside = np.bincount(labels[zone], minlength=n) == size
+        inside[0] = False
+        # A line which runs off the page belongs to the drawing.
+        inside &= (stats[:, 0] > 1) & (stats[:, 1] > 1) & (stats[:, 0] + stats[:, 2] < page.shape[1] - 1) & (
+            stats[:, 1] + stats[:, 3] < page.shape[0] - 1)
+        if not inside.any():
+            continue
+        crowded = cv2.blur((ours > 80).astype("f"), (41, 41)) > 0.12
+        _, whole, large, _ = cv2.connectedComponentsWithStats((theirs > 80).astype("uint8"))
+        for k in np.flatnonzero(inside):
+            x, y, w, h = stats[k, :4]
+            place = np.s_[max(0, y - 4) : y + h + 4, max(0, x - 4) : x + w + 4]
+            piece = labels[place] == k
+            hung = large[np.unique(whole[place][piece & (whole[place] > 0)]), 4]
+            ring = lambda m: cv2.dilate(piece.astype("uint8"), np.ones((m, m), "uint8")) > 0
+            around = ring(9) & ~ring(3)  # Not its own soft edge. Pale dots nearby are shading.
+            if (not len(hung) or hung.max() < 4 * size[k] or (ours[place][around] < 25).mean() < 0.85
+                    or crowded[place][piece].mean() > 0.5
+                    or not unclear[place][piece].all() and guide[place][piece].mean() > 30):
+                continue
+            out[place][cv2.dilate(piece.astype("uint8"), np.ones((3, 3), "uint8")) > 0] = 0 if sign > 0 else 255
+    return out
+
+
 def closing_corner(shape, lines):
     """Where English prints its closing strip with the frame around it, without the dialogue beside it."""
     corner = closing.zone(shape, lines, 6.5, 3.2)
@@ -864,12 +905,16 @@ def closing_corner(shape, lines):
     return corner
 
 
-def near_words(shape, rows, reach=14):
-    """Around everything read on the foreign page. Elsewhere its print is the drawing itself."""
+def near_words(shape, rows, reach=14, wide=False):
+    """Around everything read on the foreign page. Elsewhere its print is the drawing itself.
+
+    wide counts in the outlines and long tails of large words.
+    """
     out = np.zeros(shape, bool)
     for r in rows:
         x, y, u, v = (round(c) for c in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
-        out[max(0, y - reach) : max(0, v + reach), max(0, x - reach) : max(0, u + reach)] = True
+        m = max(reach, round(0.7 * r["h"])) if wide else reach
+        out[max(0, y - m) : max(0, v + m), max(0, x - m) : max(0, u + m)] = True
     return out
 
 
@@ -1360,7 +1405,7 @@ def soft_lines(page, enlarged, ref, records, seen, height=110):
     return out, count
 
 
-def without_stray(out, before, stray, most=60, share=0.05):
+def without_stray(out, before, stray, most=60, share=0.15):
     """Put back a few pixels changed beside the text. More than a few mean that the typesetting went wrong.
 
     A page full of text over drawings has more of them, so what is few depends on how much was set.
@@ -1548,7 +1593,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
                 page = np.where(closing_corner(page.shape, lines), original, page)
             page = closing.without_effect(page, sources[i], closing.zone(page.shape, lines))
             settled_corner = closing_corner(page.shape, lines)
-            page = np.where(settled_corner & ~near_words(page.shape, found[i]), sources[i], page)
+            page = np.where(settled_corner & ~near_words(page.shape, found[i], wide=True), sources[i], page)
             # Paper on the foreign page and after the first pass: only the frame of the strip could stand there.
             blank = (cv2.erode(sources[i], np.ones((3, 3), "uint8")) > 200) & (original > 200)
             page = np.where(settled_corner & blank, original, page)
@@ -1586,6 +1631,8 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     if settled_corner is not None:
         # The English page shows its closing strip there. No later repair may follow it.
         page = np.where(settled_corner, corner, page)
+    if sources and same and not keep_sfx and found:
+        page = without_foreign_rest(page, sources[own], ref, found[own], settled_corner)
     ref, settled = settle(ref, page, lines)
     # Only lettering which stands on the page already may be replaced.
     there = [row[4] > 0.8 and standing(ref, page, row[:4]) is not False for row in settled]
@@ -1611,6 +1658,15 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             255 - ref, negative, white, np.ones(page.shape, bool), contours=[],
             reader=lambda g, l: second_reader.check(g, l, 2))]
         out = 255 - negative
+    if sources:
+        made, labels = label_type.apply(typesetter, ref, out, enlarged, lines, records, covered, seen)
+        covered, report["labels"] = covered | labels, sum(r.get("face") == "Label" for r in records)
+        # Their keylines and tips reach past the line. The drawing below is replaced on purpose as well.
+        before = np.where(made != out, made, before)
+        out = made
+        if enlarged is not None:
+            made, report["enlarged_spots"] = label_type.sharper_lines(out, enlarged, lines, records, covered, seen)
+            before, out = np.where(made != out, made, before), made
     out = crisp(out, ref, lines, out != before, sources[own] if sources and same else None)
     if sources and same:
         import page_audit

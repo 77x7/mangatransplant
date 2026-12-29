@@ -38,12 +38,14 @@ def greys(image):
     return cv2.blur(((image > 45) & (image < 210)).astype("f"), (9, 9))
 
 
-def spots(old, new, ref, source, seen, kept=()):
+def spots(old, new, ref, source, seen, kept=(), covered=None):
     """[(box, mask, cost of old, cost of new, whether it is on plain paper, their worst points, their greys)] of every place where the two versions differ.
 
     English tells what has to be there, and the foreign print how it is drawn wherever no words cover it.
     kept are boxes in which the foreign effect stays, so that the print is right and English is not.
+    covered marks foreign words. Beyond the English scan the print is the only witness, except under them.
     """
+    judge = seen if covered is None else seen | ~covered
     apart = cv2.morphologyEx((cv2.absdiff(old, new) > APART).astype("uint8"), cv2.MORPH_OPEN, np.ones((2, 2), "uint8"))
     n, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(apart, np.ones((REACH, REACH), "uint8")))
     if n < 2:
@@ -53,6 +55,8 @@ def spots(old, new, ref, source, seen, kept=()):
     for x, y, u, v in kept:
         place = np.s_[max(0, y - 12) : v + 12, max(0, x - 12) : u + 12]
         free[place], want[place] = True, print_[place]
+    beyond = judge & ~seen
+    free[beyond], want[beyond] = True, print_[beyond]
     near = cv2.dilate(apart, np.ones((9, 9), "uint8")) > 0  # What both show alike says nothing about either.
     costs, grey = [], [greys(image) for image in (old, new)]
     for image, mid in zip((old, new), grey):
@@ -64,15 +68,15 @@ def spots(old, new, ref, source, seen, kept=()):
         x, y, w, h = (int(c) for c in stats[k][:4])
         place = np.s_[y : y + h, x : x + w]
         inside = labels[place] == k
-        judged = inside & seen[place] & near[place]
-        # Beyond the English scan nobody can tell.
+        judged = inside & judge[place] & near[place]
+        # Under foreign words beyond the English scan nobody can tell.
         if apart[place][inside].sum() < 40 or judged.sum() < 0.7 * (inside & near[place]).sum():
             continue
         # The worst point of each, compared with the other one there.
         gap = cv2.blur((costs[0] - costs[1])[max(0, y - 9) : y + h + 9, max(0, x - 9) : x + w + 9], (15, 15))
         worst = float(gap.max()), float(-gap.min())
         blur = [float(mid[place][judged].mean()) for mid in grey]
-        paper = float((ref[place][inside] > 235).mean()) > 0.55
+        paper = float((np.where(seen, ref, source)[place][inside] > 235).mean()) > 0.55
         found.append(((x, y, x + w, y + h), inside, *(float(c[place][judged].sum()) / 255 for c in costs), paper, worst, blur))
     return found
 
@@ -126,7 +130,8 @@ def page(job):
     corner = retype.closing_corner(new.shape, lines)
     guide_ = np.clip(ref, 0, 255).astype("uint8")
     out, taken = joined(np.where(corner, new, old), new, spots(
-        np.where(corner, new, old), new, guide_, source, seen, kept))
+        np.where(corner, new, old), new, guide_, source, seen, kept,
+        retype.near_words(new.shape, job["read"], wide=True) if job.get("read") is not None else None))
     if taken:
         cv2.imwrite(str(job["new"]), out, [cv2.IMWRITE_PNG_COMPRESSION, 6])
     return taken
@@ -136,14 +141,17 @@ def improve(english, source, base, finished, earlier, workers=3):
     """Do it for a chapter. Returns {page number from 1: what was taken from the earlier version}."""
     english, source = transplant.list_pages(english), transplant.list_pages(source)
     report = json.loads((Path(base) / "verification.json").read_text())["pages"]
-    words = transplant.EnglishWords(english).result() or {}
+    words = transplant.EnglishWords(english)
+    foreign = transplant.foreign_words(source)[0] or {}
+    words = words.result() or {}
     jobs = {}
     for p in report:
         name = f"{p['first_output']:03}.png"
         if type(p.get("source")) is int and (Path(earlier) / name).is_file():
             jobs[p["first_output"] + 1] = dict(
                 new=Path(finished) / name, old=Path(earlier) / name, base=Path(base) / name, source=source[p["source"]],
-                english=[(english[i], words.get(english[i], [])) for i in reversed(p["english"])], report=p)
+                english=[(english[i], words.get(english[i], [])) for i in reversed(p["english"])], report=p,
+                read=foreign.get(source[p["source"]], []))
     with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
         return {n: taken for n, taken in zip(jobs, pool.map(page, jobs.values())) if taken}
 

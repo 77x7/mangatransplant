@@ -92,10 +92,14 @@ def contextual(fonts, face, before, ch, after):
     return None
 
 
+LONE_I = "\ue049"  # An I in the form which the font only gives a lone one, with its bars, inside a word.
+
+
 class Word:
     """Glyph outlines on a common baseline. The origin is the left end of the baseline."""
 
     def __init__(self, fonts, face, text):
+        marked, text = text, text.replace(LONE_I, "I")
         self.fonts, self.face, self.text = fonts, face, text
         self.glyphs = None
         self.parts, self.pens = [], []
@@ -128,6 +132,14 @@ class Word:
                     fonts, face, text[i - 1 : i] if i else "", ch, text[i + 1 : i + 2])
                 if part:
                     self.parts[i] = part[0], part[1] + self.pens[i], part[2]
+        for i in (i for i, c in enumerate(marked) if c == LONE_I):
+            field, x, y, advance, _ = outline(fonts, face, "I")
+            old, left, _ = self.parts[i]
+            wider = field.shape[1] - old.shape[1]
+            self.parts[i] = field, left, y
+            self.parts[i + 1 :] = [(f, at + wider, down) for f, at, down in self.parts[i + 1 :]]
+            pen += wider
+        self.marked = marked
         self.advance = pen
         self.left = min(x for _, x, _ in self.parts) + PAD
         self.right = max(x + f.shape[1] for f, x, _ in self.parts) - PAD
@@ -378,10 +390,11 @@ def glance(fonts, face, text, guide, box, target, slope=0.0):
     return best
 
 
-def fit_line(fonts, face, text, guide, box, target, slope=0.0, scale=2, rounds=2, span=None, others=()):
+def fit_line(fonts, face, text, guide, box, target, slope=0.0, scale=2, rounds=2, span=None, others=(), spellings=None):
     """Fit a full line, then return the parameters of its words.
 
-    others are further places where the line may begin and end.
+    others are further places where the line may begin and end. spellings are the ways to write the
+    text in this font, if not the usual ones.
     """
     x0, top, x1, base = box
     spans = [(x0, x1)]
@@ -422,13 +435,13 @@ def fit_line(fonts, face, text, guide, box, target, slope=0.0, scale=2, rounds=2
                         best = score, line, start
         return best
 
-    tried = [p for form in forms(fonts, face, text) if (p := place(form))]
+    tried = [p for form in spellings or forms(fonts, face, text) if (p := place(form))]
     best = max(tried, key=lambda p: p[0], default=None)
     if best and scale > 1 and text.upper() == text:
         # Comics faces draw two shapes of some letters, and a line may mix
         # them. A wrong shape shifts everything after it, so choose first.
         if "'" in best[1].text and "’" in fonts.chars[face]:
-            other = place(best[1].text.replace("'", "’"))
+            other = place(best[1].marked.replace("'", "’"))
             # At this size both fit. The slanted mark is the usual one in print.
             if other and other[0] > best[0] - 0.01:
                 best = other
@@ -441,7 +454,7 @@ def fit_line(fonts, face, text, guide, box, target, slope=0.0, scale=2, rounds=2
                 continue
             if swap == "I" and INNER_I.search(best[1].text.replace(ch, swap)):
                 continue
-            other = place(best[1].text.replace(ch, swap))
+            other = place(best[1].marked.replace(ch, swap))
             if other and other[0] > best[0] + 0.004:
                 best = other
     if best is None:
@@ -461,8 +474,8 @@ def fit_words(line, p, target, slack=1.0, elastic=False):
     height = p[3] * -Word(fonts, face, "E").top if "E" in fonts.chars[face] else 20
     pos = 0
     drift = 0.0
-    for token in line.text.split(" "):
-        word = Word(fonts, face, token)
+    for token, marked in zip(line.text.split(" "), line.marked.split(" ")):
+        word = Word(fonts, face, marked)
         run = p[2] * fonts.faces[face].getlength(line.text[:pos])
         x, y = p[0] + run, p[1] + p[6] * run
         pos += len(token) + 1

@@ -50,6 +50,8 @@ Digital volumes, such as the Japanese ones, often print shading as smooth grey. 
 
 What no edition shows comes from the English scan. `english_print.py` first enlarges that scan with the 4x MangaJaNai model, which gives it sharp lines and real dots, so it does not stand out among print. This needs a graphics card, and the model file in `~/.cache/mangatransplant/models` (`--sr mangajanai` fetches it once). Without them the plain scan is used. The enlarged pages are kept in `~/.cache/mangatransplant/enlarged`.
 
+`label_type.py` sets the small English names of effects. They are printed letters too, but tilted, often with a keyline and sometimes white. Each one is turned level, fitted like a line of dialogue and turned back, with its keyline as wide as English has it. A label which no font fits comes from the enlarged scan.
+
 `best_of.py` compares a new version of a finished page with an earlier one, spot by spot, and keeps whichever is closer to English in what it shows and to the foreign print in how it is drawn.
 
 The pre-blend pass builds a grayscale background from locally matched, text-masked editions, including areas already filled by the eraser. It requires agreement on both detail and brightness. Contours from the aligned English print protect counters, punctuation and observed white borders. After background reconstruction, a second comparison checks whether print intruded into those shapes. Reverse lettering on dark fields bypasses this dark-letter recovery. The report records the pre-blend counts in `master` and the final correction count in `recovered_type`. Counts are pixel operations and can include overlapping OCR detections.
