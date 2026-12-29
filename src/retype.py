@@ -11,6 +11,7 @@ import functools
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -1586,7 +1587,11 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             page = without_harm(page, original, ref, lent)
             page = mended_marks(page, ref, sources[i], (original, sources[i]), seen,
                                 [r[1] for r in lines if final_check.words(r[0])])
-            if not caption_gone(original, sources[i], found[i]):
+            shown = closing.under_caption(sources[i], found[i], donors(sources[i], i), transplant.SRC_END) if donors else None
+            if shown:
+                page = np.where(shown[1], shown[0], np.where(closing_corner(page.shape, lines), original, page))
+                report["closing_print"] = int(shown[1].sum())
+            elif not caption_gone(original, sources[i], found[i]):
                 report["plate"] = clear_plate(page, ref, found[i], lines, sources[i], cv2.erode(
                     seen.astype("uint8"), np.ones((9, 9), "uint8"), borderValue=1) > 0)
             else:  # What the first pass drew there is final. The repair would follow the plate of the English page.
@@ -1598,6 +1603,8 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             blank = (cv2.erode(sources[i], np.ones((3, 3), "uint8")) > 200) & (original > 200)
             page = np.where(settled_corner & blank, original, page)
             page = without_loose(page, original, settled_corner)
+            if shown:
+                page, settled_corner = np.where(shown[1], shown[0], page), settled_corner | shown[1]
             corner = page.copy()
             if report.get("plate"):
                 gone = closing.plate_lines(page.shape, lines)
@@ -1709,7 +1716,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     report.update(
         lines=len(lines), typeset=sum(bool(r["accepted"]) for r in records),
         stray=int((changed & ~near).sum()), changed=int(changed.sum()),
-        records=[{k: r.get(k) for k in ("text", "box", "accepted", "family", "face", "score", "reason",
+        records=[{k: r.get(k) for k in ("text", "box", "accepted", "family", "face", "score", "reason", "label",
                                         "reading", "glyphs", "second_reader", "white", "neighbour_fit")} | dict(
             decision=(r.get("search") or {}).get("decision")) for r in records])
     if not total.any() or report["stray"]:
@@ -1860,8 +1867,25 @@ def main(argv=None):
                    lambda p: made[p].exists() and p.exists()) as ahead:
             share_pages(work, a.workers, out, ahead=ahead)
     reports = work()  # What a stopped worker left undone is made up here.
-    if not a.ahead:
-        collect(out, reports)
+    if a.ahead:
+        return
+    collect(out, reports)
+    if a.resume and not os.environ.get("MT_VOICES_KNOWN"):
+        # Lines in a font this series did not have before. The pages with them are done once more.
+        look = subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("new_voices.py")), a.english, str(out),
+                               a.font_inventory, "--series", a.series, "--workers", str(max(1, a.workers))],
+                              capture_output=True, text=True, check=False)
+        found = json.loads(look.stdout.strip().splitlines()[-1]) if look.returncode == 0 and look.stdout.strip() else []
+        if look.returncode:
+            print("no look for new voices:", (look.stderr.strip().splitlines() or ["?"])[-1][:200], flush=True)
+        if found:
+            print("new voices:", ", ".join(found), flush=True)
+            for r in reports:
+                if any(not k["accepted"] for k in r.get("records", [])):
+                    done(r["page"]).unlink(missing_ok=True)
+            again = [str(k) for k in (sys.argv[1:] if argv is None else argv)]
+            subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), *again], check=True,
+                           env=dict(os.environ, MT_VOICES_KNOWN="1"))
 
 
 if __name__ == "__main__":

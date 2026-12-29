@@ -317,6 +317,39 @@ def redraw(image, hole, pad=160):
     return out
 
 
+def under_caption(source, rows, prints, end):
+    """The drawing under the foreign closing words from another edition: (picture, area) or None.
+
+    Every edition ends in words of its own at a place of its own. So a print is right where a second one
+    agrees with it. end is the expression which finds the closing words among the rows read.
+    """
+    import other_editions
+
+    marks = [r for r in rows if r["y"] > 0.82 * len(source) and end.search(r["text"])]
+    if not marks or len(prints) < 2:
+        return None
+    area, around = np.zeros(source.shape, bool), np.zeros(source.shape, bool)
+    for r in marks:
+        for mask, m in ((area, max(14, round(0.75 * r["h"]))), (around, round(5 * r["h"]))):
+            x, y, u, v = (round(k) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+            mask[max(0, y - m) : v + m, max(0, x - m) : u + m] = True
+    around &= ~qa.grow(area, 5)
+    ready = []
+    for image, valid in prints:
+        valid = cv2.erode((np.asarray(valid) > 0).astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0
+        fitted = other_editions.matched(np.clip(image, 0, 255).astype("uint8"), source, around & valid)
+        if fitted is not None and fitted[1] < 30:
+            ready.append((fitted[1], fitted[0], valid, cv2.GaussianBlur(fitted[0].astype("f"), (0, 0), 3)))
+    for error, image, valid, soft in sorted(ready, key=lambda r: r[0]):
+        if valid[area].mean() < 0.9:
+            continue
+        for _, other, there, look in ready:
+            both = area & valid & there
+            if other is not image and both.sum() > 0.9 * area.sum() and np.percentile(np.abs(soft - look)[both], 99) < 40:
+                return image, area & valid
+    return None
+
+
 def without_strip(page, source, box, prints, english=None):
     """Take the source edition's closing strip away. Returns the page, or None if that is not safe.
 

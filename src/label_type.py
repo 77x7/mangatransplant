@@ -15,7 +15,9 @@ CAP = 44  # Letters are fitted at least this high.
 FINE = 4  # Pixels of the drawing for one of the page.
 SURE = 0.955  # Agreement with the scan below which the font or the reading is wrong.
 FAR, MEAN = 100, 30  # Largest and mean difference from the scan, once blurred like it.
-TRIED = 6  # Faces fitted closely, after a glance at all.
+ALL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+LETTER = 0.93  # Each letter has to agree this well on its own. One wrong letter hardly changes the whole.
+TRIED = 8  # Faces fitted closely, after a glance at all.
 
 
 def level(image, corners, border=255):
@@ -33,18 +35,21 @@ def level(image, corners, border=255):
     return flat, np.array([[x - a, y - b], [x + a, y - b], [x + a, y + b], [x - a, y + b]]), times * h, move
 
 
-def spellings(fonts, text):
+def spellings(fonts, text, face=0):
     """The ways to write it. Labels use the I with bars inside a word, and OCR miscounts marks."""
     texts = [text]
     if marks := re.search(r"[!?]+$", text):
         core, run = text[: marks.start()], marks[0]
         texts += [core + run[0] * n for n in range(1, 4) if set(run) == {run[0]} and core + run[0] * n != text]
+    # Nobody counts the letters of a scream, OCR neither.
+    for run in re.finditer(r"([A-Z])\1{2,}", text):
+        texts += [text[: run.start()] + run[1] * n + text[run.end() :] for n in (len(run[0]) - 1, len(run[0]) + 1)]
     out = []
     for t in texts:
         small = "".join(c if c == "I" else c.lower() for c in t)
-        out += [t, small, *block_type.forms(fonts, 0, t)]
+        out += [t, small, *block_type.forms(fonts, face, t)]
         out += [block_type.INNER_I.sub(block_type.LONE_I, k) for k in (t, small)]
-    return [t for t in dict.fromkeys(out) if set(t) <= fonts.chars[0] | {" ", block_type.LONE_I}]
+    return [t for t in dict.fromkeys(out) if set(t) <= fonts.chars[face] | {" ", block_type.LONE_I}]
 
 
 def fitted(faces, text, guide, corners, height, outlined=False):
@@ -57,25 +62,169 @@ def fitted(faces, text, guide, corners, height, outlined=False):
     boxes = [(x0, y0 + 0.12 * height, x1, y1 - 0.12 * height)]
     if (box := block_type.ink_box(guide, corners, height)) is not None:
         boxes.insert(0, box)
-    seen = [(max(block_type.glance(f, 0, text, guide, b, target) or 0 for b in boxes), i) for i, f in enumerate(faces)]
-    best = None
+    seen = [(max(block_type.glance(f, k, text, guide, b, target) or 0 for b in boxes), i) for i, (f, k) in enumerate(faces)]
+    options = {}
     for look, i in sorted(seen, reverse=True)[:TRIED]:
         if look < 0.5:
             continue
         for box in boxes:
-            found = block_type.fit_line(faces[i], 0, text, guide, box, target, span=(x0, x1),
-                                        spellings=spellings(faces[i], text))
-            if found and (best is None or found[0] > best[0]):
-                best = *found, faces[i]
-    if best is None or best[0] < 0.75:
-        return None
-    score, line, p, fonts = best
+            found = block_type.fit_line(*faces[i], text, guide, box, target, span=(x0, x1),
+                                        spellings=spellings(faces[i][0], text, faces[i][1]))
+            if found and found[0] >= 0.75:
+                key = i, found[1].marked
+                if key not in options or found[0] > options[key][0]:
+                    options[key] = *found, faces[i][0]
+    best = None
+    for option in sorted(options.values(), key=lambda o: -o[0])[:3]:
+        made = finished(option, target, guide, height, outlined)
+        if made and (best is None or made[0] > best[0]):
+            best = made
+        if best and best[0] > 0.975:
+            break
+    return best
+
+
+def finished(option, target, guide, height, outlined):
+    """One rough fit with every word and letter in its place: (score, face, words, blur) or None."""
+    _, line, p, fonts = option
     words = block_type.fit_words(line, p, target, slack=1.5)
+    if words and block_type.agreement(np.max([w[4] for w in words], axis=0), target, float(np.mean([w[1][7] for w in words]))) < 0.965:
+        words = settled(words, target, 0.7 * height)
     if not words or not outlined and block_type.unprinted(words, guide):
         return None
+    for word, q, shifts, *_ in words:
+        if any(v < LETTER - 0.03 and not clean(word, i, q, shifts, target)
+               for i, v in by_letter(word, q, shifts, target).items()):
+            return None
     cover = np.max([w[4] for w in words], axis=0)
     blur = float(np.mean([w[1][7] for w in words]))
     return block_type.agreement(cover, target, blur), fonts, words, blur
+
+
+def spread(word, q, shifts, target, height):
+    """Give every letter its own place. A letterer spaces an effect by eye, a little wider or closer.
+
+    Returns the shifts, the drawing and its agreement.
+    """
+    shifts, count = np.array(shifts, "f8"), len(word.parts)
+    look = lambda s: word.draw(q[:7], target.shape, s)
+    value = lambda s: block_type.agreement(look(s), target, q[7])
+    best = value(shifts)
+    for span, step, tail in ((0.3, 0.05, True), (0.1, 0.025, True), (0.06, 0.02, False)):
+        moves = [d * height for d in np.arange(-span, span + 1e-6, step) if abs(d) > 1e-6]
+        for i in range(count):
+            for axis in (0, 1, 2) if not tail else (0,):
+                trials = []
+                for d in moves:
+                    s = shifts.copy()
+                    s[i : None if tail else i + 1, axis] += d if axis < 2 else 2 * d / height  # The last is its width.
+                    trials.append((value(s), d, s))
+                score, _, s = max(trials, key=lambda t: t[0])
+                if score > best + 0.0005:
+                    best, shifts = score, s
+    return shifts, word.draw(q[:7], target.shape, shifts, scale=4), best
+
+
+def shaped(word, q, shifts, target):
+    """Size, slant and weight once more, now that the letters stand in their places."""
+    q = np.array(q, "f8")
+    value = lambda k: block_type.agreement(word.draw(k[:7], target.shape, shifts), target, k[7])
+    best = value(q)
+    for scale in (1.0, 0.5):
+        for k, step in ((4, 0.04), (3, 0.03 * q[3]), (2, 0.03 * q[2]), (5, 0.3), (7, 0.15)):
+            for d in (-2, -1, 1, 2):
+                p = q.copy()
+                p[k] += d * step * scale
+                if k == 7 and p[k] < 0.5:
+                    continue
+                if (score := value(p)) > best + 0.0003:
+                    best, q = score, p
+    return q
+
+
+def by_letter(word, q, shifts, target):
+    """The agreement of every letter on its own, as {place in the word: agreement}."""
+    whole = block_type.blurred(word.draw(q[:7], target.shape, shifts), q[7])
+    result = {}
+    for i, c in enumerate(word.text):
+        if c.isalpha():
+            near = cv2.dilate(word.draw(q[:7], target.shape, shifts, only=i), np.ones((5, 5), "uint8")) > 0.3
+            result[i] = float(block_type.cosine(whole[near], target[near])) if near.any() else 0.0
+    return result
+
+
+def clean(word, i, q, shifts, target):
+    """Whether this letter is printed as it is drawn. Strokes of the picture may touch it from outside."""
+    cover = block_type.blurred(word.draw(q[:7], target.shape, shifts, only=i), q[7])
+    near = cover > 0.05
+    return near.any() and float(np.maximum(cover - target, 0)[near].sum() / cover[near].sum()) < 0.15
+
+
+def misprint(word, i, q, shifts, target, zone):
+    """What the drawing has wrong in this zone, in parts of the ink of the letter."""
+    whole = block_type.blurred(word.draw(q[:7], target.shape, shifts), q[7])
+    ink = word.draw(q[:7], target.shape, shifts, only=i).sum()
+    return float(np.abs(whole - target)[zone].sum() / max(ink, 1))
+
+
+def with_letter(word, i, form, q, shifts, height, target):
+    """The word with another form of one letter in the same place: (agreement of the letter, word, shifts) or None."""
+    if form == word.text[i] or form not in word.fonts.chars[word.face]:
+        return None
+    other = block_type.Word(word.fonts, word.face, word.marked[:i] + form + word.marked[i + 1 :])
+    if len(other.parts) != len(word.parts):
+        return None
+    middle = lambda w: np.array([left + field.shape[1] / 2 for field, left, _ in w.parts])
+    moved = np.array(shifts, "f8")
+    moved[:, 0] += q[2] * (middle(word) - middle(other))
+    best = None
+    for axis, reach in ((0, np.arange(-0.24, 0.25, 0.04) * height), (1, np.arange(-0.16, 0.17, 0.04) * height),
+                        (0, np.arange(-0.12, 0.13, 0.04) * height), (2, (0.08, -0.08)), (3, (0.08, -0.08))):
+        start = moved if best is None else best[2]
+        for d in reach:
+            s = start.copy()
+            s[i, axis] += d
+            value = by_letter(other, q, s, target)[i]
+            if best is None or value > best[0]:
+                best = value, other, s
+    return best
+
+
+def settled(words, target, height):
+    """Words whose letters nearly fit, with each letter in its place and in the form which was printed.
+
+    Fonts by hand hold two forms of each letter, as capital and small one. OCR also takes one letter for another.
+    """
+    result = []
+    for word, q, shifts, score, cover in words:
+        shifts, cover, score = spread(word, q, shifts, target, height)
+        if score < 0.975:
+            q = shaped(word, q, shifts, target)
+            shifts, cover, score = spread(word, q, shifts, target, height)
+        each = by_letter(word, q, shifts, target)
+        order = sorted(each, key=each.get)
+        if len(each) > 2 and each[order[0]] < LETTER <= each[order[1]]:
+            # Only a single wrong letter among good ones is a misreading. A stroke of the picture may touch
+            # it, which no letter explains, so what counts is how much more the other one explains.
+            i = order[0]
+            zone = word.draw(q[:7], target.shape, shifts, only=i) > 0.3
+            zone = cv2.dilate(zone.astype("uint8"), np.ones((2 * round(0.2 * height) + 1,) * 2, "uint8")) > 0
+            options = [f for c in ALL if (f := with_letter(word, i, c, q, shifts, height, target))]
+            wrong = lambda w, s: misprint(w, i, q, s, target, zone)
+            if options:
+                _, other, moved = min(options, key=lambda f: wrong(f[1], f[2]))
+                moved, drawing, value = spread(other, q, moved, target, height)
+                if wrong(other, moved) < wrong(word, shifts) - 0.12 and clean(other, i, q, moved, target):
+                    word, shifts, cover, score = other, moved, drawing, value
+        for i in order:
+            now = by_letter(word, q, shifts, target)[i]
+            found = with_letter(word, i, word.text[i].swapcase(), q, shifts, height, target) if now < 0.975 else None
+            if found and found[0] > now + 0.01:
+                moved, drawing, value = spread(found[1], q, found[2], target, height)
+                if value > score + 0.002:
+                    word, shifts, cover, score = found[1], moved, drawing, value
+        result.append((word, q, shifts, score, cover))
+    return result
 
 
 def drawn(words, shape, move, size):
@@ -105,15 +254,18 @@ def composed(ground, field, rim, letter):
     return out * (1 - ink) + letter * ink
 
 
-def set_label(faces, text, ref, ground, corners):
+def set_label(faces, text, ref, ground, corners, sure=SURE):
     """One label on this part of the page: (picture, what the type covers, facts) or (None, None, facts).
 
-    ref is the scan of English, ground the page as sharp as it can be had.
+    facts["ink"] marks the letters themselves within what the type covers.
+
+    ref is the scan of English, ground the page as sharp as it can be had. faces are pairs of a font file
+    and the face in it.
     """
     facts = dict(score=0.0)
     best = None
     for letter in (0, 255):
-        if best and best[0][0] > SURE:
+        if best and best[0][0] > sure:
             break
         guide, flat, height, move = level(ref if letter == 0 else 255 - ref, corners, 255)
         found = fitted(faces, text, guide, flat, height, letter == 255)
@@ -124,7 +276,7 @@ def set_label(faces, text, ref, ground, corners):
     (score, fonts, words, blur), letter, shape, move = best
     facts = dict(score=round(float(score), 4), family=fonts.family, white=letter == 255,
                  glyphs=" ".join(w[0].text for w in words))
-    if score < SURE:
+    if score < sure:
         return None, None, dict(facts, reason="similarity")
     field = drawn(words, shape, move, ref.shape[::-1])
     height = min(cv2.minAreaRect(np.asarray(corners, "f"))[1])
@@ -138,6 +290,16 @@ def set_label(faces, text, ref, ground, corners):
 
     widths = [0, *np.arange(1.0, max(2.0, 0.28 * height), 0.5)]
     rim = min(widths, key=lambda w: float(gap(w)[1][near].mean()))
+    # The fit compares shapes, and heavier letters under less blur look the same to it. But blur keeps the amount
+    # of ink, so the scan tells how heavy they are.
+    fitted_field, about = field, cv2.dilate((field > -0.5).astype("uint8"), np.ones((2 * round(2 * sigma) + 1,) * 2, "uint8")) > 0
+
+    def surplus(grow):
+        made = cv2.GaussianBlur(composed(ground, fitted_field + grow, max(0, rim - grow) if rim else 0, letter), (0, 0), sigma)
+        return abs(float((made - want)[about].sum()))
+
+    grow = min(np.arange(-1.6, 0.45, 0.1), key=surplus)
+    field, rim = fitted_field + grow, max(0.0, rim - grow) if rim else 0
     made, off = gap(rim)
     # Around the letters old ones may look out, which stood a trace beside them. The scan tells where there is
     # paper, or solid black around white letters.
@@ -146,7 +308,7 @@ def set_label(faces, text, ref, ground, corners):
     made = np.where(beside, 255.0 - letter, made)
     # The keyline is part of the type, all else around it stays the drawing.
     zone = (field > -rim - 1) | beside
-    facts.update(rim=float(rim), far=round(float(cv2.blur(off, (5, 5))[zone].max()), 1),
+    facts.update(ink=field > -0.5, rim=round(float(rim), 1), grow=round(float(grow), 1), far=round(float(cv2.blur(off, (5, 5))[zone].max()), 1),
                  mean=round(float(off[zone].mean()), 1))
     if facts["far"] > (1.5 * FAR if score > 0.965 else 1.15 * FAR) or facts["mean"] > MEAN:
         return None, None, dict(facts, reason="stroke mismatch")
@@ -163,7 +325,23 @@ def label_faces(engine):
         return []
     names = {plain(f) for f in engine.search.dialogue} | {"jscottcampbell"}
     names.discard(plain(engine.fonts.family))
-    return [e.fonts for e, _ in engine.search.faces if plain(e.fonts.family) in names]
+    return [(e.fonts, 0) for e, _ in engine.search.faces if plain(e.fonts.family) in names]
+
+
+def dialogue_faces(engine):
+    """Every face the series is lettered in."""
+    if not engine.search:
+        return []
+    names = {plain(f) for f in engine.search.dialogue} - {"jscottcampbell", plain(engine.fonts.family)}
+    return [(engine.fonts, k) for k in range(len(engine.fonts.faces))] + [
+        (e.fonts, 0) for e, _ in engine.search.faces if plain(e.fonts.family) in names]
+
+
+def same_place(a, b):
+    """Whether two boxes are one line which OCR reported twice."""
+    wide, high = min(a[2], b[2]) - max(a[0], b[0]), min(a[3], b[3]) - max(a[1], b[1])
+    size = lambda k: (k[2] - k[0]) * (k[3] - k[1])
+    return wide > 0 and high > 0 and wide * high > 0.75 * max(size(a), size(b))
 
 
 def in_a_balloon(row, others):
@@ -185,19 +363,24 @@ def apply(engine, ref, page, sharp, lines, records, owned, seen):
 
     sharp is the enlarged scan or None. Records of the lines are changed to tell what was done.
     """
-    faces = label_faces(engine)
+    faces, spoken = label_faces(engine), dialogue_faces(engine)
     out, covered = page.copy(), np.zeros(page.shape, bool)
     if not faces:
         return out, covered
     corners = {(text, *box): np.asarray(poly) + box[:2] for text, box, poly, _ in lines}
+    for row in records:
+        if not row.get("accepted") and any(o.get("accepted") and same_place(row["box"], o["box"]) for o in records):
+            row["reason"] = "read twice"
     done = [r for r in records if r.get("accepted") and plain(r.get("family")) not in
-            {plain(f.family) for f in faces}]
+            {plain(f.family) for f, _ in faces}]
     for row in records:
         text = block_type.clean_text(row["text"]).upper().strip()
         points = corners.get((row["text"], *row["box"]))
-        if (row.get("accepted") or points is None or not re.fullmatch(r"[A-Z][A-Z' -]*[A-Z][!?.,-]*", text)
-                or len(text.split()) > 3 or in_a_balloon(row, done)):
+        if row.get("accepted") or row.get("reason") == "read twice" or points is None or not re.fullmatch(r"[.]*[A-Z][A-Z,.' -]*[A-Z][!?.,-]*", text):
             continue
+        # A line of dialogue is in the font of its neighbours, and long enough to prove what it says.
+        talk = in_a_balloon(row, done) or len(text.split()) > 3
+        sure = SURE if not talk and row.get("reason") != "disputed reading" else 0.97
         height = min(cv2.minAreaRect(np.asarray(points, "f"))[1])
         if not 11 <= height <= 110:
             continue
@@ -208,10 +391,17 @@ def apply(engine, ref, page, sharp, lines, records, owned, seen):
             continue
         # The page may show a soft copy of the label. The type goes onto the sharpest drawing there is.
         ground = out[place] if sharp is None else sharpened_copy(out[place], sharp[place])
-        made, zone, facts = set_label(faces, text, ref[place].astype("uint8"), ground, points - (place[1].start, place[0].start))
-        row["label"] = {k: v for k, v in facts.items() if k != "family"}
-        if made is None or (zone & (owned | covered)[place]).any():
+        made, zone, facts = set_label(
+            spoken if talk else faces + spoken, text, ref[place].astype("uint8"), ground, points - (place[1].start, place[0].start), sure)
+        row["label"] = {k: v for k, v in facts.items() if k in ("score", "reason", "far", "mean", "rim", "grow")}
+        if made is None:
             continue
+        taken = (owned | covered)[place]
+        # Lines above each other share their white edge, but never their strokes.
+        if (facts["ink"] & taken & (np.abs(out[place].astype(int) - (0 if not facts["white"] else 255)) < 128)).sum() > 3:
+            row["label"]["reason"] = "neighbor"
+            continue
+        zone = zone & ~taken | facts["ink"]
         out[place] = np.where(zone | (cv2.dilate(zone.astype("uint8"), np.ones((9, 9), "uint8")) > 0) & ~owned[place],
                               made, out[place])
         covered[place] |= zone

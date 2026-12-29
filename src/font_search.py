@@ -24,12 +24,22 @@ def other_cut(family, base, named=()):
     return family != base and family not in named and plain(family) == plain(base)
 
 
+def new_voices_of(catalog, series):
+    path = catalog.with_name(f"voices-{series}.json")
+    return json.loads(path.read_text()) if series and path.is_file() else dict(faces=[], dialogue=[])
+
+
 class FontSearch:
     def __init__(self, inventory, primary, profiles):
         catalog = Path(inventory).resolve()
         seen = set(primary.fonts.face_hashes)
         self.faces = []
         content = json.loads(catalog.read_text())
+        # Voices which turned up in later chapters of the series.
+        later = new_voices_of(catalog, primary.series)
+        content["faces"] = content["faces"] + later["faces"]
+        spoken = content.setdefault("dialogue", {}).get(primary.series, ())
+        content["dialogue"][primary.series] = list(dict.fromkeys([*spoken, *later["dialogue"]]))
         # Optional exact face for condensed narration, confirmed per series.
         # A lookalike from another publisher's book must not pass as exact.
         self.caption = None

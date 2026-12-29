@@ -201,14 +201,14 @@ def families(scores, info):
     return result
 
 
-def voices_beside(main, top, cut, letters=None):
+def voices_beside(main, top, cut, letters=None, sure=SURE):
     """Further fonts with lines of their own beside the main design, and the lines which nobody fits.
 
     top has the scores of each design for each line, cut names the best family of a design for some lines.
     """
     count = len(top[main])
     best = [max(r[i] for r in top.values()) for i in range(count)]
-    wins = lambda d, i: top[d][i] >= SURE and top[d][i] >= best[i] - LEAD and top[d][i] >= top[main][i] + 2 * LEAD
+    wins = lambda d, i: top[d][i] >= sure and top[d][i] >= best[i] - LEAD and top[d][i] >= top[main][i] + 2 * LEAD
     voices, left = [], [i for i in range(count) if top[main][i] < SURE]
     refused = set()
     while left and len(refused) < len(top):
@@ -326,12 +326,16 @@ def strangers(paths, known, files, workers):
     known are the faces of the main font. The lines they do not fit look at every font there is, each
     for itself, as a font which suits one voice suits no other. Returns family: [(path, style)].
     """
+    return voices_among(sample(paths, transplant.EnglishWords(paths).result(), 200, 4), known, files, workers)
+
+
+def voices_among(lines, known, files, workers, sure=SURE):
+    """The same among these lines."""
     global _lines
-    before = _lines
+    before, _lines = _lines, lines
     try:
-        _lines = sample(paths, transplant.EnglishWords(paths).result(), 200, 4)
         ours = table(known, list(range(len(_lines))), "all", workers)
-        own = [max(s[i] or 0 for s in ours.values()) for i in range(len(_lines))]
+        own = [max((s[i] or 0 for s in ours.values()), default=0) for i in range(len(_lines))]
         # Large and long lines tell most.
         odd = sorted((i for i, v in enumerate(own) if v < SURE - .015),
                      key=lambda i: -_lines[i]["letters"] * min(_lines[i]["size"], 40))
@@ -355,7 +359,7 @@ def strangers(paths, known, files, workers):
         top = {d: [max(rows[f][i] for f in cuts) for i in everyone] for d, cuts in designs.items()}
         top["(main)"] = own
         cut = lambda d, lines: max(designs[d], key=lambda f: float(np.mean([rows[f][i] for i in lines])))
-        voices, _ = voices_beside("(main)", top, cut, [r["letters"] for r in _lines])
+        voices, _ = voices_beside("(main)", top, cut, [r["letters"] for r in _lines], sure)
         note("voices:", ", ".join(voices) or "none")
         # All cuts of a voice take part, for its bold and italic words.
         siblings = defaultdict(dict)
