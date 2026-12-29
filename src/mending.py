@@ -15,7 +15,7 @@ LARGEST = 0.25  # Share of a page. With more than this from English, the page is
 WHOLE_PAGE = ("page size", "altered title page", "not aligned", "page left out")
 
 
-def spots(ours, source, seen, findings, records, reach):
+def spots(ours, source, ref, seen, findings, records, reach):
     """What to take from English around the findings: what was changed there, and every line it touches."""
     changed = cv2.dilate((cv2.absdiff(ours, source) > 40).astype("uint8"), np.ones((9, 9), "uint8"))
     _, labels = cv2.connectedComponents(changed)
@@ -33,6 +33,20 @@ def spots(ours, source, seen, findings, records, reach):
             if area[y:v, x:u].any():
                 area[max(0, y - 6) : v + 6, max(0, x - 6) : u + 6] = True
     area = cv2.morphologyEx(area.astype("uint8"), cv2.MORPH_CLOSE, np.ones((25, 25), "uint8"))
+    # The lines of a screen do not meet between two editions, so a picture is mended as a whole or not.
+    if area.any():
+        n, labels = cv2.connectedComponents(mixed_art.pictures(source, ref, seen, area > 0).astype("uint8"))
+        size, hit = np.bincount(labels.ravel(), minlength=n), np.bincount(labels[area > 0], minlength=n)
+        words = np.zeros(area.shape, bool)
+        for r in records:
+            if r.get("box"):
+                x, y, u, v = (max(0, int(c)) for c in r["box"])
+                words[y:v, x:u] = True
+        # A block of words differs everywhere as well, but its lines can be mended one by one.
+        spoken = np.bincount(labels[words], minlength=n)
+        whole = (size > mixed_art.DRAWN) & (hit > 0.5 * size) & (spoken < 0.25 * size)
+        whole[0] = False
+        area |= whole[labels].astype("uint8")
     # An island of the old page in the middle of what is mended would be a patch itself.
     n, labels, stats, _ = cv2.connectedComponentsWithStats((area == 0).astype("uint8"), connectivity=4)
     height, width = area.shape
@@ -62,7 +76,7 @@ def mended(ours, source, ref, seen, findings, records, reach=40, enlarged=None):
     """
     if any(f["kind"] in WHOLE_PAGE for f in findings):
         return None
-    area = spots(ours, source, seen, findings, records, reach)
+    area = spots(ours, source, ref, seen, findings, records, reach)
     if not area.any() or area.mean() > LARGEST:
         return None
     sharp = same_print(source, ref, area)

@@ -465,13 +465,19 @@ def clean_outlines(page, ref, source, lines, covered, keep=None):
     out = np.where(joined[parts] & ~fixed, 255, page).astype("uint8")
     # Fine dark lines beside a letter which neither the scan nor the foreign print has.
     rim, want = qa.grow(letter, 16) & ~fixed, soft(ref, 1.2)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((ref < 180).astype("uint8"))
+    round_ = (stats[:, 4] >= 6) & (np.maximum(stats[:, 2], stats[:, 3]) <= 11) & (stats[:, 4] > 0.5 * stats[:, 2] * stats[:, 3])
+    round_[0] = False
+    shown = qa.grow((round_ & (np.bincount(labels[boxes], minlength=n) > 0.7 * stats[:, 4]))[labels], 1)
     for dark in (150, 170, 120):
         drop = want - soft(out, 1.2)
         count, parts, sizes, _ = cv2.connectedComponentsWithStats(((out < dark) & rim).astype("uint8"))
         area = np.maximum(1, sizes[:, 4])
         crumb = ((np.maximum(sizes[:, 2], sizes[:, 3]) >= 4) & (area < 200)
                  & (np.bincount(parts.ravel(), drop.ravel(), minlength=count) / area > 26)
-                 & (np.bincount(parts[print_], minlength=count) / area < 0.5))
+                 & (np.bincount(parts[print_], minlength=count) / area < 0.5)
+                 # The last dot of an ellipsis is as small as a crumb, but the scan has it as well.
+                 & (np.bincount(parts[shown], minlength=count) / area < 0.5))
         crumb[0] = False
         out = np.where(qa.grow(crumb[parts], 1) & rim & (out < want), 255, out).astype("uint8")
     return out

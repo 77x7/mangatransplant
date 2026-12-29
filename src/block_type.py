@@ -650,13 +650,18 @@ def place_ellipsis(word, p, target, shifts, pieces, run, height):
     m = max(4, round(0.45 * height))
     sl = np.s_[max(0, ys.min() - m) : ys.max() + m, max(0, xs.min() - m) : xs.max() + m]
     clear = cv2.dilate(rest[sl], np.ones((3, 3), "uint8")) < 0.1
-    gap = 0.5 * p[2] * (word.parts[run + 2][1] - word.parts[run][1])
+    at = np.array([p[2] * word.parts[i][1] + shifts[i, 0] for i in dots])
+    gap = 0.5 * (at[2] - at[0])
+    if np.ptp(np.diff(at)) > 0.2 * max(1.0, np.diff(at).max()):
+        # A font can pull the first dot below a Y. In print all three stand at the same distance.
+        gap = float(np.diff(at).max())
+    uneven = at[1] + gap * np.arange(-1, 2) - at
 
     def error(move):
         dx, dy, stretch = move
         s = shifts.copy()
         for k, i in enumerate(dots):
-            s[i, 0] += dx + (k - 1) * (stretch - 1) * gap
+            s[i, 0] += dx + uneven[k] + (k - 1) * (stretch - 1) * gap
             s[i, 1] += dy
         drawn = [word.draw(p[:7], target.shape, s, only=i) for i in dots]
         cover = np.maximum(rest, np.max(drawn, axis=0))
