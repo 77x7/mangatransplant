@@ -353,6 +353,14 @@ def is_logo(line, series):
     return bool(series) and line[3] > 50 and difflib.SequenceMatcher(None, text, series.lower()).ratio() > 0.8
 
 
+def shows(page, guide):
+    """Where the page has a screen of dots which is as dark as the guide."""
+    level = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 3)
+    mean = cv2.blur(page.astype("f"), (7, 7))
+    dots = np.sqrt(np.maximum(0, cv2.blur(page.astype("f") ** 2, (7, 7)) - mean ** 2)) > 12
+    return dots & (np.abs(level(page) - level(guide)) < 14)
+
+
 def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarged=None):
     """Replace the fill under removed foreign lettering by print of the same page.
 
@@ -399,7 +407,12 @@ def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarge
     hole |= own
     out, real = print_quilt.rebuild(source, plain, page, hole, bare, lines=drawn, under=None if enlarged is None else (
         enlarged[0], enlarged[1] & ~own))
-    out = np.where(own, np.rint(out * (1 - ink)), out).astype("uint8")
+    # Without print the bare tone of the scan would show, a flat patch in a screen of dots. The page can
+    # have its dots there already, and even the line.
+    bare_tone = own & ~real
+    out = np.where(bare_tone & shows(page, plain), page, out)
+    out = np.where(own, np.rint(out * (1 - ink)), out)
+    out = np.where(bare_tone & shows(page, ref), page, out).astype("uint8")
     return out, dict(rebuilt=size, **({} if given is None else dict(donated=round(float(given.sum()) / size, 3), lent=given & ~hole)),
                      real_print=round(float(real[hole].mean()), 3) if hole.any() else 0.0)
 
@@ -453,6 +466,20 @@ def flat_grey(image):
     return cv2.dilate(((low > 30) & (high < 225) & (high - low < 40)).astype("uint8"), ones) > 0
 
 
+def newly_dotted(page, original, guide):
+    """Where dots as dark as English took the place of a smooth patch. Print has dots wherever it is grey."""
+    def spread(image, size):
+        a = image.astype("f")
+        return np.sqrt(np.maximum(0, cv2.blur(a * a, (size, size)) - cv2.blur(a, (size, size)) ** 2))
+
+    wide = [cv2.GaussianBlur(image.astype("f"), (0, 0), 4) for image in (page, original, guide)]
+    off = [cv2.blur(np.abs(image - wide[2]), (15, 15)) for image in wide[:2]]
+    grey = cv2.blur(original.astype("f"), (5, 5))
+    smooth = (spread(original, 5) < 14) & (grey > 90) & (grey < 247)
+    return (qa.grow(smooth, 4) & (spread(page, 9) > 25) & (off[0] < off[1] + 10)
+            & (wide[2] > 90) & (wide[2] < 247))
+
+
 def harmed(page, original, guide, lent=None):
     """Where a repair fits English clearly worse than what the first pass had there.
 
@@ -490,6 +517,7 @@ def harmed(page, original, guide, lent=None):
     worse |= (spread0 > 40) & (spread < 0.7 * spread0) & (tone > tone0 - 2) & own
     # A soft copy of a crisp line follows the soft scan better, and is still worse print.
     worse |= (grey > 0.3) & (grey > 1.5 * grey0) & (fine0 > 1.3 * fine) & (tone > tone0 - 12) & own
+    worse &= ~newly_dotted(page, original, guide)
     # Soft fill of the first pass follows a soft guide well, and is still wrong.
     out[sl] = worse & (changed[sl] > 0) & ~(cv2.dilate(before.astype("uint8"), np.ones((9, 9), "uint8")) > 0)
     return out
@@ -540,7 +568,7 @@ def without_harm(page, original, guide, lent=None):
     n, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(changed, np.ones((3, 3), "uint8")))
     small = np.bincount(labels[worse], minlength=n) > 0.4 * stats[:, 4]
     small[0] = False
-    back = small[labels] | qa.grow(worse, 6)
+    back = (small[labels] | qa.grow(worse, 6)) & ~newly_dotted(page, original, guide)
     return np.where(back, original, page)
 
 

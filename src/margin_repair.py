@@ -132,12 +132,40 @@ def tidy_lines(lines, guide=None):
                    and y - 20 < o[1][1] < v and cuts(o) < 0.1 * (o[1][2] - o[1][0]) for o in result)
 
     result = [line for line in without_outliers(result) if not oversized(line)]
-    result = continued_words(result)
+    result = opened_brackets(continued_words(result))
     if guide is not None:
         result = [full_height(guide, line, result) or line for line in result]
         result = [line for line in result if not drawn_letter(guide, line, result)]
         result = [leading_marks(guide, line) or line for line in result]
         result = [trailing_dots(guide, line) or line for line in result]
+    return result
+
+
+def opened_brackets(lines):
+    """The lines with an opening bracket which was read as the C of a word there is none of, (TRAINED as CTRAINED.
+
+    Its closing bracket has to follow on the line or below it, with nothing which opens it.
+    """
+    from block_type import vocabulary
+
+    def closed(line):
+        x, y, u, v = line[1]
+        below = [o for o in lines if o is not line and min(o[1][2], u) - max(o[1][0], x) > 0.5 * min(o[1][2] - o[1][0], u - x)
+                 and 0.5 * line[3] < o[1][1] - y < 9 * line[3]]
+        for o in [line, *sorted(below, key=lambda o: o[1][1])]:
+            if "(" in o[0]:
+                return False
+            if ")" in o[0]:
+                return True
+        return False
+
+    result = []
+    for line in lines:
+        word = re.match(r"C([A-Z]{2,})(?![A-Za-z'’-])", line[0])
+        known = vocabulary()
+        if word and word[0].lower() not in known and word[1].lower() in known and closed(line):
+            line = ("(" + line[0][1:], *line[1:])
+        result.append(line)
     return result
 
 
