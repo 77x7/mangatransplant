@@ -1618,6 +1618,47 @@ def without_end_matter(source, art, ref, hidden, shown, words):
     return out
 
 
+def foreign_dots(page, source, ref, rows, seen):
+    """The dots of foreign words which stand on a line of their own, so that no one reads them.
+
+    Three of the same size in a row on bare paper, close to foreign words, where English shows only paper.
+    """
+    out = np.zeros(page.shape, bool)
+
+    def gone(r):  # A name which is written the same stays as it is, and so do its dots.
+        x, y, u, v = (max(0, round(k)) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+        ink = source[y:v, x:u] < 128
+        return len(r["text"]) > 2 and ink.any() and (page[y:v, x:u][ink] > 128).mean() > 0.15
+
+    rows = [r for r in rows if gone(r)]
+    n, labels, stats, middle = cv2.connectedComponentsWithStats((source < 128).astype("uint8"))
+    x, y, w, h, area = stats.T
+    small = (w >= 3) & (h >= 3) & (w <= 22) & (h <= 22) & (np.abs(w - h) <= 3) & (area > 0.55 * w * h)
+    small[0], dots = False, []
+    bare = np.where(qa.grow(small[labels], 2), 255, source)  # The next dot can be very close.
+    for k in np.nonzero(small)[0]:
+        box = np.s_[max(0, y[k] - 4) : y[k] + h[k] + 4, max(0, x[k] - 4) : x[k] + w[k] + 4]
+        own = labels[box] == k
+        if (seen[box].all() and ref[box].min() > 215 and bare[box].min() > 200
+                and np.abs(page[box].astype("f") - source[box])[own].mean() < 30):
+            dots.append(k)
+    dots.sort(key=lambda k: (round(middle[k][1] / 8), middle[k][0]))
+    for k in dots:
+        size = max(w[k], h[k])
+        line = [j for j in dots if abs(middle[j][1] - middle[k][1]) < 0.4 * size and abs(w[j] - w[k]) <= 2
+                and 0 <= middle[j][0] - middle[k][0] < 8 * size]
+        line.sort(key=lambda j: middle[j][0])
+        steps = np.diff([middle[j][0] for j in line[:3]])
+        if len(line) < 3 or steps.max() > 1.3 * steps.min() or steps.max() > 4 * size:
+            continue
+        cx, cy = middle[line[1]]
+        if any(r["x"] - 0.5 * r["h"] < cx < r["x"] + r["w"] + 0.5 * r["h"] and -2.5 * r["h"] < cy - r["y"] < 3.5 * r["h"]
+               for r in rows):
+            for j in line[:3]:
+                out |= labels == j
+    return qa.grow(out, 2) if out.any() else out
+
+
 def before_the_end(source, rows, lines, ref, seen, enlarged):
     """(the foreign page without its end badge and the words around it, its other rows, where they were), or None.
 
@@ -1997,6 +2038,12 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             np.abs(out.astype("f") - sources[own]) < 24) & (out < 250) if keep_sfx else settled_corner)
         made = np.where(seen, made, out)
         before, out = np.where(made != out, made, before), made
+    if sources and same and found:
+        left = foreign_dots(out, sources[own], np.clip(ref, 0, 255).astype("uint8"), found[own], seen)
+        if left.any():
+            report["foreign_dots"] = int(left.sum())
+            out = np.where(left, 255, out).astype(out.dtype)
+            before = np.where(left, out, before)  # This is no stray typesetting.
     near = type_area(page.shape, lines)
     changed = out != before
     out, report["put_back"] = without_stray(out, before, changed & ~near)

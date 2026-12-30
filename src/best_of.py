@@ -207,6 +207,8 @@ def page(job):
     # An earlier version has crumbs along the outlines of its letters, which must not come back with a spot.
     old = np.where(seen & ~corner, retype.clean_outlines(
         old, guide_, source, lines, np.zeros(new.shape, bool), (cv2.absdiff(old, source) < 24) & (old < 250)), old)
+    if job.get("read") is not None:
+        old = np.where(retype.foreign_dots(old, source, guide_, job["read"], seen), 255, old).astype(old.dtype)
     out, taken = joined(np.where(corner, new, old), new, spots(
         np.where(corner, new, old), new, guide_, source, seen, kept,
         retype.near_words(new.shape, job["read"], wide=True) if job.get("read") is not None else None))
