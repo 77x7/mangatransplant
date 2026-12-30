@@ -5,6 +5,8 @@ import re
 import cv2
 import numpy as np
 
+import safe_cv  # noqa: F401
+
 
 def gray(img):
     return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img

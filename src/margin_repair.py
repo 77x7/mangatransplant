@@ -328,7 +328,9 @@ def leading_marks(guide, line):
             q[:2, 1].mean() - q[2:, 1].mean()) > min(0.5 * h, 0.12 * (q[2:, 0].max() - left)):
         return None
     a, b = max(0, int(left - 2.4 * h)), max(0, int(top - 0.3 * h))
-    crop = guide[b : int(base + 0.4 * h), a : int(left + 0.6 * h)]
+    crop = guide[b : max(0, int(base + 0.4 * h)), a : max(0, int(left + 0.6 * h))]
+    if not crop.size:
+        return None  # The word lies past the edge of the page.
     n, labels, stats, centers = cv2.connectedComponentsWithStats((crop < 140).astype("uint8"))
     # The first letter gives the exact height and start of the row.
     letters = [k for k in range(1, n) if stats[k, 3] > 0.5 * h and stats[k, 0] + a > left - 0.4 * h

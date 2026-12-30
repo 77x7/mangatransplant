@@ -28,6 +28,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))  # Also with python -P.
 import native
 import page_workers
+import safe_cv  # noqa: F401
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 WORK_W = 900  # width used for feature matching
