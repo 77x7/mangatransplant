@@ -8487,6 +8487,7 @@ def latin_leftover(seg, src_segs, en_blob):
 
 ART_DIFF = 50       # blurred grey difference that counts as "not the same art"
 ART_MIN_FRAC = 0.04  # a box where less than this fraction differs from the English page is shared art
+ART_SAME = 0.85     # likeness of the same art in both editions (.98); other words there reach .51 at most
 
 
 def shared_art(img, en_all, en_valid, seg):
@@ -8501,7 +8502,15 @@ def shared_art(img, en_all, en_valid, seg):
         return False
     g = lambda im: cv2.GaussianBlur(cv2.cvtColor(im[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), 2)
     d = np.abs(g(img) - g(en_all)) > ART_DIFF
-    return float(d[v].mean()) < ART_MIN_FRAC
+    if float(d[v].mean()) < ART_MIN_FRAC:
+        return True
+    # Small letters drawn into the art (a name on a cap) lie a few pixels off between the editions.
+    if min(x1 - x0, y1 - y0) < 12 or not (en_valid[y0:y1, x0:x1] > 0).all():
+        return False
+    soft = lambda im: cv2.GaussianBlur(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY), (0, 0), 1.5)
+    near = soft(en_all[max(0, y0 - 6):y1 + 6, max(0, x0 - 6):x1 + 6])
+    own = soft(img[y0:y1, x0:x1])
+    return own.std() > 10 and cv2.minMaxLoc(cv2.matchTemplate(near, own, cv2.TM_CCOEFF_NORMED))[1] > ART_SAME
 
 
 def read_ahead(pages):
