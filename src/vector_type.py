@@ -1093,6 +1093,7 @@ class Typesetter:
                 block_type.recover(self, ref, image, lines, records, allowed, owned)
                 block_type.finish_marks(self, ref, image, lines, records, allowed, owned)
                 block_type.even_weight(self, ref, image, lines, records, allowed, owned)
+                block_type.one_weight(self, ref, image, lines, records, allowed, owned)
                 import neighbour_type
                 neighbour_type.apply(self, ref, image, lines, records, allowed, owned,
                                      [line for line in original if (line[0], *line[1]) in blocked])

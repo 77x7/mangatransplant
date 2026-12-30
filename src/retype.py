@@ -1698,13 +1698,23 @@ def foreign_dots(page, source, ref, rows, seen):
     return qa.grow(out, 2) if out.any() else out
 
 
-def end_words(source, rows, page):
+def end_words(source, rows, page, story=()):
     """Where foreign closing words stand on a drawing or on black and page still shows them, or None.
 
-    On plain paper they are cleared without a look at any drawing.
+    On plain paper they are cleared without a look at any drawing. A notice beside them, such as one about
+    a pause, can still stand when they are gone. story are the boxes of the English dialogue.
     """
     marks = [r for r in rows if r["y"] > 0.85 * len(source) and transplant.SRC_END.search(r["text"])]
-    if not marks or caption_gone(page, source, rows) or closing.own_plate(source, rows):
+    if not marks or closing.own_plate(source, rows):
+        return None
+
+    def stands(r):
+        x, y, u, v = (round(max(0, k)) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+        if y < 0.85 * len(source) or any(min(u, c) > max(x, a) and min(v, d) > max(y, b) for a, b, c, d in story):
+            return False
+        return bool(final_check.words(r["text"])) and cv2.absdiff(page[y:v, x:u], source[y:v, x:u]).mean() < 12
+
+    if caption_gone(page, source, rows) and not any(map(stands, rows)):
         return None
     words = np.zeros(source.shape, bool)
     for r in marks:
@@ -1720,13 +1730,12 @@ def before_the_end(source, rows, lines, ref, seen, enlarged, page):
 
     English shows the drawing there, except under a small plate of its own.
     """
-    badge = transplant.source_badge(source)
+    badge, plate = transplant.source_badge(source), closing.plate_lines(source.shape, lines)
     if badge is None:
-        badge = end_words(source, rows, page)
+        badge = end_words(source, rows, page, [r[1] for k, r in enumerate(lines) if k not in plate])
     if badge is None:
         return None
     strip = closing.strip_of(ref, lines, 14)
-    plate = closing.plate_lines(source.shape, lines)
     inside = lambda b: strip[max(0, b[1]) : b[3], max(0, b[0]) : b[2]].mean() > 0.5
     hidden, marks = closing.end_matter(source, badge, rows, [
         r[1] for k, r in enumerate(lines) if k not in plate and not inside(r[1])])

@@ -231,7 +231,12 @@ def with_english_pictures(ours, source, ref, seen, boxes, sharp=None, first=None
     kept = same_drawing(source, ref, area, boxes)
     if kept.sum() < MOSTLY * area.sum():
         # Scraps of print within a picture which English draws otherwise would only add borders to it.
-        return blended(ours, ref if sharp is None else sharp, area), area
+        picture = ref if sharp is None else sharp
+        if sharp is not None:
+            # Around it both show the same drawing. That tells how hard and how dark this print is.
+            same = seen & ~area & (np.abs(soft(source, 3) - soft(ref, 3)) < 14) & (cv2.absdiff(ours, source) < 24)
+            picture = as_soft(picture, source, area, same)
+        return blended(ours, picture, area), area
     picture = in_step(ref if sharp is None else sharp, source, area, kept, boxes,
                       labels=cv2.dilate(small_labels(source, ref, area).astype("uint8"), np.ones((9, 9), "uint8")) > 0)
     if sharp is not None and kept.any():

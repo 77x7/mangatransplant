@@ -1857,17 +1857,95 @@ def even_weight(engine, ref, image, lines, records, allowed, owned):
         if "Bold" in face and trials[1][0] < trials[0][0] + 0.01:
             continue  # A single bold line is emphasis, unless the print clearly says otherwise.
         score, _, cover, words = trials[1]
-        trial = image[y:v, x:u].copy()
-        trial[qa.grow(trial < 200, 1) & qa.grow(cover > 0.3, 3) & owned[y:v, x:u]] = 255
-        free = allowed[y:v, x:u] | owned[y:v, x:u]
-        zone = paint(trial, guide, cover, free, np.zeros_like(free))
-        if zone is None or quality(guide, trial, cover, poly, height)[0]:
-            continue
-        image[y:v, x:u] = trial
-        owned[y:v, x:u] |= zone
-        row.update(face=usual, score=round(score, 5), glyphs=" ".join(w[0].text for w in words),
-                   metrics=quality(guide, trial, cover, poly, height)[1])
-        row.setdefault("search", {})["decision"] = "even weight"
+        set_again(row, usual, score, cover, words, ref, image, geo, allowed, owned)
+
+
+def set_again(row, face, score, cover, words, ref, image, geo, allowed, owned, why="even weight"):
+    """Set a line which stands already in another weight. Returns whether that came out well."""
+    (poly, height), (x, y, u, v) = geo, row["box"]
+    guide, trial = ref[y:v, x:u], image[y:v, x:u].copy()
+    trial[qa.grow(trial < 200, 1) & qa.grow(cover > 0.3, 3) & owned[y:v, x:u]] = 255
+    free = allowed[y:v, x:u] | owned[y:v, x:u]
+    zone = paint(trial, guide, cover, free, np.zeros_like(free))
+    if zone is None:
+        return False
+    errors, metrics = quality(guide, trial, cover, poly, height)[:2]
+    if errors:
+        return False
+    image[y:v, x:u] = trial
+    owned[y:v, x:u] |= zone
+    row.update(face=face, score=round(score, 5), glyphs=" ".join(w[0].text for w in words), metrics=metrics)
+    row.setdefault("search", {})["decision"] = why
+    return True
+
+
+def balloons(rows):
+    """Lines which stand below each other, as lists."""
+    rows, groups = sorted(rows, key=lambda r: r["box"][1]), []
+    for row in rows:
+        x, y, u, v = row["box"]
+        for group in groups:
+            a, b, c, d = group[-1]["box"]
+            if (0.3 * (d - b) < y - b < 1.4 * (d - b)
+                    and min(u, c) - max(x, a) > 0.4 * min(u - x, c - a)):
+                group.append(row)
+                break
+        else:
+            groups.append([row])
+    return groups
+
+
+def one_weight(engine, ref, image, lines, records, allowed, owned):
+    """Set all lines of a balloon in one weight where the scan shows no difference between them.
+
+    Some prints are heavier than the regular font and lighter than the bold one. Line by line the choice
+    is a guess then, and it changes from one line to the next. Real emphasis is darker in the scan too.
+    """
+    fonts = engine.fonts
+    geometry = {(t, *box): (p, h) for t, box, p, h in lines}
+    pairs = {"Regular": "Bold", "Italic": "Bold Italic"}
+    pairs = {a: b for a, b in pairs.items() if a in fonts.styles and b in fonts.styles}
+    for light, heavy in pairs.items():
+        rows = [r for r in records if r.get("accepted") and r.get("family") == fonts.family
+                and r.get("face") in (light, heavy) and (r["text"], *r["box"]) in geometry
+                and horizontal(geometry[(r["text"], *r["box"])][0])]
+        for group in balloons(rows):
+            if len({r["face"] for r in group}) < 2:
+                continue
+            seen = []
+            for row in group:
+                poly, height = geometry[(row["text"], *row["box"])]
+                x, y, u, v = row["box"]
+                guide = ref[y:v, x:u]
+                target, ink, trials = lettering_only(guide, poly), ink_box(guide, poly, height), {}
+                for face in (light, heavy) if ink is not None else ():
+                    fit = fit_line(fonts, fonts.styles.index(face), row.get("reading") or clean_text(row["text"]), guide,
+                                   ink, target, poly_slope(poly), span=poly_span(poly))
+                    words = fit and fit_words(fit[1], fit[2], target)
+                    if words:
+                        cover = np.max([w[4] for w in words], axis=0)
+                        trials[face] = min(w[3] for w in words), cover, words, float(np.median([w[1][5] for w in words]))
+                if len(trials) == 2:
+                    seen.append((row, trials))
+            # How much the strokes of the regular font have to grow to be as wide as the printed ones.
+            tones = {face: [t[light][3] for r, t in seen if r["face"] == face] for face in (light, heavy)}
+            if not all(tones.values()):
+                continue
+            step = float(np.median([t[light][3] - t[heavy][3] for _, t in seen]))
+            apart = float(np.median(tones[heavy]) - np.median(tones[light]))
+            if step <= 0 or apart > 0.55 * step:
+                continue
+            usual = max((light, heavy), key=lambda face: np.mean([t[face][0] for _, t in seen]))
+            # The width of one line alone is a guess as well. All of them together tell it.
+            grown = float(np.median([t[usual][3] for _, t in seen]))
+            for row, trials in seen:
+                score, cover, words, own = trials[usual]
+                if abs(own - grown) > 0.55 * step:
+                    continue  # This one is printed darker or lighter than the rest.
+                cover = np.max([w[0].draw((*w[1][:5], grown, w[1][6]), cover.shape, w[2]) for w in words], axis=0)
+                if score > 0.93 and score > trials[light if usual == heavy else heavy][0] - 0.02:
+                    set_again(row, usual, score, cover, words, ref, image, geometry[(row["text"], *row["box"])],
+                              allowed, owned, "one weight")
 
 
 def finish_marks(engine, ref, image, lines, records, allowed, owned):
