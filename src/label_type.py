@@ -437,15 +437,20 @@ def sharpened_copy(page, sharp, ref):
 def sharper_lines(page, sharp, ref, lines, records, covered, seen):
     """The same around every line which could not be set, wherever it lies. Returns the page and their number."""
     out, count = page.copy(), 0
-    unset = {(r["text"], *r["box"]) for r in records if not r.get("accepted")}
+    done = {(r["text"], *r["box"]) for r in records if r.get("accepted")}
+    known = {(r["text"], *r["box"]) for r in records}
     for text, box, poly, height in lines:
-        if (text, *box) not in unset or not 11 <= height <= 160:
+        if (text, *box) in done or not 11 <= height <= 160:
             continue
         zone = np.zeros(page.shape, "uint8")
         cv2.fillConvexPoly(zone, np.asarray(poly, "int32") + np.int32(box[:2]), 1)
         zone = cv2.dilate(zone, np.ones((2 * round(0.35 * height) + 1,) * 2, "uint8")) > 0
         x, y, w, h = cv2.boundingRect(zone.astype("uint8"))
         place = np.s_[y : y + h, x : x + w]
+        # Very short lines have no record. In a drawing they are often no words at all.
+        if (text, *box) not in known and (
+                len(re.sub(r"\W", "", text)) < 2 or (ref[place][zone[place]] > 215).mean() < 0.5):
+            continue
         better = sharpened_copy(out[place], sharp[place], ref[place])
         use = zone[place] & seen[place] & ~covered[place] & (better != out[place])
         if use.sum() > 30:

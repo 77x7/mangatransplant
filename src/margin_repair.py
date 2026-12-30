@@ -114,6 +114,7 @@ def tidy_lines(lines, guide=None):
         clean = re.sub(r"[。、]+$", "", text)
         clean = re.sub(r"^[|_¦]\s*|\s*[|_¦]$", "", clean)
         clean = re.sub(r"\.{4,}", "...", clean).strip()
+        clean = re.sub(r"(?<=[A-Z]{2}I)W\b(?!')", "N'", clean)  # No word ends like that, but ASKIN' does.
         # A drawn line above one of its dots makes a mark of it, RAAAAH..!. for RAAAAH...
         clean = re.sub(r"(?<=[A-Za-z])(?:\.{1,2}[!|:;']\.{1,2}|[!|:;']\.{2})$", "...", clean)
         result.append((clean or text, *rest))

@@ -11,6 +11,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import zipfile
@@ -1521,7 +1522,10 @@ def restore_lettering(page, ref, lines, scan, kept=None, effects=None, first=Non
                        for move in [(a, b) for a in range(-2, 3) for b in range(-2, 3)])
 
         lost = missing(page)
-        whole.append(first is not None and ink.any() and missing(first) < 0.05)
+        # Specks of a screen between the letters are no better than a hole in one.
+        paper = zone & (cv2.erode(ref[sl], np.ones((5, 5), "uint8")) > 215)
+        dirty = first is not None and paper.sum() > 30 and (first[sl][paper] < 190).mean() > 0.04
+        whole.append(first is not None and ink.any() and missing(first) < 0.05 and not dirty)
         zones.append((sl, zone, h))
         foreign = kept is not None and zone.any() and (cv2.absdiff(page[sl], kept[sl])[zone] > 40).mean() < 0.02
         broken.append(lost >= 0.05 and not foreign)
@@ -1541,6 +1545,11 @@ def restore_lettering(page, ref, lines, scan, kept=None, effects=None, first=Non
                 broken[j] = True
                 waiting.append(j)
     for (sl, zone, _), bad, good in zip(zones, broken, whole):
+        if bad and not good:
+            # A comma reaches below the line. On plain paper the scan can show that as well.
+            ring = qa.grow(zone, max(1, round(0.25 * h))) & ~zone
+            if ring.any() and (ref[sl][ring] > 215).mean() > 0.8:
+                zone = zone | ring
         if bad:
             out[sl][zone] = (first if good else scan)[sl][zone]
     return out, sum(broken)
@@ -1990,7 +1999,9 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
                                reader=lambda g, l: second_reader.check(g, l, 2))
     covered = getattr(typesetter, "owned", out != before)
     if enlarged is not None and sources:
-        lifted, report["enlarged_lines"] = soft_lines(out, enlarged, ref, records, seen)
+        known = {(r["text"], *r["box"]) for r in records}
+        lifted, report["enlarged_lines"] = soft_lines(out, enlarged, ref, records + [
+            dict(box=r[1]) for r in lines if (r[0], *r[1]) not in known and len(re.sub(r"\W", "", r[0])) > 1], seen)
         lifted = np.where(covered, out, lifted)  # Never over a neighbour which was set.
         before = np.where(lifted != out, lifted, before)
         out = lifted
