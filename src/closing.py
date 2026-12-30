@@ -508,11 +508,29 @@ def redraw(image, hole, pad=160):
     torch, model = net()
     with torch.no_grad():
         got = model(torch.from_numpy(np.repeat(a[None, None], 3, 1)), torch.from_numpy(b[None, None]))
-    got = got[0].mean(0).numpy()[: len(part), : part.shape[1]] * 255
+    got = as_hard(got[0].mean(0).numpy()[: len(part), : part.shape[1]] * 255, part, mask)
     out = image.copy()
     out[top : ys.max() + pad, left : xs.max() + pad][mask] = (
         np.where(got < 8, 0, np.where(got > 247, 255, got))[mask].round())  # Paper and ink are plain.
     return out
+
+
+def as_hard(drawn, print_, hole):
+    """What the model drew, with edges as hard as the print around it where that is solid ink on paper.
+
+    The model leaves a grey smear between strokes. Dots of a screen and pale lines are grey themselves and stay so.
+    """
+    known = (~hole).astype("f")
+    share = lambda ink: cv2.GaussianBlur(ink * known, (0, 0), 20)
+    solid = share((print_ < 45).astype("f")) / np.maximum(share((print_ < 210).astype("f")), 1e-3)
+    # Only a screen has pale dots all over. Hardened they would vanish. The soft edge of a stroke is pale as well.
+    # In the middle of a wide gap only the print further away can tell.
+    near = lambda what: sum(w * cv2.GaussianBlur((what & apart).astype("f") * known, (0, 0), s) for s, w in ((10, 1), (22, 0.2)))
+    apart = ~qa.grow(print_ < 90, 2)
+    pale = near((print_ > 140) & (print_ < 245)) / np.maximum(near(print_ > 140), 1e-3)
+    amount = np.clip((solid - 0.45) / 0.2, 0, 1) * np.clip((0.3 - pale) / 0.12, 0, 1)
+    hard = np.clip((cv2.GaussianBlur(drawn.astype("f"), (0, 0), 0.8) - 128) * 2.5 + 128, 0, 255)
+    return drawn * (1 - amount) + hard * amount
 
 
 def under_caption(source, rows, prints, end):

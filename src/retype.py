@@ -546,6 +546,27 @@ def with_glow(big, ref, logos):
     return np.clip(out, 0, 255).astype("uint8")
 
 
+def smooth_glow(page, ref, logos):
+    """The page with the glow round its titles as smooth as in the scan, without the stripes a model draws in it.
+
+    Only the slope itself is replaced. The letters and all art stay as they are.
+    """
+    slope = label_type.slopes(ref) & qa.grow(ref > 215, 5) & qa.grow(ref < 40, 5)
+    area = np.zeros(page.shape, "uint8")
+    for x, y, u, v in logos:
+        m = round(0.2 * (v - y))
+        box = np.s_[max(0, y - m) : v + m, max(0, x - m) : u + m]
+        if slope[box].size and slope[box].mean() > 0.003:
+            area[box] = slope[box]
+    if not area.any():
+        return page
+    area = cv2.morphologyEx(area, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    level = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 3)
+    same = np.abs(level(page) - level(ref)) < 40  # Where the page has other art the scan says nothing.
+    share = cv2.GaussianBlur((qa.grow(area > 0, 4) & same).astype("f"), (0, 0), 1.5)
+    return np.rint(page * (1 - share) + ref * share).clip(0, 255).astype(page.dtype)
+
+
 def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarged=None):
     """Replace the fill under removed foreign lettering by print of the same page.
 
@@ -1457,6 +1478,12 @@ def letter_tips(page, before, records):
         letter = ((np.minimum(u, l + w) - np.maximum(x, l) > 0.9 * w) & (np.minimum(v, t + h) - np.maximum(y, t) > 0.8 * h)
                   & (h > 0.3 * (v - y)))
         letter[0] = False
+        others = np.zeros(n, bool)
+        for a, b, c, d in (map(int, o["box"]) for o in records if o is not r and o.get("accepted")):
+            others |= ((np.minimum(c, l + w) - np.maximum(a, l) > 0.9 * w) & (np.minimum(d, t + h) - np.maximum(b, t) > 0.8 * h)
+                       & (h > 0.3 * (d - b)))
+        others[0] = False
+        others &= ~letter
         most = max(1.0, (v - y) / 55) ** 2  # Large letters leave larger ends.
         count, labels, sizes, _ = cv2.connectedComponentsWithStats((new < 200).astype("uint8"))
         for k in range(1, count):
@@ -1479,7 +1506,8 @@ def letter_tips(page, before, records):
                 continue  # Nothing was taken away beside it.
             around = qa.grow(piece, 8) & ~qa.grow(piece, 1)
             beside = letter[owner] & ~whole & sliver
-            drawing = around & (new < 235) & kept & ~whole & ~qa.grow(beside, 1)
+            # Neither the pale edge of the old letter itself nor the line above or below is a drawing.
+            drawing = around & (new < 235) & kept & ~qa.grow(whole, 1) & ~qa.grow(beside, 1) & ~qa.grow(others[owner], 1)
             around &= (kept | (new > 235)) & ~beside  # Thick new letters close by are no drawing either.
             if drawing.sum() > 0.02 * around.sum() or (new[around] > 235).mean() < 0.5:
                 continue
@@ -1596,11 +1624,17 @@ def crisp(page, ref, lines, fixed, source=None):
     drawn harder. Only shapes with a black core count: a screen is grey in that scan, and faint
     strokes would be lost. fixed marks type, and what equals the foreign source is print already.
     """
-    zone = np.zeros(page.shape, bool)
+    zone, glowing = np.zeros(page.shape, bool), np.zeros(page.shape, bool)
+    # The glow round a title fades from white to black over many pixels. The soft edge of a letter does not.
+    glow = label_type.slopes(ref) & qa.grow(ref > 215, 5) & qa.grow(ref < 40, 5)
     for _, (x, y, u, v), poly, h in lines:
         q = np.asarray(poly) + (x, y)
         m = round(0.5 * h)
-        zone[max(0, q[:, 1].min() - m) : q[:, 1].max() + m, max(0, q[:, 0].min() - m) : q[:, 0].max() + m] = True
+        box = np.s_[max(0, q[:, 1].min() - m) : q[:, 1].max() + m, max(0, q[:, 0].min() - m) : q[:, 0].max() + m]
+        zone[box] = True
+        if glow[box].size and glow[box].mean() > 0.003:
+            glowing[box] = True
+    zone &= ~glowing
     zone &= type_area(page.shape, lines) & ~fixed & (cv2.blur(((ref < 60) | (ref > 205)).astype("f"), (25, 25)) > 0.55)
     # The grey of a soft edge lies between black and white. Other grey is texture, such as
     # foliage, which would turn into black blots.
@@ -1734,7 +1768,8 @@ def before_the_end(source, rows, lines, ref, seen, enlarged, page):
     English shows the drawing there, except under a small plate of its own.
     """
     badge, plate = transplant.source_badge(source), closing.plate_lines(source.shape, lines)
-    if badge is None:
+    only_words = badge is None
+    if only_words:
         badge = end_words(source, rows, page, [r[1] for k, r in enumerate(lines) if k not in plate])
     if badge is None:
         return None
@@ -1742,6 +1777,15 @@ def before_the_end(source, rows, lines, ref, seen, enlarged, page):
     inside = lambda b: strip[max(0, b[1]) : b[3], max(0, b[0]) : b[2]].mean() > 0.5
     hidden, marks = closing.end_matter(source, badge, rows, [
         r[1] for k, r in enumerate(lines) if k not in plate and not inside(r[1])])
+    if only_words:
+        # The print between the letters is whole, and the fewer pixels are drawn anew the better.
+        letters = closing.lettering(source, marks, np.ones(source.shape, bool))
+        boxes = np.zeros(source.shape, bool)
+        for r in marks:
+            x, y, u, v = (round(max(0, k)) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+            boxes[y:v, x:u] = True
+        if (letters & boxes).sum() > 0.6 * boxes.sum():
+            hidden = letters
     shown = (cv2.erode(seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0) & ~strip
     clean = without_end_matter(source, ref if enlarged is None else enlarged, ref, hidden, shown,
                                near_words(source.shape, rows, wide=True) | type_area(source.shape, lines))
@@ -1918,6 +1962,9 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         height, width = page.shape
         seen = cv2.warpAffine(np.full(guide.shape, 255, "uint8"), warp, (width, height),
                               flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
+        titles = [r[1] for r in lines if is_logo(r, typesetter.series)]
+        # A word read twice on the strip must not make a hole in it.
+        closing_strip = closing.strip_of(ref, lines, 14) & closing.zone(page.shape, lines, 6.5, 3.2)
         same = [i for i, s in enumerate(sources) if s.shape == page.shape]
         if same:
             seen_as = thumb(original)
@@ -2041,7 +2088,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         page = bleached
         import mixed_art
         read = [(w["x"], w["y"], w["x"] + w["w"], w["y"] + w["h"]) for w in (found[own] if found else ())]
-        page, area = mixed_art.with_english_pictures(page, sources[own], ref, seen, [r[1] for r in lines] + read, enlarged,
+        page, area = mixed_art.with_english_pictures(page, sources[own], ref, seen & ~closing_strip, [r[1] for r in lines] + read, enlarged,
                                                      None if enlarged is None else original, donors is None)
         if area.any():
             report["english_pictures"] = int(area.sum())
@@ -2049,7 +2096,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         page, report["torn"] = without_torn_letters(page, sources[own], ref, effects)
     if settled_corner is not None:
         # The English page shows its closing strip there. No later repair may follow it.
-        page = np.where(settled_corner, corner, page)
+        page = np.where(settled_corner | closing_strip, corner, page)
     if sources and same and not keep_sfx and found:
         page = without_foreign_rest(page, sources[own], ref, found[own], settled_corner)
     ref, settled = settle(ref, page, lines)
@@ -2089,6 +2136,9 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             made, report["enlarged_spots"] = label_type.sharper_lines(out, enlarged, ref, lines, records, covered, seen)
             before, out = np.where(made != out, made, before), made
     out = crisp(out, ref, lines, out != before, sources[own] if sources and same else None)
+    if sources and same and not keep_sfx:
+        made = smooth_glow(out, ref, titles)
+        before, out = np.where(made != out, made, before), made
     if sources and same:
         import page_audit
         out = with_marks(out, ref, scan(), records)
@@ -2112,7 +2162,16 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             report["shaded_logo"] = [int(k) for k in cv2.boundingRect(logo.astype("uint8"))]
     if sources and same and not keep_sfx:
         whole = beyond_english(out, sources[own], seen, found[own] if found else ())
+        ends = [r for r in found[own] if transplant.SRC_END.search(r["text"])] if found else []
         for a, b, c, d in notes_beyond(sources[own], seen, found[own] if found else ()):
+            if any(min(c, r["x"] + r["w"]) > max(a, r["x"]) and min(d, r["y"] + r["h"]) > max(b, r["y"]) for r in ends) and (
+                    (whole[b:d, a:c] < 128).sum() < 0.2 * (sources[own][b:d, a:c] < 128).sum()):
+                # Closing words stand on the last drawing and not in a margin. They are gone already, and
+                # what is left there are its lines. Where the words cut one, it goes on.
+                there = closing.lettering(sources[own], ends, np.ones(whole.shape, bool))
+                if there.any() and Path(closing.MODEL).exists():
+                    whole = closing.redraw(whole, there)
+                continue
             # The accents of a letter can reach past the box. What is part of a drawing goes on outside.
             n, labels, stats, _ = cv2.connectedComponentsWithStats((whole[b:d, a:c] < 200).astype("uint8"))
             touches = ((stats[:, 0] == 0) | (stats[:, 1] == 0) | (stats[:, 0] + stats[:, 2] == c - a)

@@ -106,6 +106,11 @@ class Word:
         pen = 0.0
         for i, ch in enumerate(text):
             field, x, y, advance, _ = outline(fonts, face, ch)
+            if i and ch in "!?" and text[i - 1] in "!?":
+                # A font can draw !! as one form, closer than two single marks. The room before the
+                # second one only shows once it is there.
+                length = fonts.faces[face].getlength
+                pen = length(text[: i + 1]) - length(ch)
             # Kerning comes from the shaped prefix, not from isolated advances.
             self.parts.append((field, pen + x, y))
             self.pens.append(pen)
@@ -1270,9 +1275,9 @@ def unprinted(words, guide):
     for word, q, shifts, *_ in words:
         for i, ch in enumerate(word.text):
             # A stroke of the drawing also reads as a bracket, and an apostrophe can land beside its place.
-            if ch.isalnum() or ch in "()'’\"“”":
+            if ch.isalnum() or ch in "()'’\"“”!?":
                 ink = word.draw(q[:7], guide.shape, shifts, only=i) > 0.5
-                if ink.any() and dark[ink].mean() < (0.75 if ch.isalnum() else 0.85 if ch in "()" else 0.5):
+                if ink.any() and dark[ink].mean() < (0.75 if ch.isalnum() else 0.85 if ch in "()" else 0.6 if ch in "!?" else 0.5):
                     missing.append((ch, word.text))
         if len(word.text) > 1 and word.text.isalpha():
             # Black art before a word is dark under any letter. Only a real one has paper round it.
