@@ -7818,7 +7818,7 @@ def foreign_words(paths):
     return {p: [r for r in rows if script.search(r["text"])] for p, rows in found.items()}, script
 
 
-END_PLATE = re.compile(r"to be continue|next chapter|continued|final chapter|the end", re.I)
+END_PLATE = re.compile(r"to be continue|next chapter|continued|final chapter|^\W*the end\W*$", re.I)
 # When replacing one English lettering pass with another, the source may retain the
 # series logo on the final plate. It is artwork/title branding, not a leftover line.
 SAME_LANGUAGE_END_PLATE = re.compile(END_PLATE.pattern + r"|^\W*one\s+piece\W*$", re.I)

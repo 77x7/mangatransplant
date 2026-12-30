@@ -28,7 +28,8 @@ def plate_lines(shape, lines):
         for a in range(len(row)):
             for b in range(a + 1, len(row) + 1):
                 part = row[a:b]
-                near = all(lines[q][1][0] - lines[p][1][2] < 1.5 * (v - y) for p, q in zip(part, part[1:]))
+                # The same words can be read twice. Those pieces lie on each other and make no sentence.
+                near = all(-0.5 * (v - y) < lines[q][1][0] - lines[p][1][2] < 1.5 * (v - y) for p, q in zip(part, part[1:]))
                 if near and transplant.END_PLATE.search(" ".join(lines[k][0] for k in part)):
                     found |= set(part)
                     break

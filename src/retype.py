@@ -1340,6 +1340,36 @@ def notes_beyond(source, seen, rows):
     return result
 
 
+def cut_words(page, source, ref, seen, rows):
+    """What is left on bare paper of foreign words which reach past the edge of the English scan, as a mask.
+
+    English has its own words there, but they begin at its edge. The foreign letters before that stayed.
+    """
+    left = np.zeros(page.shape, bool)
+    for r in rows:
+        x, y, u, v = (round(max(0, k)) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+        if not final_check.words(r["text"]) or not seen[y:v, x:u].size or not 0.3 < seen[y:v, x:u].mean() < 1:
+            continue
+        ink = (source[y:v, x:u] < 128) & seen[y:v, x:u]
+        if not ink.any() or (page[y:v, x:u][ink] > 200).mean() < 0.15:
+            continue  # A name which is written the same.
+        h, lean = r["h"], np.tan(r.get("r", 0) or 0)
+        a, c = max(0, round(x - h)), min(page.shape[1], round(u + h))
+        reach = round(0.6 * h + abs(lean) * (c - a) / 2)
+        b, d = max(0, y - reach), min(len(page), v + reach)
+        n, labels, stats, middle = cv2.connectedComponentsWithStats((source[b:d, a:c] < 160).astype("uint8"))
+        out = ~seen[b:d, a:c]
+        for k in np.unique(labels[out & (labels > 0)]):
+            (left_, top, w, high, _), (mx, my) = stats[k], middle[k]
+            axis = (y + v) / 2 - b + lean * (mx + a - (x + u) / 2)
+            piece = labels == k
+            ring = qa.grow(piece, 7) & ~qa.grow(piece, 3) & (labels == 0)
+            if (0.25 * h < high < 1.3 * h and w < 1.6 * h and abs(my - axis) < 0.35 * h and top > 0 and top + high < d - b
+                    and ring.any() and (source[b:d, a:c][ring] > 200).mean() > 0.97):
+                left[b:d, a:c] |= qa.grow(piece, 5) & (out | (ref[b:d, a:c] > 200))
+    return left & (page < 255)
+
+
 def clear_plate(page, ref, rows, lines=(), source=None, seen=None):
     """Remove the source edition's closing caption. English has bare paper or its own plate there.
 
@@ -1668,12 +1698,31 @@ def foreign_dots(page, source, ref, rows, seen):
     return qa.grow(out, 2) if out.any() else out
 
 
-def before_the_end(source, rows, lines, ref, seen, enlarged):
+def end_words(source, rows, page):
+    """Where foreign closing words stand on a drawing or on black and page still shows them, or None.
+
+    On plain paper they are cleared without a look at any drawing.
+    """
+    marks = [r for r in rows if r["y"] > 0.85 * len(source) and transplant.SRC_END.search(r["text"])]
+    if not marks or caption_gone(page, source, rows) or closing.own_plate(source, rows):
+        return None
+    words = np.zeros(source.shape, bool)
+    for r in marks:
+        x, y, u, v = (round(max(0, k)) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+        words[y:v, x:u] = True
+    h = round(max(r["h"] for r in marks))
+    around = qa.grow(words, h) & ~qa.grow(words, round(0.5 * h))  # Beyond the outline of the letters.
+    return words if (source[around] > 200).mean() < 0.9 else None
+
+
+def before_the_end(source, rows, lines, ref, seen, enlarged, page):
     """(the foreign page without its end badge and the words around it, its other rows, where they were), or None.
 
     English shows the drawing there, except under a small plate of its own.
     """
     badge = transplant.source_badge(source)
+    if badge is None:
+        badge = end_words(source, rows, page)
     if badge is None:
         return None
     strip = closing.strip_of(ref, lines, 14)
@@ -1684,6 +1733,13 @@ def before_the_end(source, rows, lines, ref, seen, enlarged):
     shown = (cv2.erode(seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0) & ~strip
     clean = without_end_matter(source, ref if enlarged is None else enlarged, ref, hidden, shown,
                                near_words(source.shape, rows, wide=True) | type_area(source.shape, lines))
+    # A dim speck alone on black is a rest of the words or of the English plate.
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((clean > 12).astype("uint8"))
+    level = np.zeros(n)
+    np.maximum.at(level, labels[hidden], clean[hidden])
+    speck = (stats[:, 4] < 40) & (level > 0) & (level < 160)
+    speck[0] = False
+    clean = np.where(speck[labels] & (cv2.blur((clean > 12).astype("f"), (31, 31)) < 0.05), 0, clean).astype(clean.dtype)
     return clean, [r for r in rows if not any(r is m for m in marks)], hidden
 
 
@@ -1854,7 +1910,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         if same:
             seen_as = thumb(original)
             own = max(same, key=lambda i: alike(seen_as, thumb(sources[i])))
-        ended = before_the_end(sources[own], found[own], lines, ref, seen, enlarged) if same and found and not keep_sfx else None
+        ended = before_the_end(sources[own], found[own], lines, ref, seen, enlarged, page) if same and found and not keep_sfx else None
         if ended:
             # From here on the foreign page never had its badge.
             sources, found = list(sources), list(found)
@@ -2052,6 +2108,10 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             touches[0] = False
             whole[b:d, a:c][~qa.grow(touches[labels], 3)] = 255
             report["notes"] = report.get("notes", 0) + 1
+        cut = cut_words(whole, sources[own], ref, seen, found[own] if found else ())
+        if cut.any():
+            report["cut_words"] = int(cut.sum())
+            whole = np.where(cut, 255, whole).astype(whole.dtype)
         before = np.where(whole != out, whole, before)  # This is no stray typesetting.
         out = whole
     if sources and same:

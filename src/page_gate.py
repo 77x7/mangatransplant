@@ -275,7 +275,7 @@ def judged(job):
         # The second pass took the badge of the foreign edition away. The page is compared with what was under it.
         laid = english_print.laid([p for p, _ in pages], warp, ours.shape)
         if ended := retype.before_the_end(printed_source, job["source_read"], [
-                (text, box, None, box[3] - box[1]) for text, box in english], ref, wide, laid):
+                (text, box, None, box[3] - box[1]) for text, box in english], ref, wide, laid, printed_source):
             clean, rows, hidden = ended
             source, base, job = np.where(hidden, clean, source), np.where(hidden, clean, base), dict(job, source_read=rows)
     plate = lambda text, box: transplant.END_PLATE.search(text) and box[1] > 0.85 * height
@@ -301,6 +301,11 @@ def judged(job):
               if not any(min(f["box"][2], b[2]) > max(f["box"][0], b[0]) and
                          min(f["box"][3], b[3]) > max(f["box"][1], b[1]) for b in told)]
     found += left_beyond(ours, source, wide, job["source_read"])
+    cut = retype.cut_words(ours, source, ref.astype("uint8"), wide, job["source_read"]) & (ours < 160)
+    if cut.sum() > 60:
+        ys, xs = np.nonzero(cut)
+        found.append(dict(kind="foreign text", box=[int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1],
+                          text="cut at the edge", strength=int(cut.sum())))
     found += mixed_art.found(ours, source, ref.astype("uint8"), seen, boxes + [
         (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]) for r in job["source_read"]])
     found += check.lines(ours, ref, records) + check.marks(ours, ref.astype("uint8"), records)
