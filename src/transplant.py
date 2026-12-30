@@ -7307,6 +7307,8 @@ def transplant_page(th, en_items, debug=None, local=True, stray=True, page=None,
         # and measuring reframed type both require the native coordinates.
         native_words = {id(b): b.copy() for b in words[j]} if sfx_k is not None and words and words[j] else {}
         for nx, ny, quads, others, idx in edge_blocks(words[j] if words else None, Wf, (Wd, H)):
+            if all(same_drawing(th, en_c, (*q.min(axis=0), *q.max(axis=0))) for q in quads):
+                continue  # The page border cuts the drawing, a name on a cap (One Piece 1161 p13), and no text.
             Wfs = Wf.copy()
             Wfs[:, 2] -= nx * Wfs[:, 0] + ny * Wfs[:, 1]
             slid = warp_lettering(en, en_sr, Wfs, S, (Wd, H))
@@ -8490,6 +8492,21 @@ ART_MIN_FRAC = 0.04  # a box where less than this fraction differs from the Engl
 ART_SAME = 0.85     # likeness of the same art in both editions (.98); other words there reach .51 at most
 
 
+def same_drawing(source, english, box):
+    """Whether both editions show the same thing in the box, up to a few pixels apart.
+
+    Small letters drawn into the art (a name on a cap) are read as text, but no edition replaces them.
+    """
+    height, width = source.shape[:2]
+    x0, y0, x1, y1 = max(0, int(box[0])), max(0, int(box[1])), min(width, int(box[2])), min(height, int(box[3]))
+    if min(x1 - x0, y1 - y0) < 12:
+        return False
+    soft = lambda im: cv2.GaussianBlur(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY), (0, 0), 1.5)
+    near = soft(english[max(0, y0 - 6):y1 + 6, max(0, x0 - 6):x1 + 6])
+    own = soft(source[y0:y1, x0:x1])
+    return bool(own.std() > 10 and cv2.minMaxLoc(cv2.matchTemplate(near, own, cv2.TM_CCOEFF_NORMED))[1] > ART_SAME)
+
+
 def shared_art(img, en_all, en_valid, seg):
     """True when the page already matches the English page inside the box: Lens read the same art
     (a row of triangles as 'AAA') on both editions, so it isn't leftover source text."""
@@ -8504,13 +8521,7 @@ def shared_art(img, en_all, en_valid, seg):
     d = np.abs(g(img) - g(en_all)) > ART_DIFF
     if float(d[v].mean()) < ART_MIN_FRAC:
         return True
-    # Small letters drawn into the art (a name on a cap) lie a few pixels off between the editions.
-    if min(x1 - x0, y1 - y0) < 12 or not (en_valid[y0:y1, x0:x1] > 0).all():
-        return False
-    soft = lambda im: cv2.GaussianBlur(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY), (0, 0), 1.5)
-    near = soft(en_all[max(0, y0 - 6):y1 + 6, max(0, x0 - 6):x1 + 6])
-    own = soft(img[y0:y1, x0:x1])
-    return own.std() > 10 and cv2.minMaxLoc(cv2.matchTemplate(near, own, cv2.TM_CCOEFF_NORMED))[1] > ART_SAME
+    return bool((en_valid[y0:y1, x0:x1] > 0).all()) and same_drawing(img, en_all, (x0, y0, x1, y1))
 
 
 def read_ahead(pages):
