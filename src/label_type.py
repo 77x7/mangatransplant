@@ -451,6 +451,20 @@ def slopes(ref):
     return cv2.erode(even.astype("uint8"), np.ones((3, 3), "uint8")) > 0
 
 
+def gentle_edges(ref):
+    """The strips where white fades to black less steeply than the scan blurs a hard edge, as in a narrow glow."""
+    ref = np.clip(ref, 0, 255).astype("f")
+    steep = np.hypot(cv2.Sobel(ref, cv2.CV_32F, 1, 0, scale=1 / 8), cv2.Sobel(ref, cv2.CV_32F, 0, 1, scale=1 / 8))
+    near = lambda mask: cv2.dilate(mask.astype("uint8"), np.ones((15, 15), "uint8")) > 0
+    edge = (ref > 70) & (ref < 185) & (steep > 14) & (steep < 60) & near(ref > 205) & near(ref < 45)
+    edge = cv2.morphologyEx(edge.astype("uint8"), cv2.MORPH_CLOSE, np.ones((5, 5), "uint8"))
+    # Dots of a screen and the ends of strokes are gentle as well, but they form no strip.
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(edge)
+    strip = np.maximum(stats[:, 2], stats[:, 3]) >= 24
+    strip[0] = False
+    return strip[labels]
+
+
 def sharper_lines(page, sharp, ref, lines, records, covered, seen):
     """The same around every line which could not be set, wherever it lies. Returns the page and their number."""
     out, count = page.copy(), 0

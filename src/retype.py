@@ -551,19 +551,19 @@ def smooth_glow(page, ref, logos):
 
     Only the slope itself is replaced. The letters and all art stay as they are.
     """
-    slope = label_type.slopes(ref) & qa.grow(ref > 215, 5) & qa.grow(ref < 40, 5)
-    area = np.zeros(page.shape, "uint8")
+    strips = label_type.gentle_edges(ref)
+    area = np.zeros(page.shape, bool)
     for x, y, u, v in logos:
-        m = round(0.2 * (v - y))
+        m = round(0.25 * (v - y))
         box = np.s_[max(0, y - m) : v + m, max(0, x - m) : u + m]
-        if slope[box].size and slope[box].mean() > 0.003:
-            area[box] = slope[box]
+        # Without a glow there are a few short strips at most.
+        if strips[box].sum() > 2 * (u - x):
+            area[box] = strips[box]
     if not area.any():
         return page
-    area = cv2.morphologyEx(area, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
     level = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 3)
     same = np.abs(level(page) - level(ref)) < 40  # Where the page has other art the scan says nothing.
-    share = cv2.GaussianBlur((qa.grow(area > 0, 4) & same).astype("f"), (0, 0), 1.5)
+    share = cv2.GaussianBlur((qa.grow(area, 6) & same).astype("f"), (0, 0), 1.5)
     return np.rint(page * (1 - share) + ref * share).clip(0, 255).astype(page.dtype)
 
 
