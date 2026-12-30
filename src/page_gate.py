@@ -271,6 +271,13 @@ def judged(job):
         enlarged = sharp_words(enlarged, hard, ref, [b for _, b in english])
     if (area := cv2.imread(str(job["mended"]), 0) if Path(job.get("mended") or "-").is_file() else None) is not None:
         base, source = (mending.expected(i, ref.astype("uint8") if enlarged is None else enlarged, area > 0) for i in (base, source))
+    if job["retype"].get("badge"):
+        # The second pass took the badge of the foreign edition away. The page is compared with what was under it.
+        laid = english_print.laid([p for p, _ in pages], warp, ours.shape)
+        if ended := retype.before_the_end(printed_source, job["source_read"], [
+                (text, box, None, box[3] - box[1]) for text, box in english], ref, wide, laid):
+            clean, rows, hidden = ended
+            source, base, job = np.where(hidden, clean, source), np.where(hidden, clean, base), dict(job, source_read=rows)
     plate = lambda text, box: transplant.END_PLATE.search(text) and box[1] > 0.85 * height
     for text, (x, y, u, v) in english:
         if plate(text, (x, y, u, v)):

@@ -1618,6 +1618,25 @@ def without_end_matter(source, art, ref, hidden, shown, words):
     return out
 
 
+def before_the_end(source, rows, lines, ref, seen, enlarged):
+    """(the foreign page without its end badge and the words around it, its other rows, where they were), or None.
+
+    English shows the drawing there, except under a small plate of its own.
+    """
+    badge = transplant.source_badge(source)
+    if badge is None:
+        return None
+    strip = closing.strip_of(ref, lines, 14)
+    plate = closing.plate_lines(source.shape, lines)
+    inside = lambda b: strip[max(0, b[1]) : b[3], max(0, b[0]) : b[2]].mean() > 0.5
+    hidden, marks = closing.end_matter(source, badge, rows, [
+        r[1] for k, r in enumerate(lines) if k not in plate and not inside(r[1])])
+    shown = (cv2.erode(seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0) & ~strip
+    clean = without_end_matter(source, ref if enlarged is None else enlarged, ref, hidden, shown,
+                               near_words(source.shape, rows, wide=True) | type_area(source.shape, lines))
+    return clean, [r for r in rows if not any(r is m for m in marks)], hidden
+
+
 def type_area(shape, lines):
     """Where setting these lines may change the page. A change elsewhere is a mistake."""
     near = np.zeros(shape, bool)
@@ -1775,21 +1794,12 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         if same:
             seen_as = thumb(original)
             own = max(same, key=lambda i: alike(seen_as, thumb(sources[i])))
-        badge = transplant.source_badge(sources[own]) if same and found and not keep_sfx else None
-        if badge is not None:
-            # English shows the drawing under it. From here on the foreign page never had it.
-            strip = closing.strip_of(ref, lines, 14)
-            inside = lambda b: strip[max(0, b[1]) : b[3], max(0, b[0]) : b[2]].mean() > 0.5
-            plate = closing.plate_lines(page.shape, lines)
-            hidden, marks = closing.end_matter(sources[own], badge, found[own], [
-                r[1] for k, r in enumerate(lines) if k not in plate and not inside(r[1])])
-            shown = cv2.erode(seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0
-            shown &= ~strip
+        ended = before_the_end(sources[own], found[own], lines, ref, seen, enlarged) if same and found and not keep_sfx else None
+        if ended:
+            # From here on the foreign page never had its badge.
             sources, found = list(sources), list(found)
-            sources[own] = without_end_matter(sources[own], enlarged if enlarged is not None else ref, ref, hidden, shown,
-                                              near_words(page.shape, found[own], wide=True) | type_area(page.shape, lines))
+            sources[own], found[own], hidden = ended
             page = np.where(hidden, sources[own], page)
-            found[own] = [r for r in found[own] if not any(r is m for m in marks)]
             original = page.copy()
             report["badge"] = int(hidden.sum())
         art_guide, effects = ref, None
