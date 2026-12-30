@@ -6,11 +6,11 @@ come from the English page, enlarged. A page with more differences than that is 
 import cv2
 import numpy as np
 
-MOST = 0.12  # of the page may differ
+MOST = 0.5  # of the page may be words and their boxes. They are no worse than on the English page.
 
 
 def laid(english, foreign):
-    """The English page enlarged onto the foreign one and where it reaches, or None if it is another picture."""
+    """How the English page lies on the foreign one, or None if that is another picture."""
     grey = lambda image: cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
     scale = english.shape[0] / foreign.shape[0]
     small = cv2.resize(grey(foreign), None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
@@ -26,9 +26,20 @@ def laid(english, foreign):
     if mat is None or valid.sum() < max(30, 0.7 * len(pairs)) or max(abs(mat[0, 1]), abs(mat[1, 0])) > 0.02 or (
             np.ptp(mat.diagonal()) > 0.03 * mat[0, 0]):
         return None
-    height, width = foreign.shape[:2]
-    there = cv2.warpAffine(np.full(english.shape[:2], 255, "uint8"), mat, (width, height), flags=cv2.INTER_NEAREST) > 0
-    return cv2.warpAffine(english, mat, (width, height), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE), there
+    return mat
+
+
+def onto(english, foreign, mat):
+    """Both on the paper of the English page: (English enlarged, foreign, where the foreign page reaches)."""
+    height, width = english.shape[:2]
+    left, top = np.floor(mat @ (0, 0, 1)).astype(int)
+    right, bottom = np.ceil(mat @ (width, height, 1)).astype(int)
+    move = np.float64([[1, 0, -left], [0, 1, -top]])
+    size = int(right - left), int(bottom - top)
+    page = cv2.warpAffine(english, np.vstack([move, [0, 0, 1]])[:2] @ np.vstack([mat, [0, 0, 1]]), size,
+                          flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    reach = cv2.warpAffine(np.full(foreign.shape[:2], 255, "uint8"), move, size, flags=cv2.INTER_NEAREST) > 0
+    return page, cv2.warpAffine(foreign, move, size, flags=cv2.INTER_NEAREST), reach
 
 
 def like(english, foreign, same):
@@ -37,7 +48,9 @@ def like(english, foreign, same):
     share = cv2.blur(weight, (201, 201))[..., None] + 1e-3
     gap = (foreign.astype("f") - english) * weight[..., None]
     shift = cv2.GaussianBlur(cv2.blur(gap, (201, 201)) / share, (0, 0), 20)
-    return np.clip(english + np.clip(shift, -30, 30), 0, 255)
+    # Ink stays ink and paper stays paper.
+    room = np.clip(np.minimum(english, 255 - english.astype("f")) / 50, 0, 1)
+    return np.clip(english + np.clip(shift, -30, 30) * room, 0, 255)
 
 
 def same_logo(english, foreign):
@@ -57,19 +70,23 @@ def same_logo(english, foreign):
 
 
 def combined(english, foreign):
-    """The foreign picture with the English words, cut to what English shows. None where that is no gain or not safe."""
-    if foreign.shape[0] < 1.1 * english.shape[0] or (foreign.shape[0] > foreign.shape[1]) != (english.shape[0] > english.shape[1]):
+    """The foreign picture with the English words, cut like the English page. None where that is no gain or not safe."""
+    if foreign.shape[0] < 1.1 * english.shape[0]:
         return None
     if same_logo(english, foreign):
         return foreign
-    if (got := laid(english, foreign)) is None:
+    mat = laid(english, foreign)
+    if mat is None or mat[0, 0] < 1.1:
         return None
-    page, there = got
+    # The foreign page can be a spread of which English shows one half.
+    page, foreign, there = onto(english, foreign, mat)
     if there.mean() < 0.85:
         return None
     soft = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 3)
     gap = np.abs(soft(page) - soft(foreign)).max(axis=2)
     gap[~there] = 0
+    if np.median(gap[there]) > 18:
+        return None
     apart = cv2.morphologyEx((gap > 32).astype("uint8"), cv2.MORPH_OPEN, np.ones((3, 3), "uint8"))
     # The letters of a line belong together, with a little ground around them.
     apart = cv2.morphologyEx(apart, cv2.MORPH_CLOSE, np.ones((25, 45), "uint8"))
@@ -81,7 +98,6 @@ def combined(english, foreign):
     if (apart & there).sum() > MOST * there.sum():
         return None
     words = like(page, foreign, there & ~apart & (gap < 24))
-    share = cv2.GaussianBlur(apart.astype("f"), (0, 0), 3)[..., None]
-    out = np.rint(foreign * (1 - share) + words * share).astype("uint8")
-    ys, xs = np.nonzero(there.all(axis=1) | (there.mean(axis=1) > 0.5))[0], np.nonzero(there.mean(axis=0) > 0.5)[0]
-    return out[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
+    apart |= cv2.erode(there.astype("uint8"), np.ones((9, 9), "uint8")) == 0
+    share = np.maximum(cv2.GaussianBlur(apart.astype("f"), (0, 0), 3), ~there)[..., None]
+    return np.rint(foreign * (1 - share) + words * share).astype("uint8")
