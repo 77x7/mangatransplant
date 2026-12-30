@@ -1605,6 +1605,19 @@ def crisp(page, ref, lines, fixed, source=None):
     return out
 
 
+def without_end_matter(source, art, ref, hidden, shown, words):
+    """The foreign page with the drawing of the English one where its end matter hid it (hidden), in the dots of its print."""
+    ref = np.clip(ref, 0, 255).astype("uint8")
+    bare, lettered = shown & ~hidden & ~words, words & ~hidden
+    if bare.sum() > 20000:
+        tones = print_tones(ref, source, bare)
+        art = screen_run.toned(like_print(art.astype("uint8"), source, bare, ref), source, ref, lettered | hidden, tones)
+    out = closing.without_end_matter(source, hidden, art, shown)
+    if bare.sum() > 20000:
+        out, _ = screen_run.fill(source, ref, out, hidden & shown, lettered, tones)
+    return out
+
+
 def type_area(shape, lines):
     """Where setting these lines may change the page. A change elsewhere is a mistake."""
     near = np.zeros(shape, bool)
@@ -1762,6 +1775,23 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         if same:
             seen_as = thumb(original)
             own = max(same, key=lambda i: alike(seen_as, thumb(sources[i])))
+        badge = transplant.source_badge(sources[own]) if same and found and not keep_sfx else None
+        if badge is not None:
+            # English shows the drawing under it. From here on the foreign page never had it.
+            strip = closing.strip_of(ref, lines, 14)
+            inside = lambda b: strip[max(0, b[1]) : b[3], max(0, b[0]) : b[2]].mean() > 0.5
+            plate = closing.plate_lines(page.shape, lines)
+            hidden, marks = closing.end_matter(sources[own], badge, found[own], [
+                r[1] for k, r in enumerate(lines) if k not in plate and not inside(r[1])])
+            shown = cv2.erode(seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0
+            shown &= ~strip
+            sources, found = list(sources), list(found)
+            sources[own] = without_end_matter(sources[own], enlarged if enlarged is not None else ref, ref, hidden, shown,
+                                              near_words(page.shape, found[own], wide=True) | type_area(page.shape, lines))
+            page = np.where(hidden, sources[own], page)
+            found[own] = [r for r in found[own] if not any(r is m for m in marks)]
+            original = page.copy()
+            report["badge"] = int(hidden.sum())
         art_guide, effects = ref, None
         if keep_sfx and same:
             i = own

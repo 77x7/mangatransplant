@@ -242,10 +242,10 @@ def joined_lines(page, area, reach=90):
     return out
 
 
-def without_strip_of(ref, lines):
-    """The English scan with paper where its black closing strip lies. Around that it still shows the drawing."""
-    out = np.clip(ref, 0, 255).astype("uint8").copy()
-    n, labels, stats, _ = cv2.connectedComponentsWithStats((out < 80).astype("uint8"))
+def strip_of(ref, lines, rim=7):
+    """Where the black closing strip of the English scan lies, with its words and its rim."""
+    out = np.zeros(ref.shape, bool)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((ref < 80).astype("uint8"))
     for i in plate_lines(ref.shape, lines):
         x, y, u, v = (max(0, int(c)) for c in lines[i][1])
         inside = np.bincount(labels[y:v, x:u].ravel(), minlength=n)
@@ -257,8 +257,63 @@ def without_strip_of(ref, lines):
         cv2.drawContours(strip, outlines, -1, 1, -1)
         # A drawn line can touch the strip. It is thin, and the strip is not.
         strip = cv2.morphologyEx(strip, cv2.MORPH_OPEN, np.ones((21, 21), "uint8"))
-        out[qa.grow(strip > 0, 7)] = 255
+        out |= qa.grow(strip > 0, rim)
     return out
+
+
+def without_strip_of(ref, lines):
+    """The English scan with paper where its black closing strip lies. Around that it still shows the drawing."""
+    return np.where(strip_of(ref, lines), 255, np.clip(ref, 0, 255)).astype("uint8")
+
+
+def outlined(source, box):
+    """Whether these words are white letters in a black outline, as teasers are. Paper around dialogue is open."""
+    x, y, u, v = (max(0, round(k)) for k in box)
+    m = round(0.3 * (v - y))
+    part = (source[max(0, y - m) : v + m, max(0, x - m) : u + m] > 200).astype("uint8")
+    n, labels = cv2.connectedComponents(part, connectivity=4)
+    edge = np.zeros(n, bool)
+    for side in (labels[0], labels[-1], labels[:, 0], labels[:, -1]):
+        edge[side] = True
+    white = part > 0
+    return white.any() and (white & ~edge[labels]).sum() > 0.35 * white.sum()
+
+
+def end_matter(source, badge, rows, lines):
+    """What a foreign edition prints over its last drawing: the badge with the title, the words beside it, teasers.
+
+    Words where English has a line of its own belong to the story, and so do the lines above and below
+    them. lines are the boxes of the English ones. Returns the area and its rows.
+    """
+    height = len(badge)
+    at = np.nonzero(badge.any(axis=1))[0]
+    top, bottom = int(at.min()), int(at.max())
+    boxes = [(r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]) for r in rows]
+    size = lambda b: (b[2] - b[0]) * (b[3] - b[1])
+    shared = lambda a, b: max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    teaser = {i for i, a in enumerate(boxes) if a[1] > 0.8 * height and outlined(source, a)}
+    told = {i for i, a in enumerate(boxes) if i not in teaser and any(
+        shared(a, b) > 0.3 * min(size(a), size(b)) for b in lines)}
+    fresh = set(told)
+    while fresh:
+        fresh = {i for i, a in enumerate(boxes) if i not in told | teaser and any(
+            shared((a[0], a[1] - 0.6 * (a[3] - a[1]), a[2], a[3] + 0.6 * (a[3] - a[1])), boxes[k]) > 0
+            and max(rows[i]["h"], rows[k]["h"]) < 1.4 * min(rows[i]["h"], rows[k]["h"]) for k in fresh)}
+        told |= fresh
+    hidden, marks = qa.grow(badge, 10), []
+    for i, (x, y, u, v) in enumerate(boxes):
+        beside = min(v, bottom) - max(y, top) > 0.5 * (v - y)
+        if i not in told and (beside or i in teaser or y > 0.85 * height):
+            marks.append(rows[i])
+            m = max(10, round(0.35 * (v - y)))  # With the outline of the letters.
+            lean = m + round(abs(rows[i].get("r", 0)) * (u - x) / 2)  # A slanted line reaches out of its box.
+            hidden[max(0, round(y) - lean) : round(v) + lean, max(0, round(x) - m) : round(u) + m] = True
+    return hidden, marks
+
+
+def without_end_matter(image, hidden, english, shown):
+    """image with the English drawing where hidden is set. What English hides as well is drawn anew."""
+    return redraw(np.where(hidden & shown, english, image).astype("uint8"), hidden & ~shown)
 
 
 def on_even_ground(page, source, rows, others=(), guide=None):
