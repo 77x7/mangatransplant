@@ -336,6 +336,18 @@ def plain_i(fonts, face):
     return parts == 1 and 0.82 < len(a) / max(1, len(b)) < 1.22
 
 
+@lru_cache(maxsize=1024)
+def second_capitals(fonts, face):
+    """Whether the small letters are a second set of capitals, not true small ones.
+
+    True small letters stand at .83 of the capitals or lower, in 184 faces, second capitals at .96.
+    """
+    both = [c for c in "ACEMNORSUVWXZ" if {c, c.lower()} <= fonts.chars[face]]
+    rise = [cv2.boundingRect(fonts.glyph(face, c.lower())[0])[3] / max(1, cv2.boundingRect(fonts.glyph(face, c)[0])[3])
+            for c in both]
+    return not rise or float(np.median(rise)) > 0.9
+
+
 INNER_I = re.compile(r"(?<=[A-Za-z])I|I(?=[A-Za-z])")
 
 
@@ -357,7 +369,9 @@ def forms(fonts, face, text):
         text = text.replace("'", "’")
     # Only a lone I has its bars. Letterers never put that form inside a word.
     inner = (lambda t: INNER_I.sub("i", t)) if plain_i(fonts, face) else str
-    options = [inner(text), inner("".join(c if c == "I" else c.lower() for c in text))]
+    options = [inner(text)]
+    if second_capitals(fonts, face):
+        options.append(inner("".join(c if c == "I" else c.lower() for c in text)))
     if "'" in text and "’" in fonts.chars[face]:
         options.append(inner(text.replace("'", "’")))
     return [t for t in dict.fromkeys(options) if set(t) <= fonts.chars[face] | {" "}]
@@ -445,7 +459,7 @@ def fit_line(fonts, face, text, guide, box, target, slope=0.0, scale=2, rounds=2
             # At this size both fit. The slanted mark is the usual one in print.
             if other and other[0] > best[0] - 0.01:
                 best = other
-        for ch in dict.fromkeys(c for c in best[1].text if c.isalpha()):
+        for ch in dict.fromkeys(c for c in best[1].text if c.isalpha() and second_capitals(fonts, face)):
             swap = ch.swapcase()
             if swap not in fonts.chars[face] or ch in "Ii" and not plain_i(fonts, face):
                 continue
@@ -618,7 +632,8 @@ def fit_letters(word, p, target, height, elastic=False):
                 value, piece = score(word, s, i, rest)
                 options.append((value - 0.01, word, s, piece))
             swap = ch.swapcase()
-            if step == 1.0 and swap != ch and not (i == 0 and wide is word) and swap in fonts.chars[face]:
+            if (step == 1.0 and swap != ch and not (i == 0 and wide is word) and swap in fonts.chars[face]
+                    and (word.text.upper() != word.text or second_capitals(fonts, face))):
                 a, b = fonts.glyph(face, ch)[0], fonts.glyph(face, swap)[0]
                 # Only a second capital form, never a true lowercase letter.
                 if (

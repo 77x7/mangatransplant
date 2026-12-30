@@ -148,7 +148,7 @@ def fits(job):
         pass
     finally:
         # The caches would keep every font of a large collection in memory.
-        for cached in (block_type.outline, block_type.plain_i, block_type.shaped_parts, block_type.contextual):
+        for cached in (block_type.outline, block_type.plain_i, block_type.second_capitals, block_type.shaped_parts, block_type.contextual):
             cached.cache_clear()
         fonts = f = None
         gc.collect()

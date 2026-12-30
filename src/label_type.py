@@ -431,7 +431,20 @@ def sharpened_copy(page, sharp, ref):
     screen = cv2.dilate((relief(ref) < 0.6 * relief(page)).astype("uint8"), np.ones((9, 9), "uint8")) > 0
     copy = cv2.morphologyEx(copy.astype("uint8"), cv2.MORPH_CLOSE, np.ones((9, 9), "uint8"))
     copy = cv2.morphologyEx(copy, cv2.MORPH_OPEN, np.ones((5, 5), "uint8")) > 0
-    return np.where(copy & ~screen, sharp, page)
+    return np.where(copy & ~screen & ~shaded(ref), sharp, page)
+
+
+def shaded(ref):
+    """Where the scan is grey for real, as in a glow or a dark drawing, and not only at the soft edge of a line.
+
+    The enlarged scan has hard dots and stripes there, which stand out from the softer print around the lettering.
+    """
+    ref = np.clip(ref, 0, 255).astype("f")
+    grey = (ref > 40) & (ref < 215)
+    # A glow is a slope without a line in it: hardly any pixel differs from the mean of those around it.
+    even = grey & (np.abs(ref - cv2.GaussianBlur(ref, (0, 0), 2)) < 12)
+    glow = cv2.dilate(cv2.erode(even.astype("uint8"), np.ones((3, 3), "uint8")), np.ones((9, 9), "uint8")) > 0
+    return glow | (cv2.blur(((ref > 20) & (ref < 215)).astype("f"), (15, 15)) > 0.6)
 
 
 def sharper_lines(page, sharp, ref, lines, records, covered, seen):
