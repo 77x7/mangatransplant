@@ -470,6 +470,9 @@ def clean_outlines(page, ref, source, lines, covered, keep=None):
     round_ = (stats[:, 4] >= 6) & (np.maximum(stats[:, 2], stats[:, 3]) <= 11) & (stats[:, 4] > 0.5 * stats[:, 2] * stats[:, 3])
     round_[0] = False
     shown = qa.grow((round_ & (np.bincount(labels[boxes], minlength=n) > 0.7 * stats[:, 4]))[labels], 1)
+    # A white fleck would show on a grey drawing as much as the crumb did.
+    grey = cv2.blur(((ref > 40) & (ref < 225)).astype("f"), (9, 9)) > 0.8
+    clear = np.where(grey, ref, 255)
     for dark in (150, 170, 120):
         drop = want - soft(out, 1.2)
         count, parts, sizes, _ = cv2.connectedComponentsWithStats(((out < dark) & rim).astype("uint8"))
@@ -480,7 +483,7 @@ def clean_outlines(page, ref, source, lines, covered, keep=None):
                  # The last dot of an ellipsis is as small as a crumb, but the scan has it as well.
                  & (np.bincount(parts[shown], minlength=count) / area < 0.5))
         crumb[0] = False
-        out = np.where(qa.grow(crumb[parts], 1) & rim & (out < want), 255, out).astype("uint8")
+        out = np.where(qa.grow(crumb[parts], 1) & rim & (out < want), clear, out).astype("uint8")
     return out
 
 
