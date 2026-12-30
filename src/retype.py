@@ -1678,6 +1678,16 @@ def before_the_end(source, rows, lines, ref, seen, enlarged):
     return clean, [r for r in rows if not any(r is m for m in marks)], hidden
 
 
+def true_black(page, source):
+    """page with full black where a wide area came out as dark grey, if its print has no such grey itself."""
+    window = np.ones((9, 9), "uint8")
+    dull = lambda image: (cv2.dilate(image, window) < 48) & (cv2.erode(image, window) > 14)
+    flat = dull(page)
+    if flat.sum() < 150 or dull(source).sum() > 0.02 * flat.sum():
+        return page
+    return np.where(qa.grow(flat, 6) & (page < 48), 0, page).astype(page.dtype)
+
+
 def type_area(shape, lines):
     """Where setting these lines may change the page. A change elsewhere is a mistake."""
     near = np.zeros(shape, bool)
@@ -2044,6 +2054,10 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             report["foreign_dots"] = int(left.sum())
             out = np.where(left, 255, out).astype(out.dtype)
             before = np.where(left, out, before)  # This is no stray typesetting.
+    if sources and same:
+        black = true_black(out, sources[own])
+        report["true_black"] = int((black != out).sum())
+        before, out = np.where(black != out, black, before), black  # This is no stray typesetting.
     near = type_area(page.shape, lines)
     changed = out != before
     out, report["put_back"] = without_stray(out, before, changed & ~near)

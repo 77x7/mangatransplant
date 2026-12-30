@@ -7843,9 +7843,9 @@ def source_badge(gray):
         x, y, a, b = cv2.boundingRect(c)
         if y + b < .97 * h or cv2.contourArea(c) < .72 * a * b:
             continue
-        if .195*h < a < .235*h and .044*h < b < .058*h and 3.8 < a/b < 4.6:
+        if .18*h < a < .235*h and .042*h < b < .058*h and 3.8 < a/b < 4.6:
             frames.append((x, y, a, b, c))
-        if .135*h < a < .17*h and .037*h < b < .05*h and 3 < a/b < 3.85:
+        if .13*h < a < .17*h and .035*h < b < .05*h and 3 < a/b < 3.85:
             insets.append((x, y, a, b))
     for x, y, a, b, c in frames:
         for i, j, u, v in insets:
@@ -7860,7 +7860,7 @@ def source_badge(gray):
                                 offset=(0, start))
     for c in white:
         x, y, a, b = cv2.boundingRect(c)
-        if not (.145*h < a < .165*h and .04*h < b < .047*h and
+        if not (.13*h < a < .165*h and .036*h < b < .047*h and
                 3.4 < a/b < 3.8 and y+b > .98*h and cv2.contourArea(c) > .86*a*b):
             continue
         r = round(.1*b)
