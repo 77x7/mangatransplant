@@ -769,6 +769,33 @@ def true_tone(guide, source, untouched, step=8, least=1500, darkest=140):
     return target, known
 
 
+def even_shift(guide, source, untouched):
+    """How much lighter than the scan the print is on even ground, and where that is known. Edges get no shift."""
+    target, known = true_tone(guide, source, untouched, darkest=0)
+    wide = cv2.GaussianBlur(guide.astype("f"), (0, 0), 4)
+    calm = known & (cv2.morphologyEx(wide, cv2.MORPH_GRADIENT, np.ones((15, 15), "uint8")) < 14)
+    return np.where(calm, target - wide, 0), calm
+
+
+def wrong_shade(ours, source, guide, seen):
+    """[(box, area, how far it is off)] of patches which are darker or lighter than the print draws that shade of the scan."""
+    shift, calm = even_shift(guide, source, cv2.absdiff(ours, source) < 24)
+    soft = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 4)
+    own, aim = soft(ours), soft(guide) + shift
+    off = own - aim
+    # Pale screens have a check of their own. What the print has just so is right, whatever the scan says.
+    patch = calm & seen & (aim < 225) & (np.abs(off) > 11) & (np.abs(off) < 60) & (np.abs(own - soft(source)) > 8)
+    patch = cv2.morphologyEx(patch.astype("uint8"), cv2.MORPH_CLOSE, np.ones((9, 9), "uint8"))
+    patch = cv2.morphologyEx(patch, cv2.MORPH_OPEN, np.ones((21, 21), "uint8"))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(patch)
+    found = []
+    for k in range(1, n):
+        x, y, w, h, size = (int(c) for c in stats[k])
+        if size > 900:
+            found.append(([x, y, x + w, y + h], size, float(np.abs(off[y : y + h, x : x + w][labels[y : y + h, x : x + w] == k]).mean())))
+    return found
+
+
 def without_bleaching(page, original, guide, source, least=4):
     """Take back repairs which followed the lighter tone of the scan and left the dots of a screen too pale."""
     target, known = true_tone(guide, source, cv2.absdiff(original, source) < 24)

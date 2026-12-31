@@ -81,8 +81,19 @@ def mended(ours, source, ref, seen, findings, records, reach=40, enlarged=None):
     if not area.any() or area.mean() > LARGEST:
         return None
     sharp = same_print(source, ref, area)
-    scan = ref if enlarged is None else label_type.with_glow_of(enlarged, ref)
+    scan = as_dark(ref if enlarged is None else label_type.with_glow_of(enlarged, ref), ours, source, ref, seen & ~area)
     return mixed_art.blended(np.where(sharp, source, ours), scan, area & ~sharp), area & ~sharp
+
+
+def as_dark(scan, ours, source, ref, apart):
+    """The scan in the shades of the print on dark even ground, where it would be a darker patch. Apart from that it stays."""
+    import retype
+
+    shift, calm = retype.even_shift(ref, source, apart & (cv2.absdiff(ours, source) < 24))
+    dark = calm & (mixed_art.soft(ref, 8) < 110) & (np.abs(shift) > 8)
+    if not dark.any():
+        return scan
+    return np.rint(scan + mixed_art.soft(np.where(dark, shift, 0), 3)).clip(0, 255).astype("uint8")
 
 
 def record(finished, name):

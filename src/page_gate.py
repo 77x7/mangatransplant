@@ -255,7 +255,7 @@ def judged(job):
     ref, warp, agreement = retype.register(base, guide)
     if ref is None or agreement < 0.8:
         return whole("not aligned", f"{agreement:.2f}"), None
-    printed_source = source
+    printed_source, printed_base = source, base
     enlarged = english_print.laid([p for p, _ in pages], warp, ours.shape)
     if enlarged is not None:
         # As hard as the model draws it, a mended spot would stand out more than most faults.
@@ -282,8 +282,10 @@ def judged(job):
     if job["retype"].get("badge"):
         # The second pass took the badge of the foreign edition away. The page is compared with what was under it.
         laid = english_print.laid([p for p, _ in pages], warp, ours.shape)
-        if ended := retype.before_the_end(printed_source, job["source_read"], [
-                (text, box, None, box[3] - box[1]) for text, box in english], ref, wide, laid, printed_source):
+        told = [(text, box, None, box[3] - box[1]) for text, box in english]
+        # Words which the first pass painted over too pale were drawn anew as well. Only its page shows that.
+        if ended := next((e for page in (printed_source, printed_base) if (e := retype.before_the_end(
+                printed_source, job["source_read"], told, ref, wide, laid, page))), None):
             clean, rows, hidden = ended
             source, base, job = np.where(hidden, clean, source), np.where(hidden, clean, base), dict(job, source_read=rows)
     plate = lambda text, box: transplant.END_PLATE.search(text) and box[1] > 0.85 * height
@@ -327,6 +329,8 @@ def judged(job):
     strip = qa.grow(retype.foreign_plate(ours.shape, job["source_read"]), 70)  # Taken away on purpose.
     found += spoiled(ours, base, ref.astype("uint8"), seen & ~strip, english,
                      shades=printed_shades(ours, ref.astype("uint8"), source, job["retype"].get("titles") or ()), source=source)
+    found += [dict(kind="wrong shade", box=box, area=size, strength=round(off, 1))
+              for box, size, off in retype.wrong_shade(ours, printed_source, ref.astype("uint8"), seen & ~strip)]
     found += check.torn(ours, ref.astype("uint8"), source, seen,
                         [b for t, b in english if check.words(t)])
     odd = check.spelling(records, job["known"])

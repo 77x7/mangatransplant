@@ -301,7 +301,7 @@ WITHHELD = "held hybrid"  # The first pass's reason for a page which it did not 
 BAD_PAGE = 20  # From this score on a reader notices, so page_gate mends the page.
 UNUSABLE = 50  # From here on the softer English page is the better one. Between sharp pages it stands out itself.
 INK = ("lost ink", "cut line", "extra ink", "left in plate", "closing drawing", "worse than before", "smudged", "wiped tone",
-       "flat grey", "foreign rest", "erased line")
+       "flat grey", "foreign rest", "erased line", "wrong shade")
 
 
 def damage(finding):
