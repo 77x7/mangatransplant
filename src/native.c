@@ -101,6 +101,26 @@ static inline __attribute__((always_inline)) float misfit(const float *restrict 
     return sum;
 }
 
+static inline __attribute__((always_inline)) float misfit_one(const float *restrict im1, const float *restrict t1, const float *restrict w1,
+                           int stride, int size, const int *restrict order, float limit, int ties, float *first)
+{
+    float sum = 0;
+    for (int k = 0; k < size && (sum < limit || (ties && sum == limit)); k++) {
+        int j = order[k];
+        const float *restrict p = im1 + (size_t)j * stride;
+        const float *restrict a = t1 + j * size;
+        const float *restrict v = w1 + j * size;
+        float s = 0;
+        for (int i = 0; i < size; i++) {
+            float d = p[i] - a[i];
+            s += v[i] * d * d;
+        }
+        sum += s;
+    }
+    *first = sum;
+    return sum;
+}
+
 /* Sums over everything above and to the left, one row and column more than the image has. */
 static double *summed(const float *restrict im, int stride, int width, int height)
 {
@@ -129,60 +149,143 @@ static double *summed(const float *restrict im, int stride, int width, int heigh
     return all;
 }
 
-/* For a row of places the least which the first image alone can cost there. The squared difference of a part is never
-   smaller than that of its mean, and the four quarters of the patch are looked at. */
-static void at_least(const double *restrict all, int width, int size, const double *restrict quarter, double share,
-                     int y, int cols, float *restrict least)
+/* 3-stage cascaded lower bound (1x1 whole -> 2x2 quarters -> 4x4 subblocks).
+   Returns 1 if definitely worse than `best`, 0 if candidate must be checked by misfit(). */
+static inline __attribute__((always_inline)) int reject_patch(
+    const double *restrict r0, const double *restrict r1, const double *restrict r2,
+    const double *restrict r3, const double *restrict r4,
+    int x, const int *c, double total_sum, double total_share,
+    const double *restrict q_sum, const double *restrict q_share,
+    const double *restrict blk_sum, const double *restrict blk_share, float best)
 {
-    int h = size / 2;
-    const double *restrict a = all + (size_t)y * (width + 1), *restrict b = a + (size_t)h * (width + 1),
-                 *restrict c = b + (size_t)h * (width + 1);
-    for (int x = 0; x < cols; x++) {
-        double p = b[x + h] - b[x] - a[x + h] + a[x] - quarter[0];
-        double q = b[x + size] - b[x + h] - a[x + size] + a[x + h] - quarter[1];
-        double r = c[x + h] - c[x] - b[x + h] + b[x] - quarter[2];
-        double s = c[x + size] - c[x + h] - b[x + size] + b[x + h] - quarter[3];
-        /* A little less, because the real sum is rounded. */
-        least[x] = (float)((p * p + q * q + r * r + s * s) * share * 0.9995 - 0.01);
+    int x0 = x, x2 = x + c[2], x4 = x + c[4];
+    double s00 = r0[x0], s04 = r0[x4], s40 = r4[x0], s44 = r4[x4];
+    double dt = (s44 - s40 - s04 + s00) - total_sum;
+    double lim = ((double)best + 0.01) * (1.0 / 0.9995);
+    if (dt * dt * total_share > lim) return 1;
+    /* Stage 2: 2x2 quarters (5 more loads). */
+    double s02 = r0[x2], s20 = r2[x0], s22 = r2[x2], s24 = r2[x4], s42 = r4[x2];
+    double p = (s22 - s20 - s02 + s00) - q_sum[0];
+    double q = (s24 - s22 - s04 + s02) - q_sum[1];
+    double r = (s42 - s40 - s22 + s20) - q_sum[2];
+    double s = (s44 - s42 - s24 + s22) - q_sum[3];
+    if (p * p * q_share[0] + q * q * q_share[1] + r * r * q_share[2] + s * s * q_share[3] > lim) return 1;
+    /* Stage 3: 4x4 subblocks. */
+    int x1 = x + c[1], x3 = x + c[3];
+    double acc = 0.0;
+    const double *rows[5] = {r0, r1, r2, r3, r4};
+    for (int bi = 0; bi < 4; bi++) {
+        const double *ta = rows[bi], *tb = rows[bi + 1];
+        double a0 = tb[x0] - ta[x0], a1 = tb[x1] - ta[x1], a2 = tb[x2] - ta[x2], a3 = tb[x3] - ta[x3], a4 = tb[x4] - ta[x4];
+        double d0 = (a1 - a0) - blk_sum[bi * 4 + 0];
+        double d1 = (a2 - a1) - blk_sum[bi * 4 + 1];
+        double d2 = (a3 - a2) - blk_sum[bi * 4 + 2];
+        double d3 = (a4 - a3) - blk_sum[bi * 4 + 3];
+        acc += d0 * d0 * blk_share[bi * 4 + 0] + d1 * d1 * blk_share[bi * 4 + 1]
+             + d2 * d2 * blk_share[bi * 4 + 2] + d3 * d3 * blk_share[bi * 4 + 3];
     }
+    return acc > lim;
 }
 
 /* The place in two images where two patches fit best together, by weighted squared difference.
-   allowed marks the corners which may be used. first gets the cost of the first image alone. */
+   allowed marks the corners which may be used. first gets the cost of the first image alone.
+   If pre_all is non-NULL, it is a precomputed integral image (doubles, stride pre_stride) aligned at (0, 0). */
 static inline __attribute__((always_inline)) double search(const float *restrict im1, const float *restrict t1, const float *restrict w1,
                   const float *restrict im2, const float *restrict t2, const float *restrict w2,
                   int stride, int size, const uint8_t *restrict allowed, int astride, int rows, int cols,
-                  int *where, double *first)
+                  const double *pre_all, int pre_stride, int *where, double *first)
 {
     float best = INFINITY, one;
     int order[256], n = 0;
     where[0] = where[1] = -1;
     if (size > 256)
         return best;
-    /* Rows far apart first, since neighbours say the same. */
-    for (int gap = 8; gap; gap /= 2)
-        for (int j = gap == 8 ? 0 : gap; j < size; j += gap == 8 ? 8 : 2 * gap)
-            order[n++] = j;
-    /* Most places can be dropped by their mean alone, if every pixel of the first patch counts the same. */
-    double *all = NULL, quarter[4] = {0}, share = 0;
-    float *least = NULL;
-    int width = cols + size - 1, height = rows + size - 1, same = size % 2 == 0 && w1[0] > 0;
+    int width = cols + size - 1, height = rows + size - 1;
+    int same = size >= 4 && w1[0] > 0;
     for (int k = 1; k < size * size && same; k++)
         same = w1[k] == w1[0];
-    if (same && (least = malloc(sizeof(float) * cols)) && (all = summed(im1, stride, width, height))) {
-        for (int j = 0; j < size; j++)
-            for (int i = 0; i < size; i++)
-                quarter[2 * (j >= size / 2) + (i >= size / 2)] += t1[j * size + i];
-        share = w1[0] / (size / 2 * (size / 2));
+    int has_w2 = 0;
+    for (int k = 0; k < size * size; k++) {
+        if (w2[k] > 0.0f) { has_w2 = 1; break; }
     }
-    /* A coarse look finds a good place early. Most others can then be dropped after a few rows. */
+    if (same) {
+        /* Rows far apart first, since neighbours say the same. */
+        for (int gap = 8; gap; gap /= 2)
+            for (int j = gap == 8 ? 0 : gap; j < size; j += gap == 8 ? 8 : 2 * gap)
+                order[n++] = j;
+    } else {
+        /* Masked patch: put heaviest rows first so early exit triggers sooner. */
+        float rw[256];
+        for (int j = 0; j < size; j++) {
+            float s = 0.0f;
+            for (int i = 0; i < size; i++) s += w1[j * size + i] + w2[j * size + i];
+            rw[j] = s;
+            order[j] = j;
+        }
+        for (int i = 1; i < size; i++) {
+            int key = order[i]; float kw = rw[key]; int j = i - 1;
+            while (j >= 0 && rw[order[j]] < kw) { order[j + 1] = order[j]; j--; }
+            order[j + 1] = key;
+        }
+    }
+    const double *all = NULL;
+    int istride = width + 1;
+    int cut[5] = {0, size / 4, size / 2, (3 * size) / 4, size};
+    double total_sum = 0.0, total_share = 0.0;
+    double q_sum[4] = {0}, q_share[4] = {0};
+    double blk_sum[16] = {0}, blk_share[16] = {0};
+    if (same) {
+        if (pre_all) {
+            all = pre_all;
+            istride = pre_stride;
+        } else {
+            all = summed(im1, stride, width, height);
+            istride = width + 1;
+        }
+        if (all) {
+            for (int bi = 0; bi < 4; bi++) {
+                int rlen = cut[bi + 1] - cut[bi];
+                for (int bj = 0; bj < 4; bj++) {
+                    int clen = cut[bj + 1] - cut[bj];
+                    double s = 0.0;
+                    for (int j = cut[bi]; j < cut[bi + 1]; j++)
+                        for (int i = cut[bj]; i < cut[bj + 1]; i++)
+                            s += t1[j * size + i];
+                    blk_sum[bi * 4 + bj] = s;
+                    blk_share[bi * 4 + bj] = (double)w1[0] / (double)(rlen * clen);
+                    q_sum[2 * (bi >= 2) + (bj >= 2)] += s;
+                    total_sum += s;
+                }
+            }
+            int h0 = cut[2], h1 = size - h0;
+            q_share[0] = (double)w1[0] / (double)(h0 * h0);
+            q_share[1] = (double)w1[0] / (double)(h0 * h1);
+            q_share[2] = (double)w1[0] / (double)(h1 * h0);
+            q_share[3] = (double)w1[0] / (double)(h1 * h1);
+            total_share = (double)w1[0] / (double)(size * size);
+        }
+    }
+    /* A coarse look finds a good place early. Most others can then be dropped before touching im1/im2. */
     for (int pass = 0; pass < 2; pass++) {
         int step = pass ? 1 : 5;
         for (int y = 0; y < rows; y += step) {
-            if (all)
-                at_least(all, width, size, quarter, share, y, cols, least);
+            const uint8_t *arow = allowed + (size_t)y * astride;
+            const double *r0 = NULL, *r1 = NULL, *r2 = NULL, *r3 = NULL, *r4 = NULL;
+            if (all) {
+                r0 = all + (size_t)(y + cut[0]) * istride;
+                r1 = all + (size_t)(y + cut[1]) * istride;
+                r2 = all + (size_t)(y + cut[2]) * istride;
+                r3 = all + (size_t)(y + cut[3]) * istride;
+                r4 = all + (size_t)(y + cut[4]) * istride;
+            }
+            int y5 = (y % 5 == 0);
             for (int x = 0; x < cols; x += step) {
-                if (!allowed[(size_t)y * astride + x] || (all && least[x] > best))
+                if (!arow[x])
+                    continue;
+                if (pass && y5 && (x % 5 == 0))
+                    continue;
+                if (all && reject_patch(r0, r1, r2, r3, r4, x, cut, total_sum, total_share,
+                                        q_sum, q_share, blk_sum, blk_share, best))
                     continue;
                 size_t at = (size_t)y * stride + x;
                 /* Of equal places the first counts. */
@@ -192,7 +295,9 @@ static inline __attribute__((always_inline)) double search(const float *restrict
                         goto done;
                     continue;
                 }
-                float sum = misfit(im1 + at, t1, w1, im2 + at, t2, w2, stride, size, order, best, ties, &one);
+                float sum = has_w2
+                    ? misfit(im1 + at, t1, w1, im2 + at, t2, w2, stride, size, order, best, ties, &one)
+                    : misfit_one(im1 + at, t1, w1, stride, size, order, best, ties, &one);
                 if (sum < best || (ties && sum == best)) {
                     best = sum;
                     where[0] = y;
@@ -203,19 +308,25 @@ static inline __attribute__((always_inline)) double search(const float *restrict
         }
     }
 done:
-    free(least);
     return best;
+}
+
+double best_patch_ex(const float *im1, const float *t1, const float *w1, const float *im2, const float *t2, const float *w2,
+                     int stride, int size, const uint8_t *allowed, int astride, int rows, int cols,
+                     const double *pre_all, int pre_stride, int *where, double *first)
+{
+    /* The sizes in use, so that the compiler can unroll their loops. */
+    if (size == 16)
+        return search(im1, t1, w1, im2, t2, w2, stride, 16, allowed, astride, rows, cols, pre_all, pre_stride, where, first);
+    if (size == 26)
+        return search(im1, t1, w1, im2, t2, w2, stride, 26, allowed, astride, rows, cols, pre_all, pre_stride, where, first);
+    return search(im1, t1, w1, im2, t2, w2, stride, size, allowed, astride, rows, cols, pre_all, pre_stride, where, first);
 }
 
 double best_patch(const float *im1, const float *t1, const float *w1, const float *im2, const float *t2, const float *w2,
                   int stride, int size, const uint8_t *allowed, int astride, int rows, int cols, int *where, double *first)
 {
-    /* The sizes in use, so that the compiler can unroll their loops. */
-    if (size == 16)
-        return search(im1, t1, w1, im2, t2, w2, stride, 16, allowed, astride, rows, cols, where, first);
-    if (size == 26)
-        return search(im1, t1, w1, im2, t2, w2, stride, 26, allowed, astride, rows, cols, where, first);
-    return search(im1, t1, w1, im2, t2, w2, stride, size, allowed, astride, rows, cols, where, first);
+    return best_patch_ex(im1, t1, w1, im2, t2, w2, stride, size, allowed, astride, rows, cols, NULL, 0, where, first);
 }
 
 /* For every pixel the move of guide, in the given order, whose surroundings fit page best.
@@ -1953,6 +2064,87 @@ void solve_word(const float *const *fields, const int *widths, const int *height
             if (done || looks >= most) return;
             word_look_work(fields, widths, heights, left, top, count, pad, height, width, scale, window, x,
                            near, want, points, f, steps, f_scale, g, G, canvas, J, 1);
+        }
+    }
+}
+
+/* Sparse multi-kernel max filter2D on uint8 (BORDER_REFLECT_101), matching cv2.max + cv2.filter2D. */
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+void thin_along_u8(const uint8_t *restrict src, int h, int w,
+                   const int *restrict dy_arr, const int *restrict dx_arr,
+                   const float *restrict wt_arr, const int *restrict k_starts, int n_kernels,
+                   uint8_t *restrict out)
+{
+    int pad = 5;
+    int pw = w + 2 * pad, ph = h + 2 * pad;
+    uint8_t *buf = tls_u8((size_t)ph * pw);
+    if (!buf) return;
+    /* Pre-pad once with BORDER_REFLECT_101 so the inner loop has zero bounds checks. */
+    for (int y = -pad; y < h + pad; y++) {
+        const uint8_t *srow = src + (size_t)mirrored(y, h) * w;
+        uint8_t *drow = buf + (size_t)(y + pad) * pw;
+        for (int x = -pad; x < 0; x++) drow[x + pad] = srow[mirrored(x, w)];
+        memcpy(drow + pad, srow, (size_t)w);
+        for (int x = w; x < w + pad; x++) drow[x + pad] = srow[mirrored(x, w)];
+    }
+    int total_taps = k_starts[n_kernels];
+    int offs[512];
+    if (total_taps > 512) return;
+    for (int t = 0; t < total_taps; t++) offs[t] = dy_arr[t] * pw + dx_arr[t];
+
+    for (int y = 0; y < h; y++) {
+        const uint8_t *prow = buf + (size_t)(y + pad) * pw + pad;
+        uint8_t *orow = out + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            const uint8_t *c = prow + x;
+            int best = 0;
+            for (int k = 0; k < n_kernels; k++) {
+                float acc = 0.0f;
+                int s0 = k_starts[k], s1 = k_starts[k + 1];
+                for (int t = s0; t < s1; t++) {
+                    acc += (float)c[offs[t]] * wt_arr[t];
+                }
+                int v = (int)lrintf(acc);
+                if (v > best) best = v;
+            }
+            orow[x] = (uint8_t)(best > 255 ? 255 : best);
+        }
+    }
+}
+
+/* Exact masked dilation of a float32 image by an ellipse defined by chord half-widths reach[0..2*r].
+   Writes exact cv2.dilate result wherever mask[y, x] != 0, and 0.0f elsewhere. */
+void dilate_ellipse_f32_masked(const float *restrict src, const uint8_t *restrict mask,
+                               int h, int w, const int *restrict reach, int radius,
+                               float *restrict out)
+{
+    memset(out, 0, sizeof(float) * (size_t)h * w);
+    /* Precompute non-zero row spans of src? Even simpler: only visit masked pixels! */
+    for (int y = 0; y < h; y++) {
+        const uint8_t *mrow = mask + (size_t)y * w;
+        float *orow = out + (size_t)y * w;
+        /* Quick row check: skip rows with no masked pixels. */
+        int any = 0;
+        for (int x = 0; x < w; x++) { if (mrow[x]) { any = 1; break; } }
+        if (!any) continue;
+        int dy0 = y - radius < 0 ? -y : -radius;
+        int dy1 = y + radius >= h ? (h - 1 - y) : radius;
+        for (int x = 0; x < w; x++) {
+            if (!mrow[x]) continue;
+            float best = -INFINITY;
+            for (int dy = dy0; dy <= dy1; dy++) {
+                int rx = reach[dy + radius];
+                if (rx < 0) continue;
+                int x0 = x - rx; if (x0 < 0) x0 = 0;
+                int x1 = x + rx; if (x1 >= w) x1 = w - 1;
+                const float *srow = src + (size_t)(y + dy) * w;
+                float rmax = srow[x0];
+                for (int xx = x0 + 1; xx <= x1; xx++) {
+                    if (srow[xx] > rmax) rmax = srow[xx];
+                }
+                if (rmax > best) best = rmax;
+            }
+            orow[x] = best;
         }
     }
 }

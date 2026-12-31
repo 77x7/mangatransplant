@@ -28,10 +28,17 @@ def shifts(print_, clean, far=FAR):
     fa, fm, fs = (np.fft.rfft2(x, size) for x in (a, m, a * a))
     back = lambda f: np.fft.irfft2(f, size)
     count = back(fm * np.conj(fm))
-    agree = back(fa * np.conj(fa)) / np.sqrt(np.maximum(1, back(fs * np.conj(fm)) * back(fm * np.conj(fs))))
+    sm = back(fs * np.conj(fm))
+    # irfft2(fm * conj(fs)) is the time-reverse of irfft2(fs * conj(fm)) mod (H, W).
+    ms = np.empty_like(sm)
+    ms[0, 0] = sm[0, 0]
+    ms[0, 1:] = sm[0, -1:0:-1]
+    ms[1:, 0] = sm[-1:0:-1, 0]
+    ms[1:, 1:] = sm[-1:0:-1, -1:0:-1]
+    agree = back(fa * np.conj(fa)) / np.sqrt(np.maximum(1, sm * ms))
     agree = np.where(count > 1200, agree, 0)
     # Shifts to all sides, with none in the middle.
-    whole = np.roll(np.fft.fftshift(agree), (0, 0), (0, 1))
+    whole = np.fft.fftshift(agree)
     cy, cx = (n // 2 for n in agree.shape)
     y0, x0 = max(0, cy - far), max(0, cx - far)
     near = whole[y0 : cy + far + 1, x0 : cx + far + 1].astype("f")
@@ -84,6 +91,7 @@ def fill(source, guide, page, hole, letters, tones):
     calm = even(guide)
     want = hole & calm & ~letters & (aim > 28) & (aim < 246)
     n, labels, stats, _ = cv2.connectedComponentsWithStats(qa.grow(want, 6).astype("uint8"))
+    k3 = np.ones((3, 3), "uint8")
     for k in range(1, n):
         x, y, w, h = (int(c) for c in stats[k][:4])
         if (want[y : y + h, x : x + w] & (labels[y : y + h, x : x + w] == k)).sum() < 60:
@@ -95,30 +103,37 @@ def fill(source, guide, page, hole, letters, tones):
                 b, r = min(len(page), min(y + h, top + 160) + FAR), min(page.shape[1], min(x + w, left + 160) + FAR)
                 box = np.s_[t:b, l:r]
                 todo = np.zeros((b - t, r - l), bool)
-                todo[top - t : min(y + h, top + 160) - t, left - l : min(x + w, left + 160) - l] = True
+                ty0, ty1 = top - t, min(y + h, top + 160) - t
+                tx0, tx1 = left - l, min(x + w, left + 160) - l
+                todo[ty0:ty1, tx0:tx1] = True
                 todo &= want[box] & (labels[box] == k) & ~done[box]
                 clean = same[box] & ~hole[box] & calm[box]
                 if todo.sum() < 20 or clean.sum() < 3000:
                     continue
-                print_, level = source[box], soft(source[box], 2.5)
+                print_, level, aim_box = source[box], soft(source[box], 2.5), aim[box]
                 rough = cv2.absdiff(print_, cv2.blur(print_, (7, 7)))[clean].mean()
                 if rough < 6:
                     continue  # No screen, only paper or black.
                 height, width = todo.shape
+                ys, xs = np.nonzero(todo)
+                # Pad by 1 pixel so MORPH_OPEN sees exact False border pixels instead of OpenCV's +inf border.
+                ty0, ty1 = max(0, int(ys.min()) - 1), min(height, int(ys.max()) + 2)
+                tx0, tx1 = max(0, int(xs.min()) - 1), min(width, int(xs.max()) + 2)
+                out_box, done_box = out[box], done[box]
                 for dy, dx in shifts(print_, clean):
-                    if not todo.any():
+                    if not todo[ty0:ty1, tx0:tx1].any():
                         break
-                    a, c = max(0, -dy), min(height, height - dy)
-                    e, f = max(0, -dx), min(width, width - dx)
+                    a, c = max(ty0, -dy), min(ty1, height - dy)
+                    e, f = max(tx0, -dx), min(tx1, width - dx)
                     if a >= c or e >= f:
                         continue
                     here, there = np.s_[a:c, e:f], np.s_[a + dy : c + dy, e + dx : f + dx]
-                    fits = todo[here] & clean[there] & (np.abs(level[there] - aim[box][here]) < TONE)
+                    fits = todo[here] & clean[there] & (np.abs(level[there] - aim_box[here]) < TONE)
                     if fits.sum() < 12:
                         continue
                     # Crumbs of another place would make the screen restless.
-                    fits &= cv2.morphologyEx(fits.astype("uint8"), cv2.MORPH_OPEN, np.ones((3, 3), "uint8")) > 0
-                    out[box][here][fits] = print_[there][fits]
-                    done[box][here][fits] = True
+                    fits &= cv2.morphologyEx(fits.astype("uint8"), cv2.MORPH_OPEN, k3) > 0
+                    out_box[here][fits] = print_[there][fits]
+                    done_box[here][fits] = True
                     todo[here][fits] = False
     return out, done

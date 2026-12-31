@@ -14,6 +14,27 @@ import visual_qa as qa
 SIZE, LAP, REACH = 26, 9, 300
 
 
+def _build_line_kernels():
+    kernels = []
+    dys, dxs, wts, starts = [], [], [], [0]
+    for angle in np.arange(0, np.pi, np.pi / 12):
+        kernel = np.zeros((11, 11), "uint8")
+        dx, dy = round(5 * 16 * np.cos(angle)), round(5 * 16 * np.sin(angle))
+        cv2.line(kernel, (80 - dx, 80 - dy), (80 + dx, 80 + dy), 255, 1, cv2.LINE_AA, 4)
+        kf = kernel / kernel.astype("f").sum()
+        kernels.append(kf)
+        ys, xs = np.nonzero(kernel)
+        for y, x in zip(ys, xs):
+            dys.append(int(y) - 5)
+            dxs.append(int(x) - 5)
+            wts.append(float(kf[y, x]))
+        starts.append(len(dys))
+    return (kernels, np.array(dys, "i4"), np.array(dxs, "i4"), np.array(wts, "f4"), np.array(starts, "i4"))
+
+
+_LINE_KERNELS, _LK_DY, _LK_DX, _LK_WT, _LK_STARTS = _build_line_kernels()
+
+
 def toned(guide, source, clean):
     """The English scan with the contrast of the sharp print, for places without a match."""
     from page_audit import sharpened
@@ -36,19 +57,17 @@ def thin_lines(guide, hole):
     tone = cv2.medianBlur(guide, 25)
     depth = cv2.subtract(tone, guide)
     # Averaged along the line, noise of the scan does not cut it into dashes.
-    along = np.zeros_like(guide)
-    for angle in np.arange(0, np.pi, np.pi / 12):
-        kernel = np.zeros((11, 11), "uint8")
-        dx, dy = round(5 * 16 * np.cos(angle)), round(5 * 16 * np.sin(angle))
-        cv2.line(kernel, (80 - dx, 80 - dy), (80 + dx, 80 + dy), 255, 1, cv2.LINE_AA, 4)
-        cv2.max(along, cv2.filter2D(depth, -1, kernel / kernel.astype("f").sum()), along)
+    along = native.thin_along_u8(depth, _LK_DY, _LK_DX, _LK_WT, _LK_STARTS)
+    if along is None:
+        along = np.zeros_like(guide)
+        for kf in _LINE_KERNELS:
+            cv2.max(along, cv2.filter2D(depth, -1, kf), along)
     rest = guide.astype("f") - tone
     stroke = np.zeros(guide.shape, bool)
     # A faint line shows only at a low level, where a darker one already runs into its neighbour.
     for image, low, high in ((depth, 22, 45), (along, 26, 40), (along, 16, 30)):
         n, labels, stats, _ = cv2.connectedComponentsWithStats((image > low).astype("uint8"))
-        peak = np.zeros(n, "f")
-        np.maximum.at(peak, labels.ravel(), image.ravel())
+        peak = native.label_max_u8(labels, image, n)
         # A pen line: long, narrow all along, and clearly darker than the screen.
         side = np.maximum(stats[:, 2], stats[:, 3])
         keep = (side >= 14) & (peak > high) & (stats[:, 4] < 6.5 * np.hypot(stats[:, 2], stats[:, 3]))
@@ -62,23 +81,32 @@ def thin_lines(guide, hole):
         # Each line is judged as a whole, or it would get gaps.
         good = np.bincount(labels[even], minlength=n) > 0.7 * stats[:, 4]
         stroke |= (keep & good & (np.bincount(labels[hole], minlength=n) > 0))[labels]
+    if not stroke.any():
+        return full, np.zeros(whole, "f"), np.zeros(whole, bool)
     # Another drawing beside it stays as it is.
     n, labels, stats, _ = cv2.connectedComponentsWithStats(((depth > 22) & ~qa.grow(stroke, 1)).astype("uint8"))
     other = ((stats[:, 4] >= 12) & (np.arange(n) > 0))[labels]
     near = qa.grow(stroke, 3) & ~(qa.grow(other, 2) & ~qa.grow(stroke, 1))
     plain = np.where(near, tone, guide)
     # Print is solid black. The soft line holds as much ink, only spread out.
-    soft = np.where(near, along, 0).astype("f")
-    top = np.maximum(cv2.GaussianBlur(cv2.dilate(soft, np.ones((5, 5), "uint8")), (0, 0), 1.5), 30)
-    mass = cv2.blur(np.where(near, depth, 0) / np.maximum(tone, 1), (9, 9))
-    ink, miss = np.zeros_like(soft), np.full(soft.shape, np.inf, "f")
-    for cut in np.arange(0.45, 1.0, 0.05):
-        trial = np.where(near, np.clip((soft / top - cut) * 3.5 + 0.5, 0, 1), 0).astype("f")
-        off = np.abs(cv2.blur(trial, (9, 9)) - mass)
-        better = off < miss
-        ink[better], miss[better] = trial[better], off[better]
-    if not stroke.any():
-        return full, np.zeros(whole, "f"), np.zeros(whole, bool)
+    # Everything outside near's padded bbox is zero, so restrict the 11-step search to it.
+    ink = np.zeros(guide.shape, "f")
+    if near.any():
+        nx, ny, nw, nh = cv2.boundingRect(near.astype("uint8"))
+        m = 16
+        sub = np.s_[max(0, ny - m) : ny + nh + m, max(0, nx - m) : nx + nw + m]
+        n_sub = near[sub]
+        soft = np.where(n_sub, along[sub], 0).astype("f")
+        top = np.maximum(cv2.GaussianBlur(cv2.dilate(soft, np.ones((5, 5), "uint8")), (0, 0), 1.5), 30)
+        mass = cv2.blur(np.where(n_sub, depth[sub], 0) / np.maximum(tone[sub], 1), (9, 9))
+        ink_sub, miss = np.zeros_like(soft), np.full(soft.shape, np.inf, "f")
+        ratio = soft / top
+        for cut in np.arange(0.45, 1.0, 0.05):
+            trial = np.where(n_sub, np.clip((ratio - cut) * 3.5 + 0.5, 0, 1), 0).astype("f")
+            off = np.abs(cv2.blur(trial, (9, 9)) - mass)
+            better = off < miss
+            ink_sub[better], miss[better] = trial[better], off[better]
+        ink[sub] = ink_sub
     result = full.copy(), np.zeros(whole, "f"), np.zeros(whole, bool)
     for page, part in zip(result, (plain, ink, near)):
         page[box] = part
@@ -136,6 +164,9 @@ def rebuild(source, guide, image, hole, clean, limit=20.0, lines=None, under=Non
     done = ~hole
     real = np.zeros(hole.shape, bool)
     dirty = cv2.integral((~clean).astype("uint8"))
+    page_int = cv2.integral(page) if native.library() else None
+    uni_w = np.full((SIZE, SIZE), 1.0 / SIZE ** 2, "f")
+    zero_w = np.zeros((SIZE, SIZE), "f")
     step = SIZE - LAP
     n, labels, stats, _ = cv2.connectedComponentsWithStats(qa.grow(hole, 6).astype("uint8"))
     for k in range(1, n):
@@ -157,10 +188,10 @@ def rebuild(source, guide, image, hole, clean, limit=20.0, lines=None, under=Non
                 free = (dirty[a + SIZE : a + SIZE + rows, b + SIZE : b + SIZE + cols] - dirty[a : a + rows, b + SIZE : b + SIZE + cols]
                         - dirty[a + SIZE : a + SIZE + rows, b : b + cols] + dirty[a : a + rows, b : b + cols]) == 0
                 if native.library():
-                    weight = 0.12 * known / max(1.0, known.sum()) if known.mean() > 0.05 else np.zeros_like(known)
+                    weight = 0.12 * known / max(1.0, known.sum()) if known.mean() > 0.05 else zero_w
                     found = native.best_patch(
-                        (page[a:c, b:d], page[cell], np.full_like(known, 1 / SIZE ** 2)),
-                        (print_[a:c, b:d], out[cell], weight), free)
+                        (page[a:c, b:d], page[cell], uni_w),
+                        (print_[a:c, b:d], out[cell], weight), free, integral=page_int[a : c + 1, b : d + 1])
                     if found is None:
                         continue
                     i, j, _, look = found

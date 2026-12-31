@@ -54,6 +54,12 @@ def library():
     lib.grow_round.restype = i
     lib.best_patch.argtypes = [p] * 6 + [i, i, p, i, i, i, p, p]
     lib.best_patch.restype = ctypes.c_double
+    lib.best_patch_ex.argtypes = [p] * 6 + [i, i, p, i, i, i, p, i, p, p]
+    lib.best_patch_ex.restype = ctypes.c_double
+    lib.thin_along_u8.argtypes = [p, i, i, p, p, p, p, i, p]
+    lib.thin_along_u8.restype = None
+    lib.dilate_ellipse_f32_masked.argtypes = [p, p, i, i, p, i, p]
+    lib.dilate_ellipse_f32_masked.restype = None
     lib.best_move.argtypes = [p, p, i, i, i, p, i, p, p]
     lib.best_move.restype = i
     lib.ecc_sums.argtypes = [p, i, i, p, i, i, p, i, p]
@@ -171,10 +177,11 @@ def draw_field(field, matrix, shape, scale, border, gain, add):
     return out
 
 
-def best_patch(first, second, allowed):
+def best_patch(first, second, allowed, *, integral=None):
     """Where a square patch fits best into two images of one size: (row, column, cost, cost in the first), or None.
 
     first and second hold an image, the patch and the weight of its pixels. allowed marks the corners to try.
+    integral, if given, is a float64 integral view matching im1's top-left corner (from cv2.integral(full_page)[a:, b:]).
     """
     im1, t1, w1 = first
     im2, t2, w2 = second
@@ -184,10 +191,16 @@ def best_patch(first, second, allowed):
     small = [plain(a, "f4") for a in (t1, w1, t2, w2)]
     allowed = allowed.view("u1")
     where, one = np.zeros(2, "i4"), ctypes.c_double()
-    cost = library().best_patch(
-        im1.ctypes.data, small[0].ctypes.data, small[1].ctypes.data, im2.ctypes.data, small[2].ctypes.data,
-        small[3].ctypes.data, im1.strides[0] // 4, size, allowed.ctypes.data, allowed.strides[0], *allowed.shape,
-        where.ctypes.data, ctypes.byref(one))
+    if integral is not None and integral.dtype == np.float64 and integral.strides[1] == 8:
+        pre_ptr, pre_stride = integral.__array_interface__["data"][0], integral.strides[0] // 8
+    else:
+        pre_ptr, pre_stride = None, 0
+    cost = library().best_patch_ex(
+        im1.__array_interface__["data"][0], small[0].__array_interface__["data"][0],
+        small[1].__array_interface__["data"][0], im2.__array_interface__["data"][0],
+        small[2].__array_interface__["data"][0], small[3].__array_interface__["data"][0],
+        im1.strides[0] // 4, size, allowed.__array_interface__["data"][0], allowed.strides[0], *allowed.shape,
+        pre_ptr, pre_stride, where.__array_interface__["data"][0], ctypes.byref(one))
     return None if where[0] < 0 else (int(where[0]), int(where[1]), cost, one.value)
 
 
@@ -414,6 +427,34 @@ def agreement_f32(cover, target, sigma):
     tc = target if (target.dtype == np.float32 and target.flags.c_contiguous) else np.ascontiguousarray(target, dtype="f4")
     return lib.agreement_f32(cc.__array_interface__["data"][0], tc.__array_interface__["data"][0],
                              cc.shape[0], cc.shape[1], float(sigma))
+
+
+def thin_along_u8(depth, dy, dx, wt, starts):
+    """Sparse multi-kernel max filter2D on uint8, replacing 12 dense 11x11 filter2D calls."""
+    lib = library()
+    if not lib:
+        return None
+    dc = plain(depth, "u1")
+    out = np.empty_like(dc)
+    lib.thin_along_u8(dc.__array_interface__["data"][0], dc.shape[0], dc.shape[1],
+                      dy.ctypes.data, dx.ctypes.data, wt.ctypes.data, starts.ctypes.data,
+                      len(starts) - 1, out.__array_interface__["data"][0])
+    return out
+
+
+def dilate_ellipse_f32_masked(src, mask, radius):
+    """Exact cv2.dilate(src, MORPH_ELLIPSE(2*r+1)) evaluated only where mask is True."""
+    lib = library()
+    if not lib:
+        return cv2.dilate(src, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
+    reach = np.array([(int(row.sum()) - 1) // 2 for row in kernel], "i4")
+    sc, mc = plain(src, "f4"), plain(mask, "u1")
+    out = np.empty(sc.shape, "f4")
+    lib.dilate_ellipse_f32_masked(sc.__array_interface__["data"][0], mc.__array_interface__["data"][0],
+                                  sc.shape[0], sc.shape[1], reach.ctypes.data, int(radius),
+                                  out.__array_interface__["data"][0])
+    return out
 
 
 def cosine_f32(a, b, bb=None):

@@ -54,9 +54,20 @@ def decode(data, flag=cv2.IMREAD_UNCHANGED):
     return cv2.imdecode(np.frombuffer(data, "uint8"), flag)
 
 
+_THUMB_CACHE = {}
+
+
 def thumb(gray, size=(96, 140)):
+    key = (id(gray), gray.shape, size)
+    hit = _THUMB_CACHE.get(key)
+    if hit is not None and hit[0] is gray:
+        return hit[1]
     a = cv2.GaussianBlur(cv2.resize(gray, size, interpolation=cv2.INTER_AREA), (0, 0), 1).astype("f")
-    return a - a.mean()
+    res = a - a.mean()
+    if len(_THUMB_CACHE) >= 64:
+        _THUMB_CACHE.clear()
+    _THUMB_CACHE[key] = (gray, res)
+    return res
 
 
 def alike(a, b):
@@ -364,9 +375,10 @@ def shows(page, guide):
     return dots & (np.abs(level(page) - level(guide)) < 14)
 
 
-def print_tones(guide, source, bare):
+def print_tones(guide, source, bare, *, guide_soft=None, source_soft=None):
     """How grey the print is for every grey of the scan, learnt where both show the same art."""
-    a, b = (cv2.GaussianBlur(image.astype("f"), (0, 0), 3)[bare] for image in (guide, source))
+    a = (cv2.GaussianBlur(guide.astype("f"), (0, 0), 3) if guide_soft is None else guide_soft)[bare]
+    b = (cv2.GaussianBlur(source.astype("f"), (0, 0), 3) if source_soft is None else source_soft)[bare]
     steps = np.arange(4, 256, 8)
     found = native.print_tones_medians(a, b, 400)
     if found is None:
@@ -391,7 +403,7 @@ def dark_print(enlarged, source, guide, bare):
     return np.clip(out * np.clip((soft(guide, 8) + 4) / (soft(out, 8) + 4), 0.5, 1.3), 0, 255)
 
 
-def like_print(enlarged, source, bare, guide=None):
+def like_print(enlarged, source, bare, guide=None, *, source_soft3=None):
     """The enlarged scan with dots as soft and greys as dark as those of the print, both learnt where they show the same.
 
     The model draws hard dots and follows the tone of the scan. Beside a softer edition they would be a patch.
@@ -406,11 +418,16 @@ def like_print(enlarged, source, bare, guide=None):
     screen = bare & (tone > 40) & (tone < 240) & (soft(source, 12) < 238) & (dots > 12)
     if screen.sum() < 20000:
         return enlarged
-    harder = lambda image: float(np.median(spread(image)[screen] / dots[screen]))
+    sx, sy, sw, sh = cv2.boundingRect(screen.astype("uint8"))
+    pad = 6
+    sbox = np.s_[max(0, sy - pad) : sy + sh + pad, max(0, sx - pad) : sx + sw + pad]
+    sc_sub = screen[sbox]
+    dots_sub = dots[sbox][sc_sub]
+    harder = lambda image: float(np.median(spread(image[sbox])[sc_sub] / dots_sub))
     if harder(enlarged) < 1.25:
         return enlarged
     level = soft(enlarged, 3)
-    aim = native.interp_256(level, print_tones(enlarged, source, bare))
+    aim = native.interp_256(level, print_tones(enlarged, source, bare, guide_soft=level, source_soft=source_soft3))
     ink = (255 - enlarged.astype("f")) * np.clip((255 - aim) / np.maximum(4, 255 - level), 0, 1.3)
     looks = [255 - (ink if not sigma else soft(ink, sigma)) for sigma in (0, 0.5, 0.65, 0.8, 0.95, 1.1)]
     best = min(looks, key=lambda image: abs(harder(image) - 1))
@@ -456,10 +473,11 @@ def clean_outlines(page, ref, source, lines, covered, keep=None):
     ground = (~qa.grow(letter, 6) & (wide > 60) & (wide < paper - 5)).astype("f")
     share = cv2.blur(ground, (9, 9))
     # The lightest screen nearby counts, or a light tile beside a dark one would be taken for the outline.
-    tone = cv2.dilate(np.where(share > 0.5, cv2.blur(wide * ground, (9, 9)) / (share + 1e-4), 0).astype("f"),
-                      cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (81, 81)))
+    near_letter = qa.grow(letter, 10)
+    tone_src = np.where(share > 0.5, cv2.blur(wide * ground, (9, 9)) / (share + 1e-4), 0).astype("f")
+    tone = native.dilate_ellipse_f32_masked(tone_src, near_letter, 40)
     limit = np.clip((paper + np.minimum(tone, paper)) / 2, 200, 251)
-    light = (soft(ref, 0.8) > limit) & (tone > 0) & (tone < paper - 6) & qa.grow(letter, 10) | letter
+    light = (soft(ref, 0.8) > limit) & (tone > 0) & (tone < paper - 6) & near_letter | letter
     count, parts = cv2.connectedComponents(cv2.morphologyEx(light.astype("uint8"), cv2.MORPH_OPEN, np.ones((3, 3), "uint8")))
     joined = np.zeros(count, bool)
     joined[np.unique(parts[letter])] = True
@@ -607,10 +625,11 @@ def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarge
     own &= hole | drawn
     hole, drawn = hole & ~own, drawn & ~own
     if enlarged is not None:
-        big = like_print(enlarged[0], source, bare & enlarged[1], ref)
+        src_s3 = cv2.GaussianBlur(source.astype("f"), (0, 0), 3)
+        big = like_print(enlarged[0], source, bare & enlarged[1], ref, source_soft3=src_s3)
         if big is not enlarged[0]:
             big = with_glow(big, ref, logos)
-        tones = print_tones(ref, source, bare & enlarged[1])
+        tones = print_tones(ref, source, bare & enlarged[1], source_soft=src_s3)
         enlarged = screen_run.toned(big, source, ref, letters, tones), enlarged[1]
     if donors is not None or enlarged is not None:
         # What another edition shows needs no rebuilding. Even drawn lines come from print.
