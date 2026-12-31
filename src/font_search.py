@@ -7,6 +7,7 @@ import re
 import cv2
 import numpy as np
 
+import native
 from vector_type import Fonts, Typesetter, cosine, covered, faithful, form_text
 
 
@@ -98,7 +99,8 @@ class FontSearch:
     def shortlist(self, token, mixed, target, box):
         x, y, w, h = box
         size = (min(320, 13 * len(token)), 18)
-        ref = cv2.resize(target[y:y+h, x:x+w], size, interpolation=cv2.INTER_AREA).astype('f')
+        ref = np.ascontiguousarray(cv2.resize(target[y:y+h, x:x+w], size, interpolation=cv2.INTER_AREA), dtype='f')
+        ref_norm = float(np.sum(ref * ref))
         ranked = []
         for engine, has_lower in self.faces:
             if mixed and not has_lower:
@@ -113,14 +115,9 @@ class FontSearch:
             for variant in dict.fromkeys(variants):
                 # Cheap cached advances for ranking only. Final fits use the
                 # normal OpenType shaping, alternate forms and geometry checks.
-                layout = font.layout(0, variant)
-                if layout is None:
-                    continue
-                tile = layout[0]
-                if not tile.size or not .65 < w * len(tile) / (h * tile.shape[1]) < 1.45:
-                    continue
-                stamp = cv2.resize(tile, size, interpolation=cv2.INTER_AREA)
-                best = max(best, cosine(cv2.GaussianBlur(stamp, (5, 5), .7).astype('f'), ref))
+                score = font.score_layout(0, variant, w, h, 0.65, 1.45, size[0], size[1], ref, ref_norm)
+                if score is not None and score > best:
+                    best = score
             if best >= .68:
                 ranked.append((best, engine, word))
         return sorted(ranked, key=lambda row: -row[0])[:5]

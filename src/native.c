@@ -780,3 +780,622 @@ void label_max_u8(const int32_t *restrict labels, const uint8_t *restrict image,
         if (v > peak[k]) peak[k] = v;
     }
 }
+
+/* Composite uint8 glyphs into a tight (tile_h x tile_w) tile.
+   mode 0: max compositing (_layout_runs); mode 1: Pillow MULDIV255 alpha-over (plain shaped). */
+void compose_tile(const uint8_t *const *ptrs, const int *ws, const int *hs, const int *xs, const int *ys,
+                  int count, int tile_w, int tile_h, int mode, uint8_t *restrict out)
+{
+    memset(out, 0, (size_t)tile_w * tile_h);
+    for (int k = 0; k < count; k++) {
+        const uint8_t *src = ptrs[k];
+        int gw = ws[k], gh = hs[k], ox = xs[k], oy = ys[k];
+        int r0 = oy < 0 ? -oy : 0, r1 = oy + gh > tile_h ? tile_h - oy : gh;
+        int c0 = ox < 0 ? -ox : 0, c1 = ox + gw > tile_w ? tile_w - ox : gw;
+        if (r0 >= r1 || c0 >= c1) continue;
+        if (mode == 0) {
+            for (int r = r0; r < r1; r++) {
+                const uint8_t *s = src + (size_t)r * gw;
+                uint8_t *d = out + (size_t)(oy + r) * tile_w + ox;
+                for (int c = c0; c < c1; c++)
+                    if (s[c] > d[c]) d[c] = s[c];
+            }
+        } else {
+            for (int r = r0; r < r1; r++) {
+                const uint8_t *s = src + (size_t)r * gw;
+                uint8_t *d = out + (size_t)(oy + r) * tile_w + ox;
+                for (int c = c0; c < c1; c++) {
+                    int a = s[c];
+                    if (!a) continue;
+                    int dv = d[c];
+                    if (!dv) { d[c] = (uint8_t)a; continue; }
+                    int t = dv * a + 128;
+                    d[c] = (uint8_t)(dv + a - ((t + (t >> 8)) >> 8));
+                }
+            }
+        }
+    }
+}
+
+/* Cosine similarity of two float32 arrays, single pass. */
+double cosine_f32(const float *restrict a, const float *restrict b, size_t n)
+{
+    double ab = 0.0, aa = 0.0, bb = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double av = a[i], bv = b[i];
+        ab += av * bv;
+        aa += av * av;
+        bb += bv * bv;
+    }
+    double denom = sqrt(aa * bb);
+    return ab / (denom > 1.0 ? denom : 1.0);
+}
+
+double cosine_f32_norm(const float *restrict a, const float *restrict b, size_t n, double bb)
+{
+    double ab = 0.0, aa = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double av = a[i], bv = b[i];
+        ab += av * bv;
+        aa += av * av;
+    }
+    double denom = sqrt(aa * bb);
+    return ab / (denom > 1.0 ? denom : 1.0);
+}
+
+static float *tls_buf(size_t need)
+{
+    static __thread float *buf = NULL;
+    static __thread size_t cap = 0;
+    if (need > cap) {
+        free(buf);
+        buf = malloc(sizeof(float) * need);
+        cap = buf ? need : 0;
+    }
+    return buf;
+}
+
+static void gauss_kernel(double sigma, float *k, int *reach_out)
+{
+    if (sigma < 0.3) sigma = 0.3;
+    int n = (int)lrint(sigma * 8 + 1) | 1, reach = n / 2;
+    if (reach > 63) reach = 63;
+    double sum = 0;
+    for (int i = 0; i <= reach; i++) sum += (i ? 2 : 1) * exp(-i * i / (2 * sigma * sigma));
+    for (int i = 0; i <= reach; i++) k[i] = (float)(exp(-i * i / (2 * sigma * sigma)) / sum);
+    *reach_out = reach;
+}
+
+/* Separable Gaussian blur with precomputed kernel k[0..reach], BORDER_REFLECT_101.
+   room holds w * h + w + 2 * reach floats. */
+static void blur_with_kernel(const float *restrict in, float *restrict out, int w, int h,
+                             const float *restrict k, int reach, float *restrict room)
+{
+    float *line = room + (size_t)w * h;
+    for (int y = 0; y < h; y++) {
+        const float *row = in + (size_t)y * w;
+        float *to = room + (size_t)y * w;
+        for (int x = -reach; x < w + reach; x++) line[x + reach] = row[mirrored(x, w)];
+        const float *mid = line + reach;
+        float k0 = k[0];
+        for (int x = 0; x < w; x++) to[x] = mid[x] * k0;
+        for (int i = 1; i <= reach; i++) {
+            const float *a = mid - i, *b = mid + i;
+            float f = k[i];
+            for (int x = 0; x < w; x++) to[x] += (a[x] + b[x]) * f;
+        }
+    }
+    for (int y = 0; y < h; y++) {
+        float *to = out + (size_t)y * w;
+        const float *mid = room + (size_t)y * w;
+        float k0 = k[0];
+        for (int x = 0; x < w; x++) to[x] = mid[x] * k0;
+        for (int i = 1; i <= reach; i++) {
+            const float *a = room + (size_t)mirrored(y - i, h) * w;
+            const float *b = room + (size_t)mirrored(y + i, h) * w;
+            float f = k[i];
+            for (int x = 0; x < w; x++) to[x] += (a[x] + b[x]) * f;
+        }
+    }
+}
+
+/* cosine(GaussianBlur(mask.astype(f32), (0,0), sigma), target) for uint8 mask. */
+double blur_cosine_u8(const uint8_t *restrict mask, int h, int w, double sigma,
+                      const float *restrict target, double target_norm)
+{
+    size_t sz = (size_t)h * w;
+    float *buf = tls_buf(3 * sz + (size_t)w + 140);
+    if (!buf) return 0.0;
+    float *in = buf, *out = buf + sz, *room = out + sz;
+    for (size_t i = 0; i < sz; i++) in[i] = (float)mask[i];
+    float k[64];
+    int reach;
+    gauss_kernel(sigma, k, &reach);
+    blur_with_kernel(in, out, w, h, k, reach, room);
+    return cosine_f32_norm(out, target, sz, target_norm);
+}
+
+/* Best (score, sigma) across several sigmas for vector_type._fit scan_score(). */
+double scan_score_u8(const uint8_t *restrict mask, int h, int w, const double *sigmas, int n_sigmas,
+                     const float *restrict target, double target_norm, double *best_sigma)
+{
+    size_t sz = (size_t)h * w;
+    float *buf = tls_buf(3 * sz + (size_t)w + 140);
+    if (!buf) return 0.0;
+    float *in = buf, *out = buf + sz, *room = out + sz;
+    for (size_t i = 0; i < sz; i++) in[i] = (float)mask[i];
+    double best = -1.0;
+    *best_sigma = sigmas[0];
+    for (int s = 0; s < n_sigmas; s++) {
+        float k[64];
+        int reach;
+        gauss_kernel(sigmas[s], k, &reach);
+        blur_with_kernel(in, out, w, h, k, reach, room);
+        double v = cosine_f32_norm(out, target, sz, target_norm);
+        if (s == 0 || v > best || (v == best && sigmas[s] > *best_sigma)) {
+            best = v;
+            *best_sigma = sigmas[s];
+        }
+    }
+    return best;
+}
+
+/* Exact OpenCV axis-aligned uint8 warpAffine + GaussianBlur + cosine for one (x, y, w, h) box. */
+static double likeness_one(const uint8_t *restrict tile, int th, int tw, int rh, int rw,
+                           const float *p, const float *k, int reach,
+                           const float *restrict target, double target_norm,
+                           float *warped, float *blurred, float *room, int *ix_tab, int *fx_tab)
+{
+    float sx = p[2] / (float)tw, sy = p[3] / (float)th;
+    float tx = p[0] + 0.5f * sx - 0.5f, ty = p[1] + 0.5f * sy - 0.5f;
+    double inv_sx = 1.0 / (double)sx, inv_sy = 1.0 / (double)sy;
+    double inv_tx = -(double)tx * inv_sx, inv_ty = -(double)ty * inv_sy;
+    int bdelta_x = (int)lrint(inv_tx * 1024.0) + 16;
+    for (int x = 0; x < rw; x++) {
+        int vx = ((int)lrint(inv_sx * (double)x * 1024.0) + bdelta_x) >> 5;
+        ix_tab[x] = vx >> 5;
+        fx_tab[x] = vx & 31;
+    }
+    for (int y = 0; y < rh; y++) {
+        int vy = ((int)lrint((inv_sy * (double)y + inv_ty) * 1024.0) + 16) >> 5;
+        int iy = vy >> 5, fy = vy & 31;
+        float *dst = warped + (size_t)y * rw;
+        if (iy < -1 || iy >= th) {
+            memset(dst, 0, sizeof(float) * (size_t)rw);
+            continue;
+        }
+        int y0_ok = (iy >= 0), y1_ok = (iy + 1 < th);
+        const uint8_t *r0 = y0_ok ? tile + (size_t)iy * tw : NULL;
+        const uint8_t *r1 = y1_ok ? tile + (size_t)(iy + 1) * tw : NULL;
+        int fy0 = 32 - fy;
+        for (int x = 0; x < rw; x++) {
+            int ix = ix_tab[x];
+            if (ix < -1 || ix >= tw) {
+                dst[x] = 0.0f;
+                continue;
+            }
+            int fx = fx_tab[x], fx0 = 32 - fx;
+            if (y0_ok && y1_ok && ix >= 0 && ix + 1 < tw) {
+                int v = (r0[ix] * fx0 + r0[ix + 1] * fx) * fy0
+                      + (r1[ix] * fx0 + r1[ix + 1] * fx) * fy;
+                dst[x] = (float)((v + 512) >> 10);
+            } else {
+                int x0_ok = (ix >= 0), x1_ok = (ix + 1 < tw);
+                int p00 = (y0_ok && x0_ok) ? r0[ix] : 0;
+                int p01 = (y0_ok && x1_ok) ? r0[ix + 1] : 0;
+                int p10 = (y1_ok && x0_ok) ? r1[ix] : 0;
+                int p11 = (y1_ok && x1_ok) ? r1[ix + 1] : 0;
+                int v = (p00 * fx0 + p01 * fx) * fy0 + (p10 * fx0 + p11 * fx) * fy;
+                dst[x] = (float)((v + 512) >> 10);
+            }
+        }
+    }
+    blur_with_kernel(warped, blurred, rw, rh, k, reach, room);
+    return cosine_f32_norm(blurred, target, (size_t)rh * rw, target_norm);
+}
+
+/* Complete 12-axis coordinate descent of vector_type._fit in one C call. */
+void fit_box(const uint8_t *restrict tile, int th, int tw, const float *restrict target,
+             int rh, int rw, double sigma, double target_norm, float *params)
+{
+    size_t sz = (size_t)rh * rw;
+    float *buf = tls_buf(3 * sz + (size_t)rw + 140);
+    int *itab = malloc(sizeof(int) * (size_t)rw * 2);
+    if (!buf || !itab) { free(itab); return; }
+    float *warped = buf, *blurred = warped + sz, *room = blurred + sz;
+    int *ix_tab = itab, *fx_tab = itab + rw;
+    float k[64];
+    int reach;
+    gauss_kernel(sigma, k, &reach);
+    double cur = likeness_one(tile, th, tw, rh, rw, params, k, reach, target, target_norm,
+                              warped, blurred, room, ix_tab, fx_tab);
+    const float steps[3] = {1.0f, 0.5f, 0.25f};
+    const int axes[4] = {0, 2, 1, 3};
+    for (int si = 0; si < 3; si++) {
+        float step = steps[si];
+        for (int ai = 0; ai < 4; ai++) {
+            int axis = axes[ai];
+            float p_lo[4], p_hi[4];
+            memcpy(p_lo, params, sizeof p_lo);
+            memcpy(p_hi, params, sizeof p_hi);
+            p_lo[axis] -= step;
+            p_hi[axis] += step;
+            if (axis >= 2) {
+                p_lo[axis - 2] += 0.5f * step;
+                p_hi[axis - 2] -= 0.5f * step;
+            }
+            double s_lo = likeness_one(tile, th, tw, rh, rw, p_lo, k, reach, target, target_norm,
+                                       warped, blurred, room, ix_tab, fx_tab);
+            double s_hi = likeness_one(tile, th, tw, rh, rw, p_hi, k, reach, target, target_norm,
+                                       warped, blurred, room, ix_tab, fx_tab);
+            /* Match Python max([p_lo, params, p_hi], key=estimate): first max wins. */
+            if (s_lo >= cur && s_lo >= s_hi) {
+                memcpy(params, p_lo, sizeof p_lo);
+                cur = s_lo;
+            } else if (s_hi > cur) {
+                memcpy(params, p_hi, sizeof p_hi);
+                cur = s_hi;
+            }
+        }
+    }
+    free(itab);
+}
+
+/* Exact 4x4 INTER_AREA uint8 downsampling, matching cv2.resize(..., INTER_AREA). */
+void shrink4_u8(const uint8_t *restrict in, int in_stride, uint8_t *restrict out, int out_stride, int w, int h)
+{
+    for (int y = 0; y < h; y++) {
+        const uint8_t *r0 = in + (size_t)(4 * y) * in_stride;
+        const uint8_t *r1 = r0 + in_stride;
+        const uint8_t *r2 = r1 + in_stride;
+        const uint8_t *r3 = r2 + in_stride;
+        uint8_t *dst = out + (size_t)y * out_stride;
+        for (int x = 0; x < w; x++) {
+            int c = 4 * x;
+            int sum = (int)r0[c] + r0[c + 1] + r0[c + 2] + r0[c + 3]
+                    + (int)r1[c] + r1[c + 1] + r1[c + 2] + r1[c + 3]
+                    + (int)r2[c] + r2[c + 1] + r2[c + 2] + r2[c + 3]
+                    + (int)r3[c] + r3[c + 1] + r3[c + 2] + r3[c + 3];
+            dst[x] = (uint8_t)((sum + 7 + ((sum >> 4) & 1)) >> 4);
+        }
+    }
+}
+
+static uint8_t *tls_u8(size_t need)
+{
+    static __thread uint8_t *buf = NULL;
+    static __thread size_t cap = 0;
+    if (need > cap) {
+        free(buf);
+        buf = malloc(need);
+        cap = buf ? need : 0;
+    }
+    return buf;
+}
+
+typedef struct {
+    int sx0, sx1, sx2;
+    float a0, am, a2;
+} AreaSpan;
+
+static AreaSpan *tls_span(size_t need)
+{
+    static __thread AreaSpan *buf = NULL;
+    static __thread size_t cap = 0;
+    if (need > cap) {
+        free(buf);
+        buf = malloc(sizeof(AreaSpan) * need);
+        cap = buf ? need : 0;
+    }
+    return buf;
+}
+
+/* OpenCV computeResizeAreaTab + separable INTER_AREA uint8 downsampling (sw >= dw && sh >= dh). */
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+static int resize_area_u8(const uint8_t *restrict src, int sh, int sw,
+                          uint8_t *restrict dst, int dh, int dw)
+{
+    if (sw < dw || sh < dh || dw <= 0 || dh <= 0) return 0;
+    if (sw % dw == 0 && sh % dh == 0) {
+        int isx = sw / dw, isy = sh / dh;
+        float inv = 1.0f / (float)(isx * isy);
+        for (int dy = 0; dy < dh; dy++) {
+            uint8_t *restrict drow = dst + (size_t)dy * dw;
+            int sy0 = dy * isy;
+            for (int dx = 0; dx < dw; dx++) {
+                int sx0 = dx * isx, sum = 0;
+                for (int r = 0; r < isy; r++) {
+                    const uint8_t *restrict srow = src + (size_t)(sy0 + r) * sw + sx0;
+                    for (int c = 0; c < isx; c++) sum += srow[c];
+                }
+                long v = lrintf((float)sum * inv);
+                drow[dx] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+            }
+        }
+        return 1;
+    }
+    double scale_x = (double)sw / (double)dw;
+    double scale_y = (double)sh / (double)dh;
+    AreaSpan *spans = tls_span((size_t)dw + (size_t)dh);
+    float *buf = tls_buf((size_t)sh * dw + (size_t)dw);
+    if (!spans || !buf) return 0;
+    AreaSpan *xspan = spans, *yspan = spans + dw;
+
+    for (int dx = 0; dx < dw; dx++) {
+        double fsx1 = dx * scale_x, fsx2 = fsx1 + scale_x;
+        double cell = scale_x < (sw - fsx1) ? scale_x : (sw - fsx1);
+        int sx1 = (int)ceil(fsx1), sx2 = (int)floor(fsx2);
+        if (sx2 > sw - 1) sx2 = sw - 1;
+        if (sx1 > sx2) sx1 = sx2;
+        float a0 = (sx1 - fsx1 > 1e-3) ? (float)((sx1 - fsx1) / cell) : 0.0f;
+        float am = (float)(1.0 / cell);
+        float a2 = 0.0f;
+        if (fsx2 - sx2 > 1e-3) {
+            double rem = fsx2 - sx2;
+            if (rem > 1.0) rem = 1.0;
+            if (rem > cell) rem = cell;
+            a2 = (float)(rem / cell);
+        }
+        xspan[dx] = (AreaSpan){sx1 - 1, sx1, sx2, a0, am, a2};
+    }
+    for (int dy = 0; dy < dh; dy++) {
+        double fsy1 = dy * scale_y, fsy2 = fsy1 + scale_y;
+        double cell = scale_y < (sh - fsy1) ? scale_y : (sh - fsy1);
+        int sy1 = (int)ceil(fsy1), sy2 = (int)floor(fsy2);
+        if (sy2 > sh - 1) sy2 = sh - 1;
+        if (sy1 > sy2) sy1 = sy2;
+        float a0 = (sy1 - fsy1 > 1e-3) ? (float)((sy1 - fsy1) / cell) : 0.0f;
+        float am = (float)(1.0 / cell);
+        float a2 = 0.0f;
+        if (fsy2 - sy2 > 1e-3) {
+            double rem = fsy2 - sy2;
+            if (rem > 1.0) rem = 1.0;
+            if (rem > cell) rem = cell;
+            a2 = (float)(rem / cell);
+        }
+        yspan[dy] = (AreaSpan){sy1 - 1, sy1, sy2, a0, am, a2};
+    }
+
+    for (int sy = 0; sy < sh; sy++) {
+        const uint8_t *restrict srow = src + (size_t)sy * sw;
+        float *restrict brow = buf + (size_t)sy * dw;
+        for (int dx = 0; dx < dw; dx++) {
+            const AreaSpan sp = xspan[dx];
+            float acc = sp.a0 ? (float)srow[sp.sx0] * sp.a0 : 0.0f;
+            for (int sx = sp.sx1; sx < sp.sx2; sx++) {
+                acc += (float)srow[sx] * sp.am;
+            }
+            if (sp.a2) acc += (float)srow[sp.sx2] * sp.a2;
+            brow[dx] = acc;
+        }
+    }
+    float *restrict acc = buf + (size_t)sh * dw;
+    for (int dy = 0; dy < dh; dy++) {
+        const AreaSpan sp = yspan[dy];
+        if (sp.a0) {
+            const float *restrict brow = buf + (size_t)sp.sx0 * dw;
+            float a = sp.a0;
+            for (int dx = 0; dx < dw; dx++) acc[dx] = brow[dx] * a;
+        } else {
+            memset(acc, 0, sizeof(float) * (size_t)dw);
+        }
+        float am = sp.am;
+        for (int sy = sp.sx1; sy < sp.sx2; sy++) {
+            const float *restrict brow = buf + (size_t)sy * dw;
+            for (int dx = 0; dx < dw; dx++) acc[dx] += brow[dx] * am;
+        }
+        if (sp.a2) {
+            const float *restrict brow = buf + (size_t)sp.sx2 * dw;
+            float a = sp.a2;
+            for (int dx = 0; dx < dw; dx++) acc[dx] += brow[dx] * a;
+        }
+        uint8_t *restrict drow = dst + (size_t)dy * dw;
+        for (int dx = 0; dx < dw; dx++) {
+            long v = lrintf(acc[dx]);
+            drow[dx] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+        }
+    }
+    return 1;
+}
+
+/* Exposed for unit testing against cv2.resize(..., INTER_AREA). */
+int resize_area_u8_pub(const uint8_t *restrict src, int sh, int sw,
+                       uint8_t *restrict dst, int dh, int dw)
+{
+    return resize_area_u8(src, sh, sw, dst, dh, dw);
+}
+
+/* Exact OpenCV uint8 GaussianBlur((5,5), 0.7) -> float32 -> cosine_f32_norm. */
+static double blur5_07_cosine(const uint8_t *restrict stamp, int h, int w,
+                              const float *restrict ref, double ref_norm)
+{
+    static const int K[5] = {2, 53, 146, 53, 2};
+    /* Horizontal pass into int32 buffer (reusing tls_buf as int32). */
+    int *tmp = (int *)tls_buf((size_t)h * w + (size_t)w + 8);
+    if (!tmp) return 0.0;
+    int *row_pad = tmp + (size_t)h * w;
+    for (int y = 0; y < h; y++) {
+        const uint8_t *s = stamp + (size_t)y * w;
+        for (int x = -2; x < w + 2; x++) row_pad[x + 2] = (int)s[mirrored(x, w)];
+        const int *m = row_pad + 2;
+        int *d = tmp + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            d[x] = 2 * (m[x - 2] + m[x + 2]) + 53 * (m[x - 1] + m[x + 1]) + 146 * m[x];
+        }
+    }
+    double ab = 0.0, aa = 0.0;
+    for (int y = 0; y < h; y++) {
+        const int *r0 = tmp + (size_t)mirrored(y - 2, h) * w;
+        const int *r1 = tmp + (size_t)mirrored(y - 1, h) * w;
+        const int *r2 = tmp + (size_t)y * w;
+        const int *r3 = tmp + (size_t)mirrored(y + 1, h) * w;
+        const int *r4 = tmp + (size_t)mirrored(y + 2, h) * w;
+        const float *rf = ref + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            int v = (2 * (r0[x] + r4[x]) + 53 * (r1[x] + r3[x]) + 146 * r2[x] + 32768) >> 16;
+            if (v < 0) v = 0; else if (v > 255) v = 255;
+            double av = (double)v, bv = (double)rf[x];
+            ab += av * bv;
+            aa += av * av;
+        }
+    }
+    (void)K;
+    double denom = sqrt(aa * ref_norm);
+    return ab / (denom > 1.0 ? denom : 1.0);
+}
+
+/* Fused ASCII layout + aspect check + compose + INTER_AREA resize + blur + cosine.
+   fixed5=1: font_search.shortlist (uint8 GaussianBlur (5,5) 0.7).
+   fixed5=0: block_type.glance (float32 GaussianBlur sigma).
+   Returns: -1.0 if empty/aspect-skip, -2.0 if upsampling fallback needed, else score >= 0. */
+double shortlist_ascii(const uint64_t *ptrs, const int *ws, const int *hs,
+                       const int *xs, const int *ys,
+                       const int *gxs, const int *gys, const int *gws, const int *ghs,
+                       const double *advs, const uint8_t *text, int n,
+                       int bw, int bh, double lo, double hi,
+                       int dst_w, int dst_h, int fixed5, double sigma,
+                       const float *restrict ref, double ref_norm)
+{
+    double pen = 0.0;
+    int tx0 = 1 << 30, ty0 = 1 << 30, tx1 = -(1 << 30), ty1 = -(1 << 30);
+    int px_arr[256];
+    int count = 0;
+    if (n > 256) return -2.0;
+    for (int i = 0; i < n; i++) {
+        uint8_t c = text[i];
+        if (c >= 128) return -2.0;
+        if (c != ' ') {
+            int gw = gws[c], gh = ghs[c];
+            if (gw && gh) {
+                int px = (int)lrint(pen + (double)xs[c]);
+                int y = ys[c];
+                if (px + gxs[c] < tx0) tx0 = px + gxs[c];
+                if (y + gys[c] < ty0) ty0 = y + gys[c];
+                if (px + gxs[c] + gw > tx1) tx1 = px + gxs[c] + gw;
+                if (y + gys[c] + gh > ty1) ty1 = y + gys[c] + gh;
+                px_arr[i] = px;
+                count++;
+            } else {
+                px_arr[i] = 1 << 30;
+            }
+        } else {
+            px_arr[i] = 1 << 30;
+        }
+        pen += advs[c];
+    }
+    if (!count || tx1 <= tx0 || ty1 <= ty0) return -1.0;
+    int tw = tx1 - tx0, th = ty1 - ty0;
+    double ratio = (double)bw * (double)th / ((double)bh * (double)tw);
+    if (!(lo < ratio && ratio < hi)) return -1.0;
+    if (tw < dst_w || th < dst_h) return -2.0;
+
+    size_t tile_sz = (size_t)tw * th;
+    size_t stamp_sz = (size_t)dst_w * dst_h;
+    uint8_t *scratch = tls_u8(tile_sz + stamp_sz);
+    if (!scratch) return -2.0;
+    uint8_t *tile = scratch;
+    uint8_t *stamp = scratch + tile_sz;
+    memset(tile, 0, tile_sz);
+    for (int i = 0; i < n; i++) {
+        int px = px_arr[i];
+        if (px == (1 << 30)) continue;
+        uint8_t c = text[i];
+        const uint8_t *src = (const uint8_t *)(uintptr_t)ptrs[c];
+        int w = ws[c], h = hs[c];
+        int ox = px - tx0, oy = ys[c] - ty0;
+        int r0 = oy < 0 ? -oy : 0, r1 = oy + h > th ? th - oy : h;
+        int c0 = ox < 0 ? -ox : 0, c1 = ox + w > tw ? tw - ox : w;
+        for (int r = r0; r < r1; r++) {
+            const uint8_t *restrict sr = src + (size_t)r * w + c0;
+            uint8_t *restrict dr = tile + (size_t)(oy + r) * tw + (ox + c0);
+            int len = c1 - c0;
+            for (int j = 0; j < len; j++) {
+                dr[j] = sr[j] > dr[j] ? sr[j] : dr[j];
+            }
+        }
+    }
+    if (!resize_area_u8(tile, th, tw, stamp, dst_h, dst_w)) return -2.0;
+    if (fixed5) {
+        return blur5_07_cosine(stamp, dst_h, dst_w, ref, ref_norm);
+    }
+    return blur_cosine_u8(stamp, dst_h, dst_w, sigma, ref, ref_norm);
+}
+
+/* Fused resize(tile -> (w,h)) + place at (x,y) on (rh,rw) + GaussianBlur(sigma) + cosine(target).
+   Only blurs and dots the active window [y-reach..y+h+reach, x-reach..x+w+reach].
+   Returns -2.0 if upsampling fallback needed. */
+double score_tile_box(const uint8_t *restrict tile, int th, int tw,
+                      int x, int y, int w, int h, int rh, int rw,
+                      double sigma, const float *restrict target, double target_norm)
+{
+    if (tw < w || th < h || w <= 0 || h <= 0) return -2.0;
+    uint8_t *stamp = tls_u8((size_t)w * h);
+    if (!stamp || !resize_area_u8(tile, th, tw, stamp, h, w)) return -2.0;
+    float k[64];
+    int reach;
+    gauss_kernel(sigma, k, &reach);
+    int rx0 = x - reach; if (rx0 < 0) rx0 = 0;
+    int ry0 = y - reach; if (ry0 < 0) ry0 = 0;
+    int rx1 = x + w + reach; if (rx1 > rw) rx1 = rw;
+    int ry1 = y + h + reach; if (ry1 > rh) ry1 = rh;
+    int aw = rx1 - rx0, ah = ry1 - ry0;
+    /* Horizontal blur is only non-zero for rows in [y .. y+h). */
+    float *buf = tls_buf((size_t)h * aw + (size_t)aw + (size_t)rw + 140);
+    if (!buf) return -2.0;
+    float *hblur = buf;
+    float *line = hblur + (size_t)h * aw;
+    for (int r = 0; r < h; r++) {
+        const uint8_t *srow = stamp + (size_t)r * w;
+        /* Fill mirrored horizontal strip covering [rx0 - reach .. rx1 + reach). */
+        int lx0 = rx0 - reach, lx1 = rx1 + reach;
+        for (int gx = lx0; gx < lx1; gx++) {
+            int mx = mirrored(gx, rw);
+            line[gx - lx0] = (mx >= x && mx < x + w) ? (float)srow[mx - x] : 0.0f;
+        }
+        const float *mid = line + reach;
+        float *to = hblur + (size_t)r * aw;
+        float k0 = k[0];
+        for (int j = 0; j < aw; j++) to[j] = mid[j] * k0;
+        for (int i = 1; i <= reach; i++) {
+            const float *a = mid - i, *b = mid + i;
+            float f = k[i];
+            for (int j = 0; j < aw; j++) to[j] += (a[j] + b[j]) * f;
+        }
+    }
+    double ab = 0.0, aa = 0.0;
+    float *out_row = line;
+    for (int gy = ry0; gy < ry1; gy++) {
+        int cy = gy - y;
+        if (cy >= 0 && cy < h) {
+            const float *mid = hblur + (size_t)cy * aw;
+            float k0 = k[0];
+            for (int j = 0; j < aw; j++) out_row[j] = mid[j] * k0;
+        } else {
+            memset(out_row, 0, sizeof(float) * (size_t)aw);
+        }
+        for (int i = 1; i <= reach; i++) {
+            int m1 = mirrored(gy - i, rh) - y;
+            int m2 = mirrored(gy + i, rh) - y;
+            float f = k[i];
+            if (m1 >= 0 && m1 < h && m2 >= 0 && m2 < h) {
+                const float *a = hblur + (size_t)m1 * aw;
+                const float *b = hblur + (size_t)m2 * aw;
+                for (int j = 0; j < aw; j++) out_row[j] += (a[j] + b[j]) * f;
+            } else if (m1 >= 0 && m1 < h) {
+                const float *a = hblur + (size_t)m1 * aw;
+                for (int j = 0; j < aw; j++) out_row[j] += a[j] * f;
+            } else if (m2 >= 0 && m2 < h) {
+                const float *b = hblur + (size_t)m2 * aw;
+                for (int j = 0; j < aw; j++) out_row[j] += b[j] * f;
+            }
+        }
+        const float *trow = target + (size_t)gy * rw + rx0;
+        for (int j = 0; j < aw; j++) {
+            double av = out_row[j], bv = trow[j];
+            ab += av * bv;
+            aa += av * av;
+        }
+    }
+    double denom = sqrt(aa * target_norm);
+    return ab / (denom > 1.0 ? denom : 1.0);
+}

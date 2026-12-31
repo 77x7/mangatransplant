@@ -69,6 +69,26 @@ def library():
     lib.interp_256.restype = None
     lib.label_max_u8.argtypes = [p, p, z, p]
     lib.label_max_u8.restype = None
+    lib.compose_tile.argtypes = [p, p, p, p, p, i, i, i, i, p]
+    lib.compose_tile.restype = None
+    lib.cosine_f32.argtypes = [p, p, z]
+    lib.cosine_f32.restype = d
+    lib.cosine_f32_norm.argtypes = [p, p, z, d]
+    lib.cosine_f32_norm.restype = d
+    lib.blur_cosine_u8.argtypes = [p, i, i, d, p, d]
+    lib.blur_cosine_u8.restype = d
+    lib.scan_score_u8.argtypes = [p, i, i, p, i, p, d, p]
+    lib.scan_score_u8.restype = d
+    lib.fit_box.argtypes = [p, i, i, p, i, i, d, d, p]
+    lib.fit_box.restype = None
+    lib.shrink4_u8.argtypes = [p, i, p, i, i, i]
+    lib.shrink4_u8.restype = None
+    lib.resize_area_u8_pub.argtypes = [p, i, i, p, i, i]
+    lib.resize_area_u8_pub.restype = i
+    lib.shortlist_ascii.argtypes = [p] * 10 + [ctypes.c_char_p, i, i, i, d, d, i, i, i, d, p, d]
+    lib.shortlist_ascii.restype = d
+    lib.score_tile_box.argtypes = [p, i, i, i, i, i, i, i, i, d, p, d]
+    lib.score_tile_box.restype = d
     return lib
 
 
@@ -290,3 +310,142 @@ def label_max_u8(labels, image, n):
     labels_c, image_c = plain(labels, "i4"), plain(image, "u1")
     lib.label_max_u8(labels_c.ctypes.data, image_c.ctypes.data, labels_c.size, peak.ctypes.data)
     return peak
+
+
+_CT_CAP = 64
+_CT_PTRS = (ctypes.c_uint64 * _CT_CAP)()
+_CT_WS = (ctypes.c_int32 * _CT_CAP)()
+_CT_HS = (ctypes.c_int32 * _CT_CAP)()
+_CT_XS = (ctypes.c_int32 * _CT_CAP)()
+_CT_YS = (ctypes.c_int32 * _CT_CAP)()
+
+
+def compose_tile(chunks, tile_w, tile_h, mode=0):
+    """Composite (array, x, y) uint8 glyphs into a tight (tile_h, tile_w) array."""
+    global _CT_CAP, _CT_PTRS, _CT_WS, _CT_HS, _CT_XS, _CT_YS
+    out = np.empty((tile_h, tile_w), "u1")
+    lib = library()
+    n = len(chunks)
+    if not lib or not n:
+        out.fill(0)
+        for a, x, y in chunks:
+            ah, aw = a.shape
+            r0, r1 = max(0, -y), min(ah, tile_h - y)
+            c0, c1 = max(0, -x), min(aw, tile_w - x)
+            if r1 <= r0 or c1 <= c0:
+                continue
+            src = a[r0:r1, c0:c1]
+            dst = out[y + r0 : y + r1, x + c0 : x + c1]
+            if mode == 0:
+                np.maximum(dst, src, out=dst)
+            else:
+                d, aa = dst.astype(np.int32), src.astype(np.int32)
+                t = d * aa + 128
+                dst[:] = (d + aa - ((t + (t >> 8)) >> 8)).astype(np.uint8)
+        return out
+    if n > _CT_CAP:
+        _CT_CAP = max(n, _CT_CAP * 2)
+        _CT_PTRS = (ctypes.c_uint64 * _CT_CAP)()
+        _CT_WS = (ctypes.c_int32 * _CT_CAP)()
+        _CT_HS = (ctypes.c_int32 * _CT_CAP)()
+        _CT_XS = (ctypes.c_int32 * _CT_CAP)()
+        _CT_YS = (ctypes.c_int32 * _CT_CAP)()
+    keep = None
+    for idx, (a, x, y) in enumerate(chunks):
+        if a.dtype != np.uint8 or not a.flags.c_contiguous:
+            a = np.ascontiguousarray(a, dtype="u1")
+            if keep is None:
+                keep = [a]
+            else:
+                keep.append(a)
+        _CT_PTRS[idx] = a.__array_interface__["data"][0]
+        _CT_HS[idx], _CT_WS[idx] = a.shape
+        _CT_XS[idx] = x
+        _CT_YS[idx] = y
+    lib.compose_tile(_CT_PTRS, _CT_WS, _CT_HS, _CT_XS, _CT_YS,
+                     n, int(tile_w), int(tile_h), int(mode), out.__array_interface__["data"][0])
+    return out
+
+
+def shortlist_ascii(table_ptrs, text_bytes, bw, bh, lo, hi, dst_w, dst_h, fixed5, sigma, ref, ref_norm):
+    """Fused ASCII layout + aspect check + resize + blur + cosine in C."""
+    lib = library()
+    if not lib:
+        return -2.0
+    rc = plain(ref, "f4")
+    return lib.shortlist_ascii(*table_ptrs, text_bytes, len(text_bytes),
+                               int(bw), int(bh), float(lo), float(hi),
+                               int(dst_w), int(dst_h), int(fixed5), float(sigma),
+                               rc.__array_interface__["data"][0], float(ref_norm))
+
+
+def score_tile_box(tile, x, y, w, h, sigma, target, target_norm):
+    """Fused INTER_AREA resize + placement + GaussianBlur + cosine in C."""
+    lib = library()
+    if not lib:
+        return -2.0
+    tc = tile if (tile.dtype == np.uint8 and tile.flags.c_contiguous) else np.ascontiguousarray(tile, dtype="u1")
+    trg = target if (target.dtype == np.float32 and target.flags.c_contiguous) else np.ascontiguousarray(target, dtype="f4")
+    return lib.score_tile_box(tc.__array_interface__["data"][0], tc.shape[0], tc.shape[1],
+                              int(x), int(y), int(w), int(h), trg.shape[0], trg.shape[1],
+                              float(sigma), trg.__array_interface__["data"][0], float(target_norm))
+
+
+def cosine_f32(a, b, bb=None):
+    """Cosine similarity of two float32 arrays of equal size."""
+    lib = library()
+    if not lib:
+        denom = max(1.0, float(np.sqrt(np.sum(a * a) * (np.sum(b * b) if bb is None else bb))))
+        return float(np.sum(a * b) / denom)
+    ac, bc = plain(a, "f4"), plain(b, "f4")
+    if bb is None:
+        return lib.cosine_f32(ac.ctypes.data, bc.ctypes.data, ac.size)
+    return lib.cosine_f32_norm(ac.ctypes.data, bc.ctypes.data, ac.size, float(bb))
+
+
+def blur_cosine_u8(mask, sigma, target, target_norm):
+    """cosine(GaussianBlur(mask.astype(f32), (0, 0), sigma), target)."""
+    lib = library()
+    if not lib:
+        return cosine_f32(cv2.GaussianBlur(mask.astype("f4"), (0, 0), sigma), target, target_norm)
+    mc, tc = plain(mask, "u1"), plain(target, "f4")
+    return lib.blur_cosine_u8(mc.ctypes.data, mc.shape[0], mc.shape[1], float(sigma),
+                              tc.ctypes.data, float(target_norm))
+
+
+def scan_score_u8(mask, sigmas, target, target_norm):
+    """max((blur_cosine_u8(mask, s, target, target_norm), s) for s in sigmas)."""
+    lib = library()
+    if not lib:
+        pixels = mask.astype("f4")
+        return max((cosine_f32(cv2.GaussianBlur(pixels, (0, 0), s), target, target_norm), s) for s in sigmas)
+    mc, tc = plain(mask, "u1"), plain(target, "f4")
+    sa = np.ascontiguousarray(sigmas, dtype="f8")
+    best_s = ctypes.c_double()
+    score = lib.scan_score_u8(mc.ctypes.data, mc.shape[0], mc.shape[1], sa.ctypes.data, len(sa),
+                              tc.ctypes.data, float(target_norm), ctypes.byref(best_s))
+    return score, best_s.value
+
+
+def fit_box(tile, target, sigma, target_norm, params):
+    """Run vector_type._fit box coordinate descent in C, returning updated float32 params."""
+    lib = library()
+    if not lib:
+        return None
+    tc, trg = plain(tile, "u1"), plain(target, "f4")
+    p = np.array(params, dtype="f4", copy=True)
+    lib.fit_box(tc.ctypes.data, tc.shape[0], tc.shape[1], trg.ctypes.data, trg.shape[0], trg.shape[1],
+                float(sigma), float(target_norm), p.ctypes.data)
+    return p
+
+
+def shrink4_u8(canvas, out):
+    """Exact 4x4 INTER_AREA uint8 downsampling into out."""
+    lib = library()
+    h, w = out.shape
+    if not lib:
+        out[:] = cv2.resize(canvas, (w, h), interpolation=cv2.INTER_AREA)
+        return
+    cc = plain(canvas, "u1")
+    assert out.flags.c_contiguous or out.strides[1] == 1
+    lib.shrink4_u8(cc.ctypes.data, cc.strides[0], out.ctypes.data, out.strides[0], w, h)

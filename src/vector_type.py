@@ -1,6 +1,7 @@
 """Fit an existing English line to supplied font outlines. Never infer new dialogue."""
 
 import copy
+from collections import OrderedDict
 import functools
 import hashlib
 import json
@@ -16,6 +17,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image, ImageFont, __version__ as PILLOW
+
+import native
 
 FACES = ("Roman", "Italic", "Bold Italic")
 SIZE = 96
@@ -298,8 +301,124 @@ class Fonts:
 
     def keep(self, words):
         """Remember every letter which was drawn, and so many of the words. Words would push the letters out."""
-        letter, word = lru_cache(maxsize=None)(self._glyph), lru_cache(maxsize=words)(self._glyph)
-        self.glyph = lambda face, text: letter(face, text) if len(text) == 1 else word(face, text)
+        self._letter_cache = {}
+        self._word_cache = OrderedDict()
+        self._word_limit = words
+        self._bbox_cache = {}
+        self._length_cache = {}
+        self._ascii_tabs = {}
+
+    def clear_caches(self):
+        self._letter_cache.clear()
+        self._word_cache.clear()
+        self._bbox_cache.clear()
+        self._length_cache.clear()
+        self._ascii_tabs.clear()
+
+    def _ensure_ascii_table(self, face, text):
+        """Populate and return C-side pointers for all ASCII characters in text."""
+        entry = self._ascii_tabs.get(face)
+        if entry is None:
+            ptrs = np.zeros(128, "u8")
+            ws = np.zeros(128, "i4")
+            hs = np.zeros(128, "i4")
+            xs = np.zeros(128, "i4")
+            ys = np.zeros(128, "i4")
+            gxs = np.zeros(128, "i4")
+            gys = np.zeros(128, "i4")
+            gws = np.zeros(128, "i4")
+            ghs = np.zeros(128, "i4")
+            advs = np.zeros(128, "f8")
+            loaded = bytearray(128)
+            raw_ptrs = (
+                ptrs.ctypes.data, ws.ctypes.data, hs.ctypes.data,
+                xs.ctypes.data, ys.ctypes.data,
+                gxs.ctypes.data, gys.ctypes.data, gws.ctypes.data, ghs.ctypes.data,
+                advs.ctypes.data,
+            )
+            entry = (ptrs, ws, hs, xs, ys, gxs, gys, gws, ghs, advs, loaded, raw_ptrs)
+            self._ascii_tabs[face] = entry
+        ptrs, ws, hs, xs, ys, gxs, gys, gws, ghs, advs, loaded, raw_ptrs = entry
+        for ch in text:
+            code = ord(ch)
+            if not loaded[code]:
+                a, x, y, adv = self.glyph(face, ch)
+                if a.size:
+                    if not a.flags.c_contiguous or a.dtype != np.uint8:
+                        a = np.ascontiguousarray(a, dtype="u1")
+                        self._letter_cache[(face, ch)] = (a, x, y, adv)
+                    gx, gy, gw, gh = self._glyph_bbox(face, ch, a)
+                    ptrs[code] = a.__array_interface__["data"][0]
+                    hs[code], ws[code] = a.shape
+                    gxs[code], gys[code], gws[code], ghs[code] = gx, gy, gw, gh
+                xs[code], ys[code], advs[code] = x, y, adv
+                loaded[code] = 1
+        return raw_ptrs
+
+    def score_layout(self, face, text, bw, bh, lo, hi, dst_w, dst_h, ref, ref_norm, *, fixed5=1, sigma=0.7):
+        """Fused layout + aspect check + INTER_AREA resize + blur + cosine; None if skipped."""
+        if not set(text) <= self.chars[face]:
+            return None
+        if text.isascii() and len(text) <= 256 and native.library():
+            raw_ptrs = self._ensure_ascii_table(face, text)
+            score = native.shortlist_ascii(raw_ptrs, text.encode("ascii"), bw, bh, lo, hi,
+                                           dst_w, dst_h, fixed5, sigma, ref, ref_norm)
+            if score >= 0.0:
+                return score
+            if score == -1.0:
+                return None
+        tile = self.layout_tile(face, text, aspect=(bw, bh, lo, hi))
+        if tile is None or not tile.size:
+            return None
+        stamp = cv2.resize(tile, (dst_w, dst_h), interpolation=cv2.INTER_AREA)
+        if fixed5:
+            return native.cosine_f32(cv2.GaussianBlur(stamp, (5, 5), .7).astype("f"), ref, ref_norm)
+        return native.blur_cosine_u8(stamp, sigma, ref, ref_norm)
+
+    def glyph(self, face, text):
+        key = (face, text)
+        if len(text) == 1:
+            val = self._letter_cache.get(key)
+            if val is None:
+                val = self._glyph(face, text)
+                self._letter_cache[key] = val
+            return val
+        cache = self._word_cache
+        val = cache.get(key)
+        if val is not None:
+            cache.move_to_end(key)
+            return val
+        val = self._glyph(face, text)
+        cache[key] = val
+        if len(cache) > self._word_limit:
+            cache.popitem(last=False)
+        return val
+
+    def _glyph_bbox(self, face, ch, a):
+        if len(ch) == 1:
+            key = (face, ch)
+            box = self._bbox_cache.get(key)
+            if box is None:
+                box = cv2.boundingRect(a) if a.size else (0, 0, 0, 0)
+                self._bbox_cache[key] = box
+            return box
+        return cv2.boundingRect(a) if a.size else (0, 0, 0, 0)
+
+    def getlength(self, face, text):
+        if not text:
+            return 0.0
+        if len(text) == 1:
+            return self.glyph(face, text)[3]
+        if self.plain[face] and text.isascii():
+            return sum(round(self.glyph(face, ch)[3] * 64) for ch in text) / 64.0
+        key = (face, text)
+        val = self._length_cache.get(key)
+        if val is None:
+            val = self.faces[face].getlength(text)
+            if len(self._length_cache) >= 8192:
+                self._length_cache.clear()
+            self._length_cache[key] = val
+        return val
 
     def _glyph(self, face, ch):
         f = self.faces[face]
@@ -312,7 +431,32 @@ class Fonts:
             f.getlength(ch),
         )
 
-    def shaped(self, face, text, space=1.0):
+    def _plain_word(self, face, text):
+        """Exact Pillow getmask2 output (trimmed to ink, plus its origin and advance) for a plain ASCII run."""
+        p64 = 0
+        chunks = []
+        tx0 = ty0 = 1 << 30
+        tx1 = ty1 = -(1 << 30)
+        for ch in text:
+            a, x, y, adv = self.glyph(face, ch)
+            a64 = round(adv * 64)
+            if a.size:
+                px = ((p64 + 32) >> 6) + x
+                gx, gy, gw, gh = self._glyph_bbox(face, ch, a)
+                if gw and gh:
+                    if px + gx < tx0: tx0 = px + gx
+                    if y + gy < ty0: ty0 = y + gy
+                    if px + gx + gw > tx1: tx1 = px + gx + gw
+                    if y + gy + gh > ty1: ty1 = y + gy + gh
+                    chunks.append((a, px, y))
+            p64 += a64
+        if not chunks:
+            return None, 0, 0, p64 / 64.0
+        tw, th = tx1 - tx0, ty1 - ty0
+        tile = native.compose_tile([(a, px - tx0, py - ty0) for a, px, py in chunks], tw, th, mode=1)
+        return tile, tx0, ty0, p64 / 64.0
+
+    def shaped(self, face, text, space=1.0, *, aspect=None):
         """Shape complete runs with HarfBuzz. Never split a shaped word into letters."""
         if not text.strip() or not set(text) <= self.chars[face]:
             return None
@@ -322,47 +466,118 @@ class Fonts:
                 "OpenType lettering requires Pillow with libraqm support"
             )
         if space == 1.0:
+            if self.plain[face] and text.isascii():
+                if aspect is not None:
+                    p64 = 0
+                    tx0 = ty0 = 1 << 30
+                    tx1 = ty1 = -(1 << 30)
+                    has_ink = False
+                    for ch in text:
+                        a, x, y, adv = self.glyph(face, ch)
+                        a64 = round(adv * 64)
+                        if a.size:
+                            gx, gy, gw, gh = self._glyph_bbox(face, ch, a)
+                            if gw and gh:
+                                has_ink = True
+                                px = ((p64 + 32) >> 6) + x
+                                if px + gx < tx0: tx0 = px + gx
+                                if y + gy < ty0: ty0 = y + gy
+                                if px + gx + gw > tx1: tx1 = px + gx + gw
+                                if y + gy + gh > ty1: ty1 = y + gy + gh
+                        p64 += a64
+                    if not has_ink:
+                        return None
+                    bw, bh, lo, hi = aspect
+                    if not lo < bw * (ty1 - ty0) / (bh * (tx1 - tx0)) < hi:
+                        return None
+                tile, _, _, _ = self._plain_word(face, text)
+                if tile is None:
+                    return None
+                return tile, [(tile, 0, 0)]
             mask = self.glyph(face, text)[0]
             x, y, w, h = cv2.boundingRect(mask)
             if not w or not h:
                 return None
+            if aspect is not None:
+                bw, bh, lo, hi = aspect
+                if not lo < bw * h / (bh * w) < hi:
+                    return None
             tile = mask[y : y + h, x : x + w]
             return tile, [(tile, 0, 0)]
         # Only adjust word spaces, keeping kerning and substitutions inside each run.
-        return self._layout_runs(face, re.findall(r"[^ ]+| ", text), 0.0, space)
+        return self._layout_runs(face, re.findall(r"[^ ]+| ", text), 0.0, space, aspect=aspect)
 
-    def layout(self, face, text, tracking=0.0, space=1.0):
+    def layout(self, face, text, tracking=0.0, space=1.0, *, aspect=None):
         if not set(text) <= self.chars[face]:
             return None
-        return self._layout_runs(face, text, tracking, space)
+        return self._layout_runs(face, text, tracking, space, aspect=aspect)
 
-    def _layout_runs(self, face, text, tracking, space, *, apostrophe_gap=0, dots_gap=0):
+    def layout_tile(self, face, text, *, aspect=None):
+        """Tight raster tile only (no chunk list), skipping compositing if aspect ratio fails."""
+        if not set(text) <= self.chars[face]:
+            return None
         pen = 0.0
         chunks = []
+        tx0 = ty0 = 1 << 30
+        tx1 = ty1 = -(1 << 30)
         for ch in text:
             a, x, y, advance = self.glyph(face, ch)
+            if ch != " ":
+                gx, gy, gw, gh = self._glyph_bbox(face, ch, a)
+                if gw and gh:
+                    px = round(pen + x)
+                    if px + gx < tx0: tx0 = px + gx
+                    if y + gy < ty0: ty0 = y + gy
+                    if px + gx + gw > tx1: tx1 = px + gx + gw
+                    if y + gy + gh > ty1: ty1 = y + gy + gh
+                    chunks.append((a, px, y))
+            pen += advance
+        if not chunks:
+            return None
+        tw, th = tx1 - tx0, ty1 - ty0
+        if aspect is not None:
+            bw, bh, lo, hi = aspect
+            if not lo < bw * th / (bh * tw) < hi:
+                return None
+        return native.compose_tile([(a, px - tx0, py - ty0) for a, px, py in chunks], tw, th, mode=0)
+
+    def _layout_runs(self, face, text, tracking, space, *, apostrophe_gap=0, dots_gap=0, aspect=None):
+        pen = 0.0
+        chunks = []
+        tx0 = ty0 = 1 << 30
+        tx1 = ty1 = -(1 << 30)
+        for ch in text:
+            a, x, y, advance = self.glyph(face, ch)
+            gx, gy, gw, gh = self._glyph_bbox(face, ch, a) if ch != " " else (0, 0, 0, 0)
             if ch == "'":
                 pen += apostrophe_gap
                 advance += apostrophe_gap
             if ch == ".":
                 pen += dots_gap * advance
             if ch != " ":
-                chunks.append((a, round(pen + x), y))
+                px = round(pen + x)
+                chunks.append((a, px, y))
+                if gw and gh:
+                    if px + gx < tx0: tx0 = px + gx
+                    if y + gy < ty0: ty0 = y + gy
+                    if px + gx + gw > tx1: tx1 = px + gx + gw
+                    if y + gy + gh > ty1: ty1 = y + gy + gh
             pen += (advance * space if ch == " " else advance) + tracking
         if not chunks:
             return None
-        x0 = min(x for a, x, y in chunks)
-        y0 = min(y for a, x, y in chunks)
-        x1 = max(x + a.shape[1] for a, x, y in chunks)
-        y1 = max(y + a.shape[0] for a, x, y in chunks)
-        tile = np.zeros((y1 - y0, x1 - x0), np.uint8)
-        for a, x, y in chunks:
-            dst = tile[y - y0 : y - y0 + len(a), x - x0 : x - x0 + a.shape[1]]
-            np.maximum(dst, a, out=dst)
-        x, y, w, h = cv2.boundingRect(tile)
-        return tile[y : y + h, x : x + w], [
-            (a, i - x0 - x, j - y0 - y) for a, i, j in chunks
-        ]
+        if tx1 <= tx0 or ty1 <= ty0:
+            if aspect is not None:
+                return None
+            x0 = min(x for a, x, y in chunks)
+            y0 = min(y for a, x, y in chunks)
+            return np.zeros((0, 0), np.uint8), [(a, i - x0, j - y0) for a, i, j in chunks]
+        tw, th = tx1 - tx0, ty1 - ty0
+        if aspect is not None:
+            bw, bh, lo, hi = aspect
+            if not lo < bw * th / (bh * tw) < hi:
+                return None
+        tile = native.compose_tile([(a, px - tx0, py - ty0) for a, px, py in chunks if a.size], tw, th, mode=0)
+        return tile, [(a, i - tx0, j - ty0) for a, i, j in chunks]
 
 
 def style_net():
@@ -396,7 +611,7 @@ def strip(a):
 
 
 def cosine(a, b):
-    return float(np.sum(a * b) / max(1.0, np.sqrt(np.sum(a * a) * np.sum(b * b))))
+    return native.cosine_f32(a, b)
 
 
 def render(layout, shape, box, offsets=None):
@@ -405,8 +620,9 @@ def render(layout, shape, box, offsets=None):
     x, y, w, h = box
     sx, sy = w / tile.shape[1], h / len(tile)
     scale = 4
-    canvas = np.zeros((shape[0] * scale, shape[1] * scale), np.uint8)
-    masks = []
+    ch, cw = shape[0] * scale, shape[1] * scale
+    placed = []
+    min_i, min_j, max_i, max_j = cw, ch, 0, 0
     for idx, (a, left, top) in enumerate(glyphs):
         dx, dy = offsets[idx] if offsets is not None else (0, 0)
         i, j = round((x + left * sx + dx) * scale), round((y + top * sy + dy) * scale)
@@ -414,23 +630,45 @@ def render(layout, shape, box, offsets=None):
             max(1, round(a.shape[1] * sx * scale)),
             max(1, round(len(a) * sy * scale)),
         )
-        if i < 0 or j < 0 or j + ih > len(canvas) or i + iw > canvas.shape[1]:
+        if i < 0 or j < 0 or j + ih > ch or i + iw > cw:
             return None, None
+        placed.append((a, i, j, iw, ih))
+        if i < min_i: min_i = i
+        if j < min_j: min_j = j
+        if i + iw > max_i: max_i = i + iw
+        if j + ih > max_j: max_j = j + ih
+    out = np.zeros(shape, np.uint8)
+    if not placed:
+        return out, []
+    # Only rasterize and shrink the 4x block covering the drawn glyphs.
+    x0, y0 = (min_i // scale) * scale, (min_j // scale) * scale
+    x1, y1 = ((max_i + scale - 1) // scale) * scale, ((max_j + scale - 1) // scale) * scale
+    canvas = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    for a, i, j, iw, ih in placed:
         patch = cv2.resize(a, (iw, ih), interpolation=cv2.INTER_AREA)
-        target = canvas[j : j + ih, i : i + iw]
+        target = canvas[j - y0 : j - y0 + ih, i - x0 : i - x0 + iw]
         np.maximum(patch, target, out=target)
-        masks.append(
-            (
-                i // scale,
-                j // scale,
-                cv2.resize(
-                    patch,
-                    (max(1, round(iw / scale)), max(1, round(ih / scale))),
-                    interpolation=cv2.INTER_AREA,
-                ),
-            )
-        )
-    return cv2.resize(canvas, shape[::-1], interpolation=cv2.INTER_AREA), masks
+    native.shrink4_u8(canvas, out[y0 // scale : y1 // scale, x0 // scale : x1 // scale])
+    return out, []
+
+
+_align_ref_cache = OrderedDict()
+
+
+def _ref_prep(ref):
+    key = (ref.shape, ref.tobytes())
+    hit = _align_ref_cache.get(key)
+    if hit is not None:
+        _align_ref_cache.move_to_end(key)
+        return hit
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((ref > 127).astype("uint8"))
+    order = np.argsort(stats[1:, 0]) + 1 if n > 1 else np.empty(0, int)
+    large = cv2.resize(ref.astype("f"), None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    hit = (n, labels, stats, order, large)
+    _align_ref_cache[key] = hit
+    if len(_align_ref_cache) > 8:
+        _align_ref_cache.popitem(last=False)
+    return hit
 
 
 def align_clusters(layout, text, params, ref, sigma):
@@ -446,14 +684,15 @@ def align_clusters(layout, text, params, ref, sigma):
             return None
         return labels, stats, np.argsort(stats[1:, 0]) + 1
 
-    src, dst = components(tile > 0), components(ref > 127)
+    src = components(tile > 0)
     if not src:
         return None
+    rn, rlabels, rstats, rorder, large = _ref_prep(ref)
+    dst = (rlabels, rstats, rorder) if rn == len(chars) + 1 else None
     x, y, w, h = params
     sx, sy = w / tile.shape[1], h / len(tile)
     chunks = []
     shifts = []
-    large = cv2.resize(ref.astype("f"), None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
     for pos, a in enumerate(src[2]):
         u, v, c, r, _ = map(int, src[1][a])
         dx = dy = 0.0
@@ -725,22 +964,25 @@ class Typesetter:
         x, y, w, h = box
         sigma = max(0.5, min(1.8, h * blur))
         target = ref.astype("f")
+        target_norm = float(np.sum(target * target))
         best = None
         # Predict the likely face first. Still compare other outlines if
         # the predicted one cannot explain the original printed pixels.
         faces = dict.fromkeys([style, *range(len(self.fonts.faces))])
 
-        def lay(face, text, space, tracking, dots):
+        def lay(face, text, space, tracking, dots, aspect=None):
             if dots:
                 return self.fonts._layout_runs(face, re.findall(r"\.|[^ .]+| ", text), 0.0, space,
-                                               dots_gap=dots)
-            return (self.fonts.layout(face, text, tracking, space) if tracking
-                    else self.fonts.shaped(face, text, space))
+                                               dots_gap=dots, aspect=aspect)
+            return (self.fonts.layout(face, text, tracking, space, aspect=aspect) if tracking
+                    else self.fonts.shaped(face, text, space, aspect=aspect))
 
         candidates = [(f, False) for f in (faces if only_face is None else [only_face])]
         # Letterers space an ellipsis by hand. Try that once nothing else fits.
         if self.search and re.search(r"[A-Za-z]\.\.\.$", text):
             candidates += [(f, True) for f, _ in candidates]
+        tmp = np.zeros_like(ref)
+        aspect = (w, h, 0.67, 1.39)
         for face, wide_dots in candidates:
             if wide_dots and best and best[0] >= 0.75:
                 break
@@ -771,19 +1013,15 @@ class Typesetter:
                                for dots in (0.3, 0.6, 0.9)]
                 for space, tracking, *more in options:
                     dots = more[0] if more else 0
-                    layout = lay(face, typed, space, tracking, dots)
+                    layout = lay(face, typed, space, tracking, dots, aspect=aspect)
                     if layout is None:
                         continue
                     tile = layout[0]
-                    ratio = w * len(tile) / (h * tile.shape[1])
-                    if not 0.67 < ratio < 1.39:
-                        continue
-                    stamp = cv2.resize(tile, (w, h), interpolation=cv2.INTER_AREA)
-                    tmp = np.zeros_like(ref)
-                    tmp[y : y + h, x : x + w] = stamp
-                    score = cosine(
-                        cv2.GaussianBlur(tmp.astype("f"), (0, 0), sigma), target
-                    )
+                    score = native.score_tile_box(tile, x, y, w, h, sigma, target, target_norm)
+                    if score < -1.5:
+                        stamp = cv2.resize(tile, (w, h), interpolation=cv2.INTER_AREA)
+                        tmp[y : y + h, x : x + w] = stamp
+                        score = native.blur_cosine_u8(tmp, sigma, target, target_norm)
                     if not best or score > best[0]:
                         best = (score, face, space, tracking, layout, typed, dots)
             if not self.search and best and best[0] > 0.963:
@@ -792,34 +1030,36 @@ class Typesetter:
             return None
         score, face, space, tracking, layout, variants, dots = best
         # Fit the line geometry against the blurred English reference.
-        params = np.array(box, dtype="f")
+        params = native.fit_box(layout[0], target, sigma, target_norm, box)
+        if params is None:
+            params = np.array(box, dtype="f")
 
-        @functools.cache
-        def likeness(p):
-            p = np.frombuffer(p, "f")
-            sx, sy = p[2] / layout[0].shape[1], p[3] / len(layout[0])
-            mat = np.float32(
-                [[sx, 0, p[0] + 0.5 * sx - 0.5], [0, sy, p[1] + 0.5 * sy - 0.5]]
-            )
-            a = cv2.warpAffine(layout[0], mat, ref.shape[::-1])
-            return cosine(cv2.GaussianBlur(a.astype("f"), (0, 0), sigma), target)
+            @functools.cache
+            def likeness(p):
+                p = np.frombuffer(p, "f")
+                sx, sy = p[2] / layout[0].shape[1], p[3] / len(layout[0])
+                mat = np.float32(
+                    [[sx, 0, p[0] + 0.5 * sx - 0.5], [0, sy, p[1] + 0.5 * sy - 0.5]]
+                )
+                a = cv2.warpAffine(layout[0], mat, ref.shape[::-1])
+                return cosine(cv2.GaussianBlur(a.astype("f"), (0, 0), sigma), target)
 
-        def estimate(p):
-            return likeness(p.tobytes())  # Every axis asks again for the place where the last one ended.
+            def estimate(p):
+                return likeness(p.tobytes())  # Every axis asks again for the place where the last one ended.
 
-        for step in (1.0, 0.5, 0.25):
-            for axis in (0, 2, 1, 3):
-                changes = np.zeros((3, 4), "f")
-                changes[:, axis] = [-step, 0, step]
-                if axis >= 2:
-                    changes[:, axis - 2] = -0.5 * changes[:, axis]
-                params = max(params + changes, key=estimate)
+            for step in (1.0, 0.5, 0.25):
+                for axis in (0, 2, 1, 3):
+                    changes = np.zeros((3, 4), "f")
+                    changes[:, axis] = [-step, 0, step]
+                    if axis >= 2:
+                        changes[:, axis - 2] = -0.5 * changes[:, axis]
+                    params = max(params + changes, key=estimate)
         a, _ = render(layout, ref.shape, params)
         if a is None:
             return None
 
         def quality(coverage):
-            return cosine(cv2.GaussianBlur(coverage.astype("f"), (0, 0), sigma), target)
+            return native.blur_cosine_u8(coverage, sigma, target, target_norm)
 
         # Test an exception by reshaping the whole line. A local win alone can
         # move the rest of a word, so require both local and global improvement.
@@ -899,9 +1139,7 @@ class Typesetter:
                             overrides = sorted(set(overrides + extra))
         blur_values = (sigma, 0.75, 1.0, 1.25, 1.5, 1.75)
         def scan_score(mask):
-            pixels = mask.astype("f")
-            return max((cosine(cv2.GaussianBlur(pixels, (0, 0), s), target), s)
-                       for s in blur_values)
+            return native.scan_score_u8(mask, blur_values, target, target_norm)
 
         similarity, blur_px = scan_score(a)
         stroke_override = None
