@@ -7815,7 +7815,84 @@ def foreign_words(paths):
         return found, LATIN
     letters = lambda s: sum(len(s.findall(r["text"])) for rows in found.values() for r in rows)
     script = max(scripts, key=letters)
-    return {p: [r for r in rows if script.search(r["text"])] for p, rows in found.items()}, script
+    found = {p: [r for r in rows if script.search(r["text"])] for p, rows in found.items()}
+    for p, rows in found.items():
+        if any(on_end(r) or SRC_END.search(r["text"]) for r in rows):
+            gray = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+            found[p] = whole_end_lines(gray, upright(rows, gray))
+    return found, script
+
+
+def on_end(row):
+    """Whether a line runs up or down the page."""
+    return abs(np.sin(row.get("r", 0) or 0)) >= 0.94 and row["w"] >= 2 * row["h"]
+
+
+def upright(rows, gray=None):
+    """The rows with those which run up or down the page cut into pieces as high as their letters.
+
+    Their box is that of the line before it is turned, so it lies across the page, where nothing of it stands.
+    A star or another sign before the first letter is not read, but belongs to the line.
+    """
+    out = []
+    for r in rows:
+        if not on_end(r):
+            out.append(r)
+            continue
+        size, count = r["h"], max(1, round(r["w"] / r["h"]))
+        x, top, step = r["x"] + r["w"] / 2 - size / 2, r["y"] + size / 2 - r["w"] / 2, r["w"] / count
+        out += [dict(r, x=x, y=top + k * step, w=size, h=step, r=0) for k in range(count)]
+        for y in (top - 1.1 * size, top + r["w"]) if gray is not None else ():
+            a, b, m = max(0, round(x)), max(0, round(y)), round(0.25 * size)
+            sign = gray[b : round(y + 1.1 * size), a : round(x + size)]
+            sides = [gray[b : round(y + 1.1 * size), k : k + m] for k in (max(0, a - m), round(x + size))]
+            if sign.size and (sign < 110).mean() > 0.04 and all(k.size and k.min() > 200 for k in sides):
+                out.append(dict(r, x=x, y=y, w=size, h=1.1 * size, r=0))
+    return out
+
+
+def whole_end_lines(gray, rows):
+    """The rows with closing lines as long as they are. Of letters on a drawing often only a part is read.
+
+    The next letters stand at the same height, close by, and in a white keyline of their own.
+    """
+    if gray is None:
+        return rows
+    out = []
+    for r in rows:
+        if not SRC_END.search(r["text"]) or r["y"] < 0.82 * len(gray) or abs(r.get("r", 0) or 0) > 0.1:
+            out.append(r)
+            continue
+        h, left, right = r["h"], r["x"], r["x"] + r["w"]
+        top, bottom = max(0, round(r["y"] - 0.5 * h)), round(r["y"] + 1.5 * h)
+        band = gray[top:bottom]
+        n, labels, stats, _ = cv2.connectedComponentsWithStats((band < 110).astype(np.uint8))
+        letters = []
+        for k in range(1, n):
+            x, y, w, t, size = (int(c) for c in stats[k])
+            middle = top + y + t / 2 - r["y"]
+            if not (0.3 * h < t < 1.4 * h and w < 2.5 * h and size > 0.03 * h * h and 0.2 * h < middle < 0.9 * h):
+                continue
+            box = np.s_[max(0, y - 6) : y + t + 6, max(0, x - 6) : x + w + 6]
+            mark = (labels[box] == k).astype(np.uint8)
+            ring = (cv2.dilate(mark, np.ones((9, 9), np.uint8)) > 0) & (cv2.dilate(mark, np.ones((5, 5), np.uint8)) == 0)
+            if (band[box][ring] > 200).mean() > 0.7:
+                letters.append((x, x + w))
+        # One mark alone may be drawn, so it has to stand as close as a letter. A word may stand farther off, or
+        # behind a letter which a drawn line runs into.
+        words = []
+        for a, b in sorted(letters):
+            if words and a - words[-1][1] < 0.6 * h:
+                words[-1] = [words[-1][0], max(b, words[-1][1]), words[-1][2] + 1]
+            else:
+                words.append([a, b, 1])
+        for _ in words:
+            for a, b, count in words:
+                reach = 2.5 * h if count >= 3 else 0.35 * h
+                if a < left and left - reach < b or b > right and a < right + reach:
+                    left, right = min(left, a), max(right, b)
+        out.append(dict(r, x=left, w=right - left))
+    return out
 
 
 END_PLATE = re.compile(r"to be continue|next chapter|continued|final chapter|^\W*the end\W*$", re.I)

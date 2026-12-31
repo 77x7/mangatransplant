@@ -2029,6 +2029,9 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             # The repair follows the tone of its guide, so that has to be the tone of the print.
             target, _ = true_tone(ref, sources[own], cv2.absdiff(original, sources[own]) < 24)
             art_guide = np.rint(ref + target - cv2.GaussianBlur(ref.astype("f"), (0, 0), 4)).clip(0, 255).astype(ref.dtype)
+        if same and not keep_sfx:
+            # The black closing strip of the English page is no art. A repair which follows it draws a bar.
+            art_guide = np.where(closing.strip_of(ref, lines), sources[own], art_guide)
         page, art = rebuild_art(page, art_guide, list(sources), lines, cv2.erode(
             seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0, typesetter.series, donors, None if enlarged is None else (
                 # Where English has a label of its own the guide shows the print.
