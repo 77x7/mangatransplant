@@ -19,7 +19,7 @@ from PIL import Image, ImageFont, __version__ as PILLOW
 
 FACES = ("Roman", "Italic", "Bold Italic")
 SIZE = 96
-LINE_WORKERS = int(os.environ.get("MT_LINE_WORKERS", 4))  # For a page with very many lines.
+LINE_WORKERS = int(os.environ.get("MT_LINE_WORKERS", 1))  # For a page with very many lines.
 LINE_MEMORY = 4.5  # GB which must be free for them.
 FACTS = Path(os.environ.get("MT_FONT_FACTS", Path.home() / f".cache/mangatransplant/font-facts/1-{PILLOW}"))
 _fitted = None  # What fits_ahead() found for the page in work.
