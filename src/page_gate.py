@@ -111,7 +111,10 @@ def spoiled(ours, base, ref, seen, english, least=250, shades=None, source=None)
             free[max(0, y - 12) : v + 12, max(0, x - 12) : u + 12] = False
     worse = retype.harmed(ours, base, ref) & free
     if source is not None and worse.any():  # A fill with a wavy edge is no measure for the new one.
-        worse &= ~qa.grow(qa.false_lines(base, ref, source), 8)
+        x, y, w, h = cv2.boundingRect(worse.astype("uint8"))
+        pad = 120
+        sl = np.s_[max(0, y - pad) : y + h + pad, max(0, x - pad) : x + w + pad]
+        worse[sl] &= ~qa.grow(qa.false_lines(base[sl], ref[sl], source[sl]), 8)
     grey = retype.flat_grey(ours) & ~retype.flat_grey(base) & seen
     if shades is not None:
         grey &= ~shades
@@ -165,10 +168,13 @@ def lost_print(ours, base, source, ref, english, prints, passed=True):
     What was there before has passed that look already. So only new damage of some size holds
     the page. Anything else it sees is noted. A page it withheld has not passed, so there all of it counts.
     """
-    issues, faint = qa.audit_print(source, ref, ours, [b for _, b in english], prints)
-    new = qa.faded_print(source, ref, ours)
+    src_energy = cv2.blur(cv2.absdiff(source, cv2.GaussianBlur(source, (0, 0), 1.2)).astype(np.float32), (15, 15))
+    guide_tone = cv2.blur(ref.astype(np.float32), (15, 15))
+    faded_ours = qa.faded_print(source, ref, ours, src_energy=src_energy, guide_tone=guide_tone)
+    issues, faint = qa.audit_print(source, ref, ours, [b for _, b in english], prints, faded=faded_ours)
+    new = faded_ours.copy()
     if passed:
-        new &= ~qa.grow(qa.faded_print(source, ref, base), 2)
+        new &= ~qa.grow(qa.faded_print(source, ref, base, src_energy=src_energy, guide_tone=guide_tone), 2)
     for _, (x, y, u, v) in english:
         new[max(0, y - 4) : v + 4, max(0, x - 4) : u + 4] = False
     # A title drawn in heavy black, which no reader takes for text, has soft edges in English as well.

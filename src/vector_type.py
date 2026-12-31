@@ -194,9 +194,10 @@ def three_faces(archive):
     return families.pop(), styles, [found[s] for s in styles]
 
 
-def facts(data):
+def facts(data, digest=None):
     """What a font file says about itself, remembered on the disk. Reading its tables takes longer than drawing with it."""
-    place = FACTS / f"{hashlib.sha256(data).hexdigest()}.json"
+    digest = digest or hashlib.sha256(data).hexdigest()
+    place = FACTS / f"{digest}.json"
     try:
         return json.loads(place.read_text())
     except (OSError, ValueError):
@@ -214,14 +215,14 @@ def facts(data):
             else:
                 chars.append([k, k])
         found.update(chars=chars, plain=not any(k in font for k in ("GSUB", "GPOS", "kern", "morx", "kerx")))
-    keep_facts(data, found)
+    keep_facts(data, found, digest)
     return found
 
 
-def keep_facts(data, found):
+def keep_facts(data, found, digest=None):
     try:
         FACTS.mkdir(parents=True, exist_ok=True)
-        place = FACTS / f"{hashlib.sha256(data).hexdigest()}.json"
+        place = FACTS / f"{digest or hashlib.sha256(data).hexdigest()}.json"
         part = place.with_suffix(f".{os.getpid()}.part")
         part.write_text(json.dumps(found))
         part.replace(place)
@@ -241,14 +242,16 @@ class Fonts:
                 raise ValueError("Oversized font")
             raw = [path.read_bytes()]
             self.file = raw[0]
+            h0 = hashlib.sha256(raw[0]).hexdigest()
             if not ascender:
-                self.known = facts(raw[0])
+                self.known = facts(raw[0], h0)
             if self.known:
                 self.family, self.styles = self.known["family"], (self.known["style"],)
             else:
                 with TTFont(BytesIO(raw[0])) as font:
                     self.family = font["name"].getBestFamilyName()
                     self.styles = (font["name"].getBestSubFamilyName(),)
+            self.face_hashes = [h0]
         else:
             with zipfile.ZipFile(path) as z:
                 raw = []
@@ -270,12 +273,16 @@ class Fonts:
                     if info.file_size > 4_000_000:
                         raise ValueError("Oversized font")
                     raw.append(z.read(info))
-        self.face_hashes = [hashlib.sha256(data).hexdigest() for data in raw]
+            self.face_hashes = [hashlib.sha256(data).hexdigest() for data in raw]
+        changed = False
         if not self.known.get("complete"):
-            raw = [with_capitals(data) for data in raw]
+            new_raw = [with_capitals(data) for data in raw]
+            changed = any(a is not b for a, b in zip(raw, new_raw))
+            raw = new_raw
         if ascender:
             raw = [raise_ascenders(data, ascender) for data in raw]
-        self.digest = hashlib.sha256(b"".join(raw)).hexdigest()
+            changed = True
+        self.digest = self.face_hashes[0] if (len(raw) == 1 and not changed) else hashlib.sha256(b"".join(raw)).hexdigest()
         self.faces = [ImageFont.truetype(BytesIO(data), SIZE) for data in raw]
         self.chars = []
         self.plain = []
@@ -715,8 +722,6 @@ def align_clusters(layout, text, params, ref, sigma):
         # Refine bounded translations against the scan at subpixel precision.
         sw, sh = max(1, round(3 * c * sx)), max(1, round(3 * r * sy))
         xx, yy = round(3 * (x + u * sx + dx)), round(3 * (y + v * sy + dy))
-        q = cv2.resize(patch, (sw, sh), interpolation=cv2.INTER_AREA)
-        q = cv2.GaussianBlur(np.pad(q.astype("f"), 3), (0, 0), sigma * 3)
         search = 3 if dst else min(9, round(h * 0.35))
         border = 3 + search
         if (
@@ -724,16 +729,24 @@ def align_clusters(layout, text, params, ref, sigma):
             and yy + sh + border <= len(large)
             and xx + sw + border <= large.shape[1]
         ):
-            roi = large[yy - border : yy + sh + border, xx - border : xx + sw + border]
-            corr = cv2.matchTemplate(roi, q, cv2.TM_CCORR)
-            penalties = np.arange(-search, search + 1) ** 2
-            corr -= (
-                corr.max()
-                * 0.035
-                * (penalties[:, None] + penalties[None, :])
-                / max(1, search**2)
+            found = native.align_cluster_shift(
+                patch, sw, sh, sigma * 3, large, yy - border, xx - border, search
             )
-            _, _, _, (px, py) = cv2.minMaxLoc(corr)
+            if found is not None:
+                px, py = found
+            else:
+                q = cv2.resize(patch, (sw, sh), interpolation=cv2.INTER_AREA)
+                q = cv2.GaussianBlur(np.pad(q.astype("f"), 3), (0, 0), sigma * 3)
+                roi = large[yy - border : yy + sh + border, xx - border : xx + sw + border]
+                corr = cv2.matchTemplate(roi, q, cv2.TM_CCORR)
+                penalties = np.arange(-search, search + 1) ** 2
+                corr -= (
+                    corr.max()
+                    * 0.035
+                    * (penalties[:, None] + penalties[None, :])
+                    / max(1, search**2)
+                )
+                _, _, _, (px, py) = cv2.minMaxLoc(corr)
             dx, dy = (
                 float((xx + px - search) / 3 - x - u * sx),
                 float((yy + py - search) / 3 - y - v * sy),
@@ -1078,14 +1091,15 @@ class Typesetter:
                 trial, _ = render(candidate, ref.shape, params)
                 if trial is None:
                     continue
-                gain = quality(trial) - current
+                trial_q = quality(trial)
+                gain = trial_q - current
                 if gain < 0.025 / len(variants):
                     continue
-                font = self.fonts.faces[face]
-                left = font.getlength(variants[:i])
-                advance = font.getlength(variants[i])
-                centre = x + w * (left + advance * 0.5) / font.getlength(variants)
-                radius = max(3, w * 0.5 * advance / font.getlength(variants))
+                left = self.fonts.getlength(face, variants[:i])
+                advance = self.fonts.getlength(face, variants[i])
+                total_len = self.fonts.getlength(face, variants)
+                centre = x + w * (left + advance * 0.5) / total_len
+                radius = max(3, w * 0.5 * advance / total_len)
                 sl = np.s_[:, max(0, round(centre - radius)) : round(centre + radius)]
 
                 def local(mask, sl=sl):
@@ -1097,7 +1111,7 @@ class Typesetter:
                 if local(trial) >= 0.96 and local(trial) - local(a) >= 0.035:
                     layout = candidate
                     overrides.append(i)
-                    a, variants, current = trial, changed, quality(trial)
+                    a, variants, current = trial, changed, trial_q
         offsets = []
         guide = ref if ink is None else np.where(ink, ref, np.minimum(ref, 127))
         aligned = align_clusters(layout, variants, params, guide, sigma)
@@ -1391,7 +1405,8 @@ class Typesetter:
                                      allowed[sl], owned[sl], True)[0]
 
                 choices, row["search"] = self.search.select(
-                    self, text, token, target, box, style, blur, ink, validate_switch
+                    self, text, token, target, box, style, blur, ink, validate_switch,
+                    skip_unbeatable=True
                 )
             else:
                 choices = [self.fit(token, target, box, style, blur, ink)]
@@ -1417,6 +1432,16 @@ class Typesetter:
                 if reason and switch:
                     row["search"].update(decision="fallback", rejected=reason)
                     continue
+                # If we skipped the inventory search for an unbeatable baseline, populate candidates
+                # only when a later check (emphasis recovery or outline_retry on rejection) needs them.
+                need_candidates = self.search and row.get("search", {}).get("skipped_unbeatable") and (
+                    reason or (metrics["weight"] < .95 and text.isupper() and info["family"] == self.fonts.family)
+                )
+                if need_candidates:
+                    _, row["search"] = self.search.select(
+                        self, text, token, target, box, style, blur, ink, validate_switch,
+                        skip_unbeatable=False, base=result
+                    )
                 # A thin baseline can hide real emphasis even with high cosine similarity.
                 if (self.search and not reason and metrics["weight"] < .95
                         and text.isupper() and info["family"] == self.fonts.family):
@@ -1436,6 +1461,11 @@ class Typesetter:
                 row.pop("reason", None)
                 row.update(accepted=True, metrics=metrics)
                 break
+            if self.search and not row.get("accepted") and row.get("search", {}).get("skipped_unbeatable"):
+                _, row["search"] = self.search.select(
+                    self, text, token, target, box, style, blur, ink, validate_switch,
+                    skip_unbeatable=False, base=choices[0] if choices else None
+                )
             key = (text, *row["box"])
             if row.get("reason") == "component" and key in screened:
                 retries.append((row, token, sl, sample, height, screened[key]))

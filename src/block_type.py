@@ -45,6 +45,44 @@ def outline(fonts, face, ch):
     return d.clip(-99, 99), x - PAD, y - PAD, advance, a.shape
 
 
+_DT_CACHE = OrderedDict()
+_DT_CACHE_LIMIT = 4096
+
+
+def _signed_field(mask_u8):
+    """Cached exact signed distance transform of a padded uint8 0/1 mask."""
+    key = (mask_u8.shape, mask_u8.tobytes())
+    hit = _DT_CACHE.get(key)
+    if hit is not None:
+        _DT_CACHE.move_to_end(key)
+        return hit
+    m = cv2.copyMakeBorder(mask_u8, *[PAD] * 4, cv2.BORDER_CONSTANT, value=0)
+    d = cv2.distanceTransform(m, cv2.DIST_L2, 5)
+    d -= cv2.distanceTransform(1 - m, cv2.DIST_L2, 5)
+    d = d.clip(-99, 99)
+    _DT_CACHE[key] = d
+    if len(_DT_CACHE) > _DT_CACHE_LIMIT:
+        _DT_CACHE.popitem(last=False)
+    return d
+
+
+@lru_cache(maxsize=4096)
+def _char_island(fonts, face, ch):
+    """Standalone (a >= 96) component info for one char: (single_ok, gx, gy, aw, ah, bx, by, bw, bh, field, adv)."""
+    a, gx, gy, adv = fonts.glyph(face, ch)
+    if not a.size:
+        return (False, gx, gy, 0, 0, 0, 0, 0, 0, None, adv)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((a >= 96).astype("uint8"))
+    ids = [k for k in range(1, n) if stats[k, 4] > 12]
+    if len(ids) != 1:
+        return (False, gx, gy, a.shape[1], a.shape[0], 0, 0, 0, 0, None, adv)
+    k = ids[0]
+    l, t, w, h = map(int, stats[k][:4])
+    tile = np.where(labels[t : t + h, l : l + w] == k, a[t : t + h, l : l + w], 0)
+    field = _signed_field((tile >= 128).astype("uint8"))
+    return (True, gx, gy, a.shape[1], a.shape[0], l, t, w, h, field, adv)
+
+
 def cut_word(fonts, face, text):
     """The letters of a shaped word in their order: one function for each, which measures it."""
     if len(text) < 2 or " " in text or set(text) & set("!?:;%\"ij") - (
@@ -52,6 +90,34 @@ def cut_word(fonts, face, text):
     ):
         return None
     if fonts.plain[face] and text.isascii():
+        # Fast exact path: when adjacent plain-font glyphs have disjoint raw bitmaps and at
+        # least a 1px gap between their >=96 ink boxes, connected components cannot merge or blend.
+        p64 = 0
+        prev_raw_x1 = -(1 << 30)
+        prev_ink_x1 = -(1 << 30)
+        prev_cx = -1e18
+        fast = []
+        ok = True
+        for ch in text:
+            single, gx, gy, aw, ah, l, t, w, h, field, adv = _char_island(fonts, face, ch)
+            if not single:
+                ok = False
+                break
+            px = ((p64 + 32) >> 6) + gx
+            # Require zero bitmap overlap (so MULDIV255 never blends pixels) and >=1 empty col gap
+            # (so 8-connected components never touch) and strictly increasing x-centres.
+            ink_x0 = px + l
+            cx = ink_x0 + w * 0.5
+            if px < prev_raw_x1 or ink_x0 <= prev_ink_x1 or cx < prev_cx:
+                ok = False
+                break
+            prev_raw_x1 = px + aw
+            prev_ink_x1 = ink_x0 + w
+            prev_cx = cx
+            fast.append((field, float(px + l - PAD), float(gy + t - PAD)))
+            p64 += round(adv * 64)
+        if ok:
+            return [partial(lambda res=item: res) for item in fast]
         a, x, y, _ = fonts._plain_word(face, text)
         if a is None:
             return None
@@ -65,10 +131,7 @@ def cut_word(fonts, face, text):
     def measured(k):
         l, t, w, h = stats[k][:4]
         tile = np.where(labels[t : t + h, l : l + w] == k, a[t : t + h, l : l + w], 0)
-        m = cv2.copyMakeBorder((tile >= 128).astype("uint8"), *[PAD] * 4, cv2.BORDER_CONSTANT, value=0)
-        d = cv2.distanceTransform(m, cv2.DIST_L2, 5)
-        d -= cv2.distanceTransform(1 - m, cv2.DIST_L2, 5)
-        return d.clip(-99, 99), float(x + l - PAD), float(y + t - PAD)
+        return _signed_field((tile >= 128).astype("uint8")), float(x + l - PAD), float(y + t - PAD)
 
     return [partial(measured, k) for k in sorted(ids, key=lambda k: stats[k, 0] + stats[k, 2] / 2)]
 

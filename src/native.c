@@ -2148,3 +2148,71 @@ void dilate_ellipse_f32_masked(const float *restrict src, const uint8_t *restric
         }
     }
 }
+
+/* Fused align_clusters inner step:
+   resize_area_u8(patch -> (sw, sh)) -> pad(3) -> GaussianBlur(sigma*3) -> TM_CCORR over (2*search+1)^2
+   -> quadratic penalty -> argmax (px, py).
+   Returns 1 on success, 0 if upsampling fallback needed. */
+int align_cluster_shift(const uint8_t *restrict patch, int ph, int pw, int sw, int sh,
+                        double sigma3, const float *restrict large, int lw,
+                        int roi_y, int roi_x, int search, int *px_out, int *py_out)
+{
+    if (pw < sw || ph < sh || sw <= 0 || sh <= 0) return 0;
+    uint8_t *small = tls_u8((size_t)sh * sw);
+    if (!small || !resize_area_u8(patch, ph, pw, small, sh, sw)) return 0;
+    int qh = sh + 6, qw = sw + 6;
+    size_t qsz = (size_t)qh * qw;
+    float *buf = tls_buf(3 * qsz + (size_t)qw + 140);
+    if (!buf) return 0;
+    float *padded = buf, *q = padded + qsz, *room = q + qsz;
+    memset(padded, 0, sizeof(float) * qsz);
+    for (int y = 0; y < sh; y++) {
+        const uint8_t *srow = small + (size_t)y * sw;
+        float *drow = padded + (size_t)(y + 3) * qw + 3;
+        for (int x = 0; x < sw; x++) drow[x] = (float)srow[x];
+    }
+    float k[64];
+    int reach;
+    gauss_kernel(sigma3, k, &reach);
+    blur_with_kernel(padded, q, qw, qh, k, reach, room);
+
+    int side = 2 * search + 1;
+    if (side > 31) return 0;
+    float corr[31 * 31];
+    float cmax = -INFINITY;
+    for (int py = 0; py < side; py++) {
+        for (int px = 0; px < side; px++) {
+            float sum = 0.0f;
+            int ry0 = roi_y + py, rx0 = roi_x + px;
+            for (int y = 0; y < qh; y++) {
+                const float *restrict lr = large + (size_t)(ry0 + y) * lw + rx0;
+                const float *restrict qr = q + (size_t)y * qw;
+                float rs = 0.0f;
+                for (int x = 0; x < qw; x++) rs += lr[x] * qr[x];
+                sum += rs;
+            }
+            corr[py * side + px] = sum;
+            if (sum > cmax) cmax = sum;
+        }
+    }
+    float denom = (float)(search > 1 ? search * search : 1);
+    float scale = cmax * 0.035f / denom;
+    float best = -INFINITY;
+    int bx = 0, by = 0;
+    for (int py = 0; py < side; py++) {
+        int dy = py - search;
+        float dy2 = (float)(dy * dy);
+        for (int px = 0; px < side; px++) {
+            int dx = px - search;
+            float v = corr[py * side + px] - scale * (dy2 + (float)(dx * dx));
+            if (v > best) {
+                best = v;
+                bx = px;
+                by = py;
+            }
+        }
+    }
+    *px_out = bx;
+    *py_out = by;
+    return 1;
+}

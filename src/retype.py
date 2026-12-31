@@ -119,6 +119,17 @@ def sharpened_scan(ref):
 def register(page, guide):
     """Warp English onto the page. Returns the warped scan, the matrix and the match."""
     height, width = page.shape
+    key = transplant._align_key("retype_reg", page.shape, guide.shape,
+                                hashlib.sha1(np.ascontiguousarray(page).tobytes()).hexdigest(),
+                                hashlib.sha1(np.ascontiguousarray(guide).tobytes()).hexdigest())
+    hit = transplant._align_get(key)
+    if hit is not None:
+        if hit.get("none"):
+            return None, None, 0.0
+        warp = np.float32(hit["warp"])
+        ref = cv2.warpAffine(guide, warp, (width, height), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                             borderMode=cv2.BORDER_REPLICATE)
+        return ref, warp, float(hit["match"])
     scale = np.float32([[guide.shape[1] / width, 0, 0], [0, guide.shape[0] / height, 0]])
     small = 0.5
     size = (round(width * small), round(height * small))
@@ -138,10 +149,12 @@ def register(page, guide):
         if found[0] > match:
             match, move = found
     if move is None:
+        transplant._align_put(key, {"none": True})
         return None, None, 0.0
     move[:, 2] /= small
     full = np.vstack([scale, [0, 0, 1]]) @ np.vstack([move, [0, 0, 1]])
     warp = full[:2].astype("f")
+    transplant._align_put(key, {"warp": warp.tolist(), "match": float(match)})
     ref = cv2.warpAffine(guide, warp, (width, height), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
                          borderMode=cv2.BORDER_REPLICATE)
     return ref, warp, float(match)
@@ -709,18 +722,24 @@ def flat_grey(image):
     return cv2.dilate(((low > 30) & (high < 225) & (high - low < 40)).astype("uint8"), ones) > 0
 
 
-def newly_dotted(page, original, guide):
+def newly_dotted(page, original, guide, *, pre=None):
     """Where dots as dark as English took the place of a smooth patch. Print has dots wherever it is grey."""
     def spread(image, size):
         a = image.astype("f")
         return np.sqrt(np.maximum(0, cv2.blur(a * a, (size, size)) - cv2.blur(a, (size, size)) ** 2))
 
-    wide = [cv2.GaussianBlur(image.astype("f"), (0, 0), 4) for image in (page, original, guide)]
-    off = [cv2.blur(np.abs(image - wide[2]), (15, 15)) for image in wide[:2]]
-    grey = cv2.blur(original.astype("f"), (5, 5))
-    smooth = (spread(original, 5) < 14) & (grey > 90) & (grey < 247)
-    return (qa.grow(smooth, 4) & (spread(page, 9) > 25) & (off[0] < off[1] + 10)
-            & (wide[2] > 90) & (wide[2] < 247))
+    if pre is not None:
+        off0, off1, sp_page, wide2 = pre
+    else:
+        wide = [cv2.GaussianBlur(image.astype("f"), (0, 0), 4) for image in (page, original, guide)]
+        off0, off1 = (cv2.blur(np.abs(image - wide[2]), (15, 15)) for image in wide[:2])
+        sp_page, wide2 = spread(page, 9), wide[2]
+    orig_f = original.astype("f")
+    grey = cv2.blur(orig_f, (5, 5))
+    sp_orig = np.sqrt(np.maximum(0, cv2.blur(orig_f * orig_f, (5, 5)) - grey * grey))
+    smooth = (sp_orig < 14) & (grey > 90) & (grey < 247)
+    return (qa.grow(smooth, 4) & (sp_page > 25) & (off0 < off1 + 10)
+            & (wide2 > 90) & (wide2 < 247))
 
 
 def harmed(page, original, guide, lent=None):
@@ -763,19 +782,23 @@ def harmed(page, original, guide, lent=None):
     # Soft fill of the first pass follows a soft guide well, and is still wrong.
     worse &= (changed[sl] > 0) & ~(cv2.dilate(before.astype("uint8"), np.ones((9, 9), "uint8")) > 0)
     if worse.any():
-        worse &= ~newly_dotted(page, original, guide)
+        worse &= ~newly_dotted(page, original, guide, pre=(tone, tone0, spread, wide_guide))
     out[sl] = worse
     return out
 
 
-def true_tone(guide, source, untouched, step=8, least=1500, darkest=140):
+def true_tone(guide, source, untouched, step=8, least=1500, darkest=140, *, wide=None, printed=None, grad=None):
     """The tone each shade of the English scan has in the sharp print, learned where the page still is that print.
 
     A light screen can be ten levels lighter in the scan. Returns the tone and where it is known.
     """
-    wide, printed = (cv2.GaussianBlur(i.astype("f"), (0, 0), 4) for i in (guide, source))
-    calm = cv2.morphologyEx(wide, cv2.MORPH_GRADIENT, np.ones((15, 15), "uint8")) < 14
-    calm &= cv2.erode(untouched.astype("uint8"), np.ones((25, 25), "uint8")) > 0
+    if wide is None:
+        wide = cv2.GaussianBlur(guide.astype("f"), (0, 0), 4)
+    if printed is None:
+        printed = cv2.GaussianBlur(source.astype("f"), (0, 0), 4)
+    if grad is None:
+        grad = cv2.morphologyEx(wide, cv2.MORPH_GRADIENT, np.ones((15, 15), "uint8")) < 14
+    calm = grad & (cv2.erode(untouched.astype("uint8"), np.ones((25, 25), "uint8")) > 0)
     if (fast := native.true_tone_apply(wide, printed, calm, step, least, darkest)) is not None:
         return fast
     bins = (wide / step).astype(int)
@@ -793,22 +816,27 @@ def true_tone(guide, source, untouched, step=8, least=1500, darkest=140):
     return target, known
 
 
-def even_shift(guide, source, untouched):
+def even_shift(guide, source, untouched, *, wide=None, printed=None):
     """How much lighter than the scan the print is on even ground, and where that is known. Edges get no shift."""
-    target, known = true_tone(guide, source, untouched, darkest=0)
-    wide = cv2.GaussianBlur(guide.astype("f"), (0, 0), 4)
-    calm = known & (cv2.morphologyEx(wide, cv2.MORPH_GRADIENT, np.ones((15, 15), "uint8")) < 14)
+    if wide is None:
+        wide = cv2.GaussianBlur(guide.astype("f"), (0, 0), 4)
+    if printed is None:
+        printed = cv2.GaussianBlur(source.astype("f"), (0, 0), 4)
+    grad = cv2.morphologyEx(wide, cv2.MORPH_GRADIENT, np.ones((15, 15), "uint8")) < 14
+    target, known = true_tone(guide, source, untouched, darkest=0, wide=wide, printed=printed, grad=grad)
+    calm = known & grad
     return np.where(calm, target - wide, 0), calm
 
 
 def wrong_shade(ours, source, guide, seen):
     """[(box, area, how far it is off)] of patches which are darker or lighter than the print draws that shade of the scan."""
-    shift, calm = even_shift(guide, source, cv2.absdiff(ours, source) < 24)
     soft = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 4)
-    own, aim = soft(ours), soft(guide) + shift
+    wide_g, wide_s = soft(guide), soft(source)
+    shift, calm = even_shift(guide, source, cv2.absdiff(ours, source) < 24, wide=wide_g, printed=wide_s)
+    own, aim = soft(ours), wide_g + shift
     off = own - aim
     # Pale screens have a check of their own. What the print has just so is right, whatever the scan says.
-    patch = calm & seen & (aim < 225) & (np.abs(off) > 11) & (np.abs(off) < 60) & (np.abs(own - soft(source)) > 8)
+    patch = calm & seen & (aim < 225) & (np.abs(off) > 11) & (np.abs(off) < 60) & (np.abs(own - wide_s) > 8)
     patch = cv2.morphologyEx(patch.astype("uint8"), cv2.MORPH_CLOSE, np.ones((9, 9), "uint8"))
     patch = cv2.morphologyEx(patch, cv2.MORPH_OPEN, np.ones((21, 21), "uint8"))
     n, labels, stats, _ = cv2.connectedComponentsWithStats(patch)

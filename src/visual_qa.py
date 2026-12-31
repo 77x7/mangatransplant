@@ -662,7 +662,7 @@ def displaced_annotations(source, guide, output):
     return issues
 
 
-def faded_print(source, guide, output):
+def faded_print(source, guide, output, *, src_energy=None, guide_tone=None):
     """Washed-out, midtone patches where the source has detailed print."""
     def avg(a):
         return cv2.blur(a.astype(np.float32), (15, 15))
@@ -671,15 +671,16 @@ def faded_print(source, guide, output):
         return avg(cv2.absdiff(a, cv2.GaussianBlur(a, (0, 0), 1.2)))
 
     detail = energy(output)
-    tone = avg(guide)
+    tone = avg(guide) if guide_tone is None else guide_tone
+    s_en = energy(source) if src_energy is None else src_energy
     faded = (avg(cv2.absdiff(source, output)) > 28) & (avg((output > 40) & (output < 240)) > .30)
-    faded &= (detail < 24) & (energy(source) > detail*1.45) & (avg(output) > 90)
+    faded &= (detail < 24) & (s_en > detail*1.45) & (avg(output) > 90)
     return faded & (tone < 239) & (tone > 50)
 
 
-def texture_losses(source, guide, output, letters):
+def texture_losses(source, guide, output, letters, *, faded=None):
     """Find washed-out, midtone patches clear of the English lettering."""
-    faded = faded_print(source, guide, output)
+    faded = faded_print(source, guide, output) if faded is None else faded.copy()
     for x, y, u, v in letters:
         faded[max(0, y-4):v+4, max(0, x-4):u+4] = False
     _, groups, stats, _ = cv2.connectedComponentsWithStats(
@@ -722,7 +723,7 @@ def confirmed_print(guide, output, box, prints):
     return total >= 4 and good >= .75 * total
 
 
-def audit_print(source, guide, output, letters, prints=None):
+def audit_print(source, guide, output, letters, prints=None, *, faded=None):
     """Read-only final inspection. Never trust the compositor's edit or keep masks.
 
     A removed caption makes the source look more detailed than the art behind it.
@@ -732,7 +733,7 @@ def audit_print(source, guide, output, letters, prints=None):
     issues = [item for item in displaced_annotations(source, guide, output)
               if prints is None or not confirmed_print(guide, output, item['box'], prints())]
     warnings = []
-    for x, y, w, h, pixels in texture_losses(source, guide, output, letters):
+    for x, y, w, h, pixels in texture_losses(source, guide, output, letters, faded=faded):
         item = dict(checks=['lost background detail'], box=[x, y, x+w, y+h], pixels=pixels)
         if prints is not None and confirmed_print(guide, output, item['box'], prints()):
             continue

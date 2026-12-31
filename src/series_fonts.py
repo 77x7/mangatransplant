@@ -185,9 +185,11 @@ def fits(job):
         if fonts is not None:
             fonts.clear_caches()
         for cached in (block_type.outline, block_type.plain_i, block_type.second_capitals,
-                       block_type.shaped_parts, block_type.contextual, block_type._cap_height):
+                       block_type.shaped_parts, block_type.contextual, block_type._cap_height,
+                       block_type._char_island):
             cached.cache_clear()
         block_type._WORD_CACHE.clear()
+        block_type._DT_CACHE.clear()
         fonts = f = None
     return path, scores
 

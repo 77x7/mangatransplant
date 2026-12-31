@@ -122,15 +122,21 @@ class FontSearch:
                 ranked.append((best, engine, word))
         return sorted(ranked, key=lambda row: -row[0])[:5]
 
-    def select(self, primary, text, token, target, box, style, blur, ink, validate=None):
+    def select(self, primary, text, token, target, box, style, blur, ink, validate=None, *,
+               skip_unbeatable=False, base=None):
         mixed = any(c.islower() for c in text)
-        base = None
-        if not mixed and set(token) <= primary.fonts.chars[0]:
+        if base is None and not mixed and set(token) <= primary.fonts.chars[0]:
             word = token if primary.try_forms or any(primary.preferences) else token.upper()
             base = primary.fit(word, target, box, style, blur, ink)
         log = {"baseline": base[1]["score"] if base else None, "candidates": []}
         if sum(c.isalpha() for c in token) < 4:
             log["decision"] = "short line"
+            return [base], log
+        # Cosine similarity is at most 1.0, so no inventory candidate can beat a
+        # usable baseline above 0.992 by the required 0.008 margin.
+        if skip_unbeatable and usable(base, ink) and base[1]["score"] > 0.992:
+            log["decision"] = "baseline"
+            log["skipped_unbeatable"] = True
             return [base], log
         fits = {}
         shortlist = self.shortlist(token, mixed, target, box)

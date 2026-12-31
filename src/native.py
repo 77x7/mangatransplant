@@ -99,6 +99,8 @@ def library():
     lib.agreement_f32.restype = d
     lib.solve_word.argtypes = [p] * 5 + [i] * 5 + [p] * 3 + [i] + [p] * 4 + [d, i, p]
     lib.solve_word.restype = None
+    lib.align_cluster_shift.argtypes = [p, i, i, i, i, d, p, i, i, i, i, p, p]
+    lib.align_cluster_shift.restype = i
     return lib
 
 
@@ -455,6 +457,20 @@ def dilate_ellipse_f32_masked(src, mask, radius):
                                   sc.shape[0], sc.shape[1], reach.ctypes.data, int(radius),
                                   out.__array_interface__["data"][0])
     return out
+
+
+def align_cluster_shift(patch, sw, sh, sigma3, large, roi_y, roi_x, search):
+    """Fused resize + pad + GaussianBlur + TM_CCORR + penalty argmax for align_clusters."""
+    lib = library()
+    if not lib:
+        return None
+    pc = patch if (patch.dtype == np.uint8 and patch.flags.c_contiguous) else np.ascontiguousarray(patch, dtype="u1")
+    lc = large if (large.dtype == np.float32 and large.flags.c_contiguous) else np.ascontiguousarray(large, dtype="f4")
+    px, py = ctypes.c_int(), ctypes.c_int()
+    ok = lib.align_cluster_shift(pc.__array_interface__["data"][0], pc.shape[0], pc.shape[1],
+                                 int(sw), int(sh), float(sigma3), lc.__array_interface__["data"][0], lc.shape[1],
+                                 int(roi_y), int(roi_x), int(search), ctypes.byref(px), ctypes.byref(py))
+    return (px.value, py.value) if ok else None
 
 
 def cosine_f32(a, b, bb=None):
