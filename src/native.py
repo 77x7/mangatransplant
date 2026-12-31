@@ -56,6 +56,8 @@ def library():
     lib.best_patch.restype = ctypes.c_double
     lib.best_patch_ex.argtypes = [p] * 6 + [i, i, p, i, i, i, p, i, p, p]
     lib.best_patch_ex.restype = ctypes.c_double
+    lib.best_patch_ex2.argtypes = [p] * 6 + [i, i, p, i, i, i, p, i, p, i, p, p]
+    lib.best_patch_ex2.restype = ctypes.c_double
     lib.thin_along_u8.argtypes = [p, i, i, p, p, p, p, i, p]
     lib.thin_along_u8.restype = None
     lib.dilate_ellipse_f32_masked.argtypes = [p, p, i, i, p, i, p]
@@ -203,16 +205,22 @@ def best_patch(first, second, allowed, *, integral=None):
     small = [plain(a, "f4") for a in (t1, w1, t2, w2)]
     allowed = allowed.view("u1")
     where, one = np.zeros(2, "i4"), ctypes.c_double()
-    if integral is not None and integral.dtype == np.float64 and integral.strides[1] == 8:
-        pre_ptr, pre_stride = integral.__array_interface__["data"][0], integral.strides[0] // 8
-    else:
-        pre_ptr, pre_stride = None, 0
-    cost = library().best_patch_ex(
+    pre1 = pre2 = None
+    st1 = st2 = 0
+    if isinstance(integral, tuple):
+        i1, i2 = integral
+        if i1 is not None and i1.dtype == np.float64 and i1.strides[1] == 8:
+            pre1, st1 = i1.__array_interface__["data"][0], i1.strides[0] // 8
+        if i2 is not None and i2.dtype == np.float64 and i2.strides[1] == 8:
+            pre2, st2 = i2.__array_interface__["data"][0], i2.strides[0] // 8
+    elif integral is not None and integral.dtype == np.float64 and integral.strides[1] == 8:
+        pre1, st1 = integral.__array_interface__["data"][0], integral.strides[0] // 8
+    cost = library().best_patch_ex2(
         im1.__array_interface__["data"][0], small[0].__array_interface__["data"][0],
         small[1].__array_interface__["data"][0], im2.__array_interface__["data"][0],
         small[2].__array_interface__["data"][0], small[3].__array_interface__["data"][0],
         im1.strides[0] // 4, size, allowed.__array_interface__["data"][0], allowed.strides[0], *allowed.shape,
-        pre_ptr, pre_stride, where.__array_interface__["data"][0], ctypes.byref(one))
+        pre1, st1, pre2, st2, where.__array_interface__["data"][0], ctypes.byref(one))
     return None if where[0] < 0 else (int(where[0]), int(where[1]), cost, one.value)
 
 

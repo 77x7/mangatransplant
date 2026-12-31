@@ -46,21 +46,36 @@ def art(ours, ref, source, seen=None):
     gap, was = page_audit.excess(ours, ref), page_audit.excess(source, ref)
     lost = changed & (gap < -STRONG) & (gap < was - 15) | around & (gap < -STRONG) & (ours > 245)
     extra = changed & (gap > STRONG) & (gap > was + 15)
+    if not changed.any():
+        return spots(lost, -gap, 40, "lost ink")
+    # Restrict wide blurs (sigma=7 and detail sigma=9+2) to the padded bbox of changed pixels.
+    ys, xs = np.nonzero(changed)
+    H, W = ours.shape
+    pad = 50
+    y0, y1 = max(0, int(ys.min()) - pad), min(H, int(ys.max()) + pad + 1)
+    x0, x1 = max(0, int(xs.min()) - pad), min(W, int(xs.max()) + pad + 1)
+    sl = np.s_[y0:y1, x0:x1]
+    ch_sl = changed[sl]
     # Screentone is too faint for single strokes. Compare its mean over a wider area.
     mean = lambda a: cv2.GaussianBlur(a.astype("f"), (0, 0), 7)
-    a, g, s = mean(ours), mean(ref), mean(source)
-    flat = cv2.erode(ref, np.ones((15, 15), "uint8")) > 90
-    pale = changed & flat & (a - g > TONE) & (a > 246) & (a - g > s - g + 8)
+    a, g, s = mean(ours[sl]), mean(ref[sl]), mean(source[sl])
+    flat = cv2.erode(ref[sl], np.ones((15, 15), "uint8")) > 90
+    pale_sl = ch_sl & flat & (a - g > TONE) & (a > 246) & (a - g > s - g + 8)
     # Print is always crisper than the soft English scan. Where it is not, it was smeared.
-    own, full = detail(ours), detail(ref)
-    blurred = changed & (full > 18) & (own < 0.75 * full)
-    if blurred.any():
-        blurred &= (own < 0.75 * detail(source)) | (source > 250)
+    own, full = detail(ours[sl]), detail(ref[sl])
+    blurred_sl = ch_sl & (full > 18) & (own < 0.75 * full)
+    if blurred_sl.any():
+        blurred_sl &= (own < 0.75 * detail(source[sl])) | (source[sl] > 250)
+    pale_spots = spots(pale_sl, a - g, 500, "wiped tone")
+    blur_spots = spots(blurred_sl, full - own, 300, "smudged")
+    for f in pale_spots + blur_spots:
+        bx, by, bu, bv = f["box"]
+        f["box"] = [bx + x0, by + y0, bu + x0, bv + y0]
     # What excess() forgives, because there is paper within 3 pixels: a cut in a line as thin as a panel border.
     cut = page_audit.excess(ref, ours)
     thin = changed & (cut > CUT) & (ours > 200) & ~lost
     return (spots(lost, -gap, 40, "lost ink") + spots(thin, cut, 40, "cut line") + spots(extra, gap, 60, "extra ink")
-            + spots(pale, a - g, 500, "wiped tone") + spots(blurred, full - own, 300, "smudged"))
+            + pale_spots + blur_spots)
 
 
 def plate(ours, ref, source, box, height):

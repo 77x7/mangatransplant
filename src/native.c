@@ -121,6 +121,76 @@ static inline __attribute__((always_inline)) float misfit_one(const float *restr
     return sum;
 }
 
+typedef struct {
+    int j;
+    int c1_lo, c1_hi;
+    int c2_lo, c2_hi;
+} MaskedRow;
+
+typedef struct {
+    int which;
+    int r0, r1, c0, c1;
+    double tsum;
+    double share;
+} MaskedBlk;
+
+static inline __attribute__((always_inline)) float misfit_masked(
+    const float *restrict im1, const float *restrict t1, const float *restrict w1,
+    const float *restrict im2, const float *restrict t2, const float *restrict w2,
+    int stride, int size, const MaskedRow *restrict mrows, int nrows,
+    float limit, int ties, float *first)
+{
+    float sum = 0, one = 0;
+    for (int k = 0; k < nrows && (sum < limit || (ties && sum == limit)); k++) {
+        int j = mrows[k].j;
+        float s = 0, r = 0;
+        int c1_lo = mrows[k].c1_lo, c1_hi = mrows[k].c1_hi;
+        if (c1_lo < c1_hi) {
+            const float *restrict p = im1 + (size_t)j * stride;
+            const float *restrict a = t1 + j * size;
+            const float *restrict v = w1 + j * size;
+            for (int i = c1_lo; i < c1_hi; i++) {
+                float d = p[i] - a[i];
+                s += v[i] * d * d;
+            }
+        }
+        int c2_lo = mrows[k].c2_lo, c2_hi = mrows[k].c2_hi;
+        if (c2_lo < c2_hi) {
+            const float *restrict q = im2 + (size_t)j * stride;
+            const float *restrict b = t2 + j * size;
+            const float *restrict w = w2 + j * size;
+            for (int i = c2_lo; i < c2_hi; i++) {
+                float e = q[i] - b[i];
+                r += w[i] * e * e;
+            }
+        }
+        one += s;
+        sum += s + r;
+    }
+    *first = one;
+    return sum;
+}
+
+static inline __attribute__((always_inline)) int reject_masked(
+    const double *restrict all1, int stride1, const double *restrict all2, int stride2,
+    int y, int x, const MaskedBlk *restrict blks, int nblks, float best)
+{
+    double lim = ((double)best + 0.01) * (1.0 / 0.9995);
+    double acc = 0.0;
+    for (int k = 0; k < nblks; k++) {
+        const MaskedBlk *b = blks + k;
+        const double *all = b->which ? all2 : all1;
+        int st = b->which ? stride2 : stride1;
+        const double *ra = all + (size_t)(y + b->r0) * st;
+        const double *rb = all + (size_t)(y + b->r1) * st;
+        int x0 = x + b->c0, x1 = x + b->c1;
+        double diff = (rb[x1] - rb[x0] - ra[x1] + ra[x0]) - b->tsum;
+        acc += diff * diff * b->share;
+        if (acc > lim) return 1;
+    }
+    return 0;
+}
+
 /* Sums over everything above and to the left, one row and column more than the image has. */
 static double *summed(const float *restrict im, int stride, int width, int height)
 {
@@ -193,10 +263,15 @@ static inline __attribute__((always_inline)) int reject_patch(
 static inline __attribute__((always_inline)) double search(const float *restrict im1, const float *restrict t1, const float *restrict w1,
                   const float *restrict im2, const float *restrict t2, const float *restrict w2,
                   int stride, int size, const uint8_t *restrict allowed, int astride, int rows, int cols,
-                  const double *pre_all, int pre_stride, int *where, double *first)
+                  const double *pre_all1, int pre_stride1, const double *pre_all2, int pre_stride2,
+                  int *where, double *first)
 {
     float best = INFINITY, one;
     int order[256], n = 0;
+    MaskedRow mrows[256];
+    int nmrows = 0;
+    MaskedBlk mblks[32];
+    int nmblks = 0;
     where[0] = where[1] = -1;
     if (size > 256)
         return best;
@@ -214,7 +289,7 @@ static inline __attribute__((always_inline)) double search(const float *restrict
             for (int j = gap == 8 ? 0 : gap; j < size; j += gap == 8 ? 8 : 2 * gap)
                 order[n++] = j;
     } else {
-        /* Masked patch: put heaviest rows first so early exit triggers sooner. */
+        /* Masked patch: put heaviest rows first and trim each row to its non-zero column span. */
         float rw[256];
         for (int j = 0; j < size; j++) {
             float s = 0.0f;
@@ -227,6 +302,17 @@ static inline __attribute__((always_inline)) double search(const float *restrict
             while (j >= 0 && rw[order[j]] < kw) { order[j + 1] = order[j]; j--; }
             order[j + 1] = key;
         }
+        for (int k = 0; k < size; k++) {
+            int j = order[k];
+            if (rw[j] <= 0.0f) continue;
+            int c1_lo = size, c1_hi = 0, c2_lo = size, c2_hi = 0;
+            const float *v = w1 + j * size, *w = w2 + j * size;
+            for (int i = 0; i < size; i++) {
+                if (v[i] > 0.0f) { if (i < c1_lo) c1_lo = i; c1_hi = i + 1; }
+                if (w[i] > 0.0f) { if (i < c2_lo) c2_lo = i; c2_hi = i + 1; }
+            }
+            mrows[nmrows++] = (MaskedRow){j, c1_lo, c1_hi, c2_lo, c2_hi};
+        }
     }
     const double *all = NULL;
     int istride = width + 1;
@@ -235,9 +321,9 @@ static inline __attribute__((always_inline)) double search(const float *restrict
     double q_sum[4] = {0}, q_share[4] = {0};
     double blk_sum[16] = {0}, blk_share[16] = {0};
     if (same) {
-        if (pre_all) {
-            all = pre_all;
-            istride = pre_stride;
+        if (pre_all1) {
+            all = pre_all1;
+            istride = pre_stride1;
         } else {
             all = summed(im1, stride, width, height);
             istride = width + 1;
@@ -264,6 +350,50 @@ static inline __attribute__((always_inline)) double search(const float *restrict
             q_share[3] = (double)w1[0] / (double)(h1 * h1);
             total_share = (double)w1[0] / (double)(size * size);
         }
+    } else if (size >= 4 && (pre_all1 || pre_all2)) {
+        /* Exact Cauchy-Schwarz lower bound over every pure 4x4 subblock of w1 or w2. */
+        for (int bi = 0; bi < 4; bi++) {
+            int r0 = cut[bi], r1 = cut[bi + 1], rlen = r1 - r0;
+            for (int bj = 0; bj < 4; bj++) {
+                int c0 = cut[bj], c1 = cut[bj + 1], clen = c1 - c0;
+                double area = (double)(rlen * clen);
+                if (pre_all2) {
+                    float min_w2 = INFINITY;
+                    double s2 = 0.0;
+                    for (int j = r0; j < r1; j++) {
+                        for (int i = c0; i < c1; i++) {
+                            float wv = w2[j * size + i];
+                            if (wv < min_w2) min_w2 = wv;
+                            s2 += t2[j * size + i];
+                        }
+                    }
+                    if (min_w2 > 0.0f) {
+                        mblks[nmblks++] = (MaskedBlk){1, r0, r1, c0, c1, s2, (double)min_w2 / area};
+                    }
+                }
+                if (pre_all1) {
+                    float min_w1 = INFINITY;
+                    double s1 = 0.0;
+                    for (int j = r0; j < r1; j++) {
+                        for (int i = c0; i < c1; i++) {
+                            float wv = w1[j * size + i];
+                            if (wv < min_w1) min_w1 = wv;
+                            s1 += t1[j * size + i];
+                        }
+                    }
+                    if (min_w1 > 0.0f) {
+                        mblks[nmblks++] = (MaskedBlk){0, r0, r1, c0, c1, s1, (double)min_w1 / area};
+                    }
+                }
+            }
+        }
+        /* Heaviest blocks first so rejection triggers on the first few lookups. */
+        for (int i = 1; i < nmblks; i++) {
+            MaskedBlk key = mblks[i];
+            int j = i - 1;
+            while (j >= 0 && mblks[j].share < key.share) { mblks[j + 1] = mblks[j]; j--; }
+            mblks[j + 1] = key;
+        }
     }
     /* A coarse look finds a good place early. Most others can then be dropped before touching im1/im2. */
     for (int pass = 0; pass < 2; pass++) {
@@ -287,6 +417,9 @@ static inline __attribute__((always_inline)) double search(const float *restrict
                 if (all && reject_patch(r0, r1, r2, r3, r4, x, cut, total_sum, total_share,
                                         q_sum, q_share, blk_sum, blk_share, best))
                     continue;
+                if (nmblks && isfinite(best) &&
+                    reject_masked(pre_all1, pre_stride1, pre_all2, pre_stride2, y, x, mblks, nmblks, best))
+                    continue;
                 size_t at = (size_t)y * stride + x;
                 /* Of equal places the first counts. */
                 int ties = y < where[0] || (y == where[0] && x < where[1]);
@@ -295,9 +428,14 @@ static inline __attribute__((always_inline)) double search(const float *restrict
                         goto done;
                     continue;
                 }
-                float sum = has_w2
-                    ? misfit(im1 + at, t1, w1, im2 + at, t2, w2, stride, size, order, best, ties, &one)
-                    : misfit_one(im1 + at, t1, w1, stride, size, order, best, ties, &one);
+                float sum;
+                if (!same) {
+                    sum = misfit_masked(im1 + at, t1, w1, im2 + at, t2, w2, stride, size, mrows, nmrows, best, ties, &one);
+                } else {
+                    sum = has_w2
+                        ? misfit(im1 + at, t1, w1, im2 + at, t2, w2, stride, size, order, best, ties, &one)
+                        : misfit_one(im1 + at, t1, w1, stride, size, order, best, ties, &one);
+                }
                 if (sum < best || (ties && sum == best)) {
                     best = sum;
                     where[0] = y;
@@ -311,16 +449,28 @@ done:
     return best;
 }
 
+double best_patch_ex2(const float *im1, const float *t1, const float *w1, const float *im2, const float *t2, const float *w2,
+                      int stride, int size, const uint8_t *allowed, int astride, int rows, int cols,
+                      const double *pre_all1, int pre_stride1, const double *pre_all2, int pre_stride2,
+                      int *where, double *first)
+{
+    /* The sizes in use, so that the compiler can unroll their loops. */
+    if (size == 16)
+        return search(im1, t1, w1, im2, t2, w2, stride, 16, allowed, astride, rows, cols,
+                      pre_all1, pre_stride1, pre_all2, pre_stride2, where, first);
+    if (size == 26)
+        return search(im1, t1, w1, im2, t2, w2, stride, 26, allowed, astride, rows, cols,
+                      pre_all1, pre_stride1, pre_all2, pre_stride2, where, first);
+    return search(im1, t1, w1, im2, t2, w2, stride, size, allowed, astride, rows, cols,
+                  pre_all1, pre_stride1, pre_all2, pre_stride2, where, first);
+}
+
 double best_patch_ex(const float *im1, const float *t1, const float *w1, const float *im2, const float *t2, const float *w2,
                      int stride, int size, const uint8_t *allowed, int astride, int rows, int cols,
                      const double *pre_all, int pre_stride, int *where, double *first)
 {
-    /* The sizes in use, so that the compiler can unroll their loops. */
-    if (size == 16)
-        return search(im1, t1, w1, im2, t2, w2, stride, 16, allowed, astride, rows, cols, pre_all, pre_stride, where, first);
-    if (size == 26)
-        return search(im1, t1, w1, im2, t2, w2, stride, 26, allowed, astride, rows, cols, pre_all, pre_stride, where, first);
-    return search(im1, t1, w1, im2, t2, w2, stride, size, allowed, astride, rows, cols, pre_all, pre_stride, where, first);
+    return best_patch_ex2(im1, t1, w1, im2, t2, w2, stride, size, allowed, astride, rows, cols,
+                          pre_all, pre_stride, NULL, 0, where, first);
 }
 
 double best_patch(const float *im1, const float *t1, const float *w1, const float *im2, const float *t2, const float *w2,

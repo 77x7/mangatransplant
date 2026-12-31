@@ -15,6 +15,8 @@ class Detector:
 
     def __init__(self, weights, cache, device=None):
         import torch
+        import english_print
+        english_print._enable_blocking_cuda_sync(torch)
         from transformers import RTDetrV2ForObjectDetection
 
         self.device = device or ('cuda' if torch.cuda.is_available() else 'cpu')

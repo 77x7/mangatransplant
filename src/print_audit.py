@@ -22,6 +22,8 @@ def network():
 @lru_cache(maxsize=1)
 def load(device):
     import torch
+    import english_print
+    english_print._enable_blocking_cuda_sync(torch)
     model = network()
     data = torch.load(WEIGHTS, weights_only=True, map_location='cpu')
     model.load_state_dict(data['model'])

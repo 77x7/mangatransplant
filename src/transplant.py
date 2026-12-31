@@ -112,6 +112,8 @@ class SuperRes:
             import torch
         except ImportError as e:
             raise SystemExit(f"--sr needs spandrel and torch: pip install --user spandrel  ({e})")
+        import english_print
+        english_print._enable_blocking_cuda_sync(torch)
         self.torch = torch
         self.path = model_path(name)
         desc = spandrel.ModelLoader().load_from_file(str(self.path))
@@ -1194,12 +1196,12 @@ def local_alpha(th, en_c, mask, valid):
     y0, y1 = max(0, ys.min() - pad), min(m.shape[0], ys.max() + pad + 1)
     x0, x1 = max(0, xs.min() - pad), min(m.shape[1], xs.max() + pad + 1)
     sl = np.s_[y0:y1, x0:x1]
-    tg = cv2.GaussianBlur(cv2.cvtColor(th[sl], cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), LA_SIGMA)
-    eg = cv2.GaussianBlur(cv2.cvtColor(en_c[sl], cv2.COLOR_BGR2GRAY).astype(np.float32), (0, 0), LA_SIGMA)
-    diff = ((np.abs(tg - eg) > LA_DIFF) & m[sl]).astype(np.uint8)
-    diff = cv2.morphologyEx(diff, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     raw_t = cv2.cvtColor(th[sl], cv2.COLOR_BGR2GRAY)
     raw_e = cv2.cvtColor(en_c[sl], cv2.COLOR_BGR2GRAY)
+    tg = cv2.GaussianBlur(raw_t.astype(np.float32), (0, 0), LA_SIGMA)
+    eg = cv2.GaussianBlur(raw_e.astype(np.float32), (0, 0), LA_SIGMA)
+    diff = ((np.abs(tg - eg) > LA_DIFF) & m[sl]).astype(np.uint8)
+    diff = cv2.morphologyEx(diff, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     diff |= (english_only_ink(raw_t, raw_e) & m[sl]).astype(np.uint8)
     g = int(LA_GROW + LA_FEATHER)
     r = cv2.dilate(diff, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * g + 1,) * 2))
@@ -1605,6 +1607,8 @@ def fill_patches(th, tg, eg, hole, forbid, lat=None, allow=None, occluded=None):
     cur = tk.copy()
     P, B, R = SY_PATCH, SY_STEP, SY_SEARCH
     fast = native.library() and tk.dtype == tl.dtype == gl.dtype == np.float32
+    int_tk = cv2.integral(tk) if fast else None
+    int_tl = cv2.integral(tl) if fast else None
     n, lab, stats, _ = cv2.connectedComponentsWithStats(hole.astype(np.uint8))
     for c in range(1, n):
         x, y, w, h, _ = stats[c]
@@ -1628,7 +1632,8 @@ def fill_patches(th, tg, eg, hole, forbid, lat=None, allow=None, occluded=None):
                     seen = kn.sum()
                     found = native.best_patch(
                         (tk[sy0:sy1, sx0:sx1], cur[win], kn / seen if seen >= 8 else np.zeros_like(kn)),
-                        (tl[sy0:sy1, sx0:sx1], gl[win], SY_GUIDE * ho / max(ho.sum(), 1)), eligible)
+                        (tl[sy0:sy1, sx0:sx1], gl[win], SY_GUIDE * ho / max(ho.sum(), 1)), eligible,
+                        integral=(int_tk[sy0:sy1 + 1, sx0:sx1 + 1], int_tl[sy0:sy1 + 1, sx0:sx1 + 1]))
                     if found is None:
                         continue
                     cy, cx = found[:2]
@@ -2058,6 +2063,8 @@ def ginp_model():
             print(f"rebuild model off: {e}", flush=True)
             _GINP[SY_MODEL] = None
             return None
+        import english_print
+        english_print._enable_blocking_cuda_sync(torch)
         dev = "cuda" if torch.cuda.is_available() else "cpu"
         torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = True, False
         ck = torch.load(SY_MODEL, map_location=dev, weights_only=True)
@@ -2225,6 +2232,9 @@ def fill_tiers(th, tg, eg, hole, forbid, ink=None, use_model=True, extra=None, p
 
 def fill_stipple(th, tg, eg, target, forbid):
     """Copy fine source grain where both editions show an otherwise even stipple."""
+    if not target.any():
+        return th, target
+
     def grain(gray, detail):
         avg = lambda plane: cv2.boxFilter(plane, -1, (13, 13))
         smooth = cv2.GaussianBlur(gray, (0, 0), 3)
@@ -2973,7 +2983,9 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     source = th
     eg = cv2.cvtColor(en_c, cv2.COLOR_BGR2GRAY).astype(np.float32)
     english = eg
-    tg = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    sg_orig = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY)
+    tg = sg_orig.astype(np.float32)
+    tg_orig = tg
     tl = cv2.GaussianBlur(tg, (0, 0), SY_SIGMA)
     # Which edition carries the lettering at a differing pixel: the one with ink there. Light blur
     # first, so the two editions' screentone dots don't count as each other's ink.
@@ -3072,7 +3084,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
             repaired = repair_separate_captions(out, source, english, alpha, words, src_words, balloon_paper, donors)
             if SY_LOCK and glow.any():
                 region = near & screen & (alpha > 0.05) & ~(balloon_paper | repaired)
-                repaired |= restore_screen_halos(out, cv2.cvtColor(source, cv2.COLOR_BGR2GRAY).astype(np.float32),
+                repaired |= restore_screen_halos(out, tg_orig,
                                                  english, e3, letter, soft, region, dots, (sdark > 0) & ~speck[slab],
                                                  words, src_words, donors)
             soft[repaired] = 1
@@ -3255,7 +3267,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
         # Keep the measured phase, including its edge against the surrounding print.
         fitted = cv2.dilate(blank_used.astype(np.uint8), np.ones((81, 81), np.uint8)) > 0
         th, coarse = fill_caption_grain(
-            th, tg, cv2.cvtColor(en_c, cv2.COLOR_BGR2GRAY).astype(np.float32),
+            th, tg, english,
             (hole | letter) & (alpha > 0.05) & ~donor & ~fitted, forbid, glow, screen, dots, words, src_words)
         if coarse.any():
             tg = cv2.cvtColor(th, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -3403,7 +3415,7 @@ def synth_holes(th, en_c, alpha, words=None, src_words=None, donors=None):
     # page prints light too, keep the print's own paper and the rule's antialiased edge; the hole
     # still keeps the English paste off them. Never inside the source's own lettering, whose white
     # outline or fill the rebuild must cover.
-    sg = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+    sg = sg_orig
     ell = lambda r: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2)
     near_sink = cv2.dilate(sink.astype(np.uint8), ell(12)) > 0
     # (a rule is a long thin stroke: black art is thick, and no letter's outline runs this straight)
@@ -6943,7 +6955,7 @@ def clean_caption_stubs(out, donor, area, outline, valid):
 
 def restore_straight_rules(out, source, english, mask):
     """Keep shared printed rules where lettering replacement has lightened the stroke."""
-    sg = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+    sg = sg_orig
     og = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
     damaged = (sg < 110) & (og > 145) & (mask > 0)
     if not damaged.any():
@@ -9116,7 +9128,8 @@ def announce(out, pages, whole=True, unsure=()):
 
 
 def write_page(path, image):
-    if not cv2.imwrite(str(path), image):
+    params = [cv2.IMWRITE_PNG_COMPRESSION, 1] if str(path).lower().endswith(".png") else []
+    if not cv2.imwrite(str(path), image, params):
         raise OSError(f"cannot write {path}")
 
 
@@ -9609,8 +9622,14 @@ def main(argv=None):
         series = a.type_series or vector_type.infer_series(en_pages[0])
 
         def load_fonts():
-            return vector_type.Typesetter(a.vector_fonts, a.type_model, "cpu" if split else None, series=series,
-                                          inventory=a.font_inventory)
+            return vector_type.Typesetter(
+                a.vector_fonts,
+                None if a.keep_scan else a.type_model,
+                "cpu" if split else None,
+                series=series,
+                inventory=a.font_inventory,
+                dialogue_only=a.keep_scan,
+            )
     with ThreadPoolExecutor(max_workers=7) as ex:  # OpenCV works outside the interpreter lock.
         if a.vector_fonts and split:
             fonts = ex.submit(load_fonts)
@@ -9755,7 +9774,8 @@ def main(argv=None):
     src_lines = (EnglishWords([source_pages[k] for k in sorted(prep)], scale=1, script=LATIN if latin_src else THAI)
                  if not a.no_lens else None)
 
-    samples = [black_samples(a, en, Ws) for k in sorted(prep) for _, en, Wf, Ws, S, a in prep[k]]
+    samples_by_page = {k: [black_samples(asc, en, Ws) for _, en, Wf, Ws, S, asc in prep[k]] for k in sorted(prep)}
+    samples = [v for k in sorted(prep) for v in samples_by_page[k]]
     if a.no_black_fix:
         B, src, n = 0, "none", 0
     elif a.black is not None:
@@ -9777,9 +9797,8 @@ def main(argv=None):
     elif a.black is not None:
         page_black = {k: B for k in prep}
     else:
-        for k, entries in prep.items():
-            page_samples = [black_samples(asc, en, Ws) for _, en, Wf, Ws, S, asc in entries]
-            page_samples = [v for v in page_samples if v.size]
+        for k in prep:
+            page_samples = [v for v in samples_by_page[k] if v.size]
             if page_samples:
                 bk, _, _ = black_point(np.concatenate(page_samples),
                                        [cv2.cvtColor(source_images[k], cv2.COLOR_BGR2GRAY)])
@@ -10383,19 +10402,22 @@ def main(argv=None):
                 # that case its pixels are the correct visual reference, including the
                 # source's original black point.
                 inspect_source = raw_source if np.array_equal(img, raw_source) else source
-                reports[k] = proofs.pop(k).inspect(visual_qa.gray(inspect_source), img,
+                g_src = visual_qa.gray(inspect_source)
+                reports[k] = proofs.pop(k).inspect(g_src, img,
                                                    end_fill.get(k, []))
                 if k in vision_data:
                     info, packed = vision_data.pop(k)
+                    g_img = visual_qa.gray(img)
+                    line_boxes = [line["box"] for line in reports[k]["lines"]]
                     issues, warnings = visual_qa.audit_print(
-                        visual_qa.gray(inspect_source), _unpack_img(packed), visual_qa.gray(img),
-                        [line["box"] for line in reports[k]["lines"]],
+                        g_src, _unpack_img(packed), g_img,
+                        line_boxes,
                         (lambda s=raw_source, i=source_index[k]: donors.for_page(visual_qa.gray(s), i))
                         if donors else None)
                     import print_audit
                     with one_at_a_time:  # It runs on the graphics card.
-                        learned = print_audit.inspect(visual_qa.gray(inspect_source), visual_qa.gray(img),
-                                                      [line["box"] for line in reports[k]["lines"]], detector.device)
+                        learned = print_audit.inspect(g_src, g_img,
+                                                      line_boxes, detector.device)
                     reports[k]["comic_vision"] = dict(info, warnings=warnings + learned + info.get("warnings", []))
                     reports[k]["failures"].extend(issues)
                     reports[k]["failures"].extend(
