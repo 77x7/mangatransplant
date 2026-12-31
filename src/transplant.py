@@ -9248,6 +9248,13 @@ def lone_mark(image):
     if is_coloured_page(image):
         return None
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    # The edge of the paper can show as a thin dark line along a side.
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((gray < 225).astype(np.uint8))
+    x, y, w, h = stats[:, :4].T
+    line = ((w <= .01*gray.shape[1]) & ((x == 0) | (x + w == gray.shape[1]))
+            | (h <= .01*len(gray)) & ((y == 0) | (y + h == len(gray))))
+    line[0] = False
+    gray[line[labels]] = 255
     x, y, w, h = cv2.boundingRect((gray < 100).astype(np.uint8))
     rest = gray.copy()
     rest[max(y-10, 0):y+h+10, max(x-10, 0):x+w+10] = 255
@@ -9624,6 +9631,10 @@ def main(argv=None):
                         # Each edition drew a logo of its own, or one left the sheet blank, and nothing else is on the page.
                         reason = "logo page"
                         plan[k] = (indices, None, reason)
+                elif lone_mark(read(en_pages[i])) is not None:
+                    # Beside a double page in colour it cannot be said which sheet belongs to it. It is but the title.
+                    reason = "logo page"
+                    plan[k] = (indices, None, reason)
             if (strict and reason in ("unmatched", "sparse title") and a.keep_sfx and a.comic_vision
                     and a.donor and not a.no_rebuild and (candidate := title_candidate(pairs, i)) is not None):
                 logo = alternate_logo(en_pages, th_pages, i, candidate, a.donor, a.min_gain)
