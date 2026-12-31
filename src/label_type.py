@@ -142,12 +142,12 @@ def shaped(word, q, shifts, target):
     return q
 
 
-def by_letter(word, q, shifts, target):
-    """The agreement of every letter on its own, as {place in the word: agreement}."""
+def by_letter(word, q, shifts, target, only=None):
+    """The agreement of every letter on its own, as {place in the word: agreement}, or that of only one."""
     whole = block_type.blurred(word.draw(q[:7], target.shape, shifts), q[7])
     result = {}
     for i, c in enumerate(word.text):
-        if c.isalpha():
+        if c.isalpha() and only in (None, i):
             near = cv2.dilate(word.draw(q[:7], target.shape, shifts, only=i), np.ones((5, 5), "uint8")) > 0.3
             result[i] = float(block_type.cosine(whole[near], target[near])) if near.any() else 0.0
     return result
@@ -184,7 +184,7 @@ def with_letter(word, i, form, q, shifts, height, target):
         for d in reach:
             s = start.copy()
             s[i, axis] += d
-            value = by_letter(other, q, s, target)[i]
+            value = by_letter(other, q, s, target, i)[i]
             if best is None or value > best[0]:
                 best = value, other, s
     return best
@@ -217,7 +217,7 @@ def settled(words, target, height):
                 if wrong(other, moved) < wrong(word, shifts) - 0.12 and clean(other, i, q, moved, target):
                     word, shifts, cover, score = other, moved, drawing, value
         for i in order:
-            now = by_letter(word, q, shifts, target)[i]
+            now = by_letter(word, q, shifts, target, i)[i]
             found = with_letter(word, i, word.text[i].swapcase(), q, shifts, height, target) if now < 0.975 else None
             if found and found[0] > now + 0.01:
                 moved, drawing, value = spread(found[1], q, found[2], target, height)
