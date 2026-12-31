@@ -6,7 +6,9 @@ The scan has about half the lines of a print. A model trained on manga pages dra
 print itself, so other editions come first, but it fits between print, which the soft scan never does.
 """
 
+import ctypes
 import fcntl
+import glob
 import hashlib
 import os
 import subprocess
@@ -37,10 +39,7 @@ def place(page):
     return CACHE / (hashlib.sha1(MODEL.encode() + str(page.shape).encode() + page.tobytes()).hexdigest() + ".png")
 
 
-def prepare(paths):
-    """Enlarge the pages which are not yet in the cache. Without a graphics card or model nothing happens."""
-    if weights() is None:
-        return
+def _missing_paths(paths):
     wanted, missing = {}, []
     for p in paths:
         page = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
@@ -51,6 +50,27 @@ def prepare(paths):
             os.utime(wanted[p])  # Another job clears away what was not used for the longest time.
         except FileNotFoundError:
             missing.append(p)
+    return wanted, missing
+
+
+def start_prepare(paths):
+    """Launch a single background process to enlarge all missing pages, returning Popen or None."""
+    if weights() is None:
+        return None
+    _, missing = _missing_paths(paths)
+    if not missing:
+        return None
+    return subprocess.Popen(
+        [sys.executable, "-B", str(Path(__file__).resolve()), *map(str, missing)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+    )
+
+
+def prepare(paths):
+    """Enlarge the pages which are not yet in the cache. Without a graphics card or model nothing happens."""
+    if weights() is None:
+        return
+    wanted, missing = _missing_paths(paths)
     if missing:
         # In a process of its own, because a graphics card session cannot be split among workers.
         done = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), *map(str, missing)],
@@ -132,15 +152,30 @@ def hardened(image, scan):
     return np.where((image > 250) & (scan > 245), 255, np.where((image < 5) & (scan < 10), 0, out)).astype("uint8")
 
 
-def main(paths):
-    import torch
-    import transplant
+def _enable_blocking_cuda_sync(torch):
+    """Tell CUDA to sleep instead of spin-waiting on CPU during GPU synchronization."""
+    tlib = os.path.dirname(torch.__file__) + "/lib"
+    for p in glob.glob(tlib + "/*cuda*.so*"):
+        try:
+            fn = getattr(ctypes.CDLL(p), "cudaSetDeviceFlags", None)
+            if fn:
+                fn(4)  # cudaDeviceScheduleBlockingSync
+                return
+        except OSError:
+            continue
 
-    if not torch.cuda.is_available():
-        sys.exit("no graphics card")
+
+def main(paths):
     CACHE.mkdir(parents=True, exist_ok=True)
+    # Acquire the lock before importing torch so waiting workers never spawn duplicate processes.
     with open(CACHE / "lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        import torch
+        _enable_blocking_cuda_sync(torch)
+        import transplant
+
+        if not torch.cuda.is_available():
+            sys.exit("no graphics card")
         model = None
         for path in paths:
             page = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
@@ -148,9 +183,9 @@ def main(paths):
             if target.is_file():
                 continue
             model = model or transplant.SuperRes(str(weights()))
-            big = cv2.cvtColor(model.upscale(page), cv2.COLOR_BGR2GRAY)
+            big = model.upscale_gray(page)
             part = target.with_name(f"{target.stem}.{os.getpid()}.png")
-            cv2.imwrite(str(part), big, [cv2.IMWRITE_PNG_COMPRESSION, 3])
+            cv2.imwrite(str(part), big, [cv2.IMWRITE_PNG_COMPRESSION, 1])
             part.replace(target)
         clear_old()
 

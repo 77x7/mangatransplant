@@ -2654,8 +2654,10 @@ def main(argv=None):
     paths = sorted(p for p in folder.iterdir() if p.suffix.lower() in IMAGES)
     english = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in paths]
     found = transplant.EnglishWords(paths)
-    if not growing:
-        english_print.prepare(paths)
+    enlarger = None
+    if (not growing or all_named()) and not a.joining:
+        # Start one single GPU enlarger for the whole chapter (overlaps with model/image loading).
+        enlarger = english_print.start_prepare(paths)
     found = found.result()
     if found is None:
         sys.exit("English OCR failed")
@@ -2722,6 +2724,11 @@ def main(argv=None):
             if a.resume and done(number).exists():
                 reports.append(json.loads(done(number).read_text()))
                 continue
+            if not growing and enlarger is not None:
+                if readers.get(number - 1):
+                    english_print.await_pages({paths[i]: english[i] for i in readers[number - 1] if i < len(paths)})
+                else:
+                    english_print.await_pages(dict(zip(paths, english)))
             begun = time.process_time()
             image, report = (None, {}) if number in titles else retype_page(
                 typesetter, data, english, words, sources, rows, donors, a.keep_sfx,
@@ -2743,22 +2750,28 @@ def main(argv=None):
             tidy()
         return reports
 
-    if a.workers > 1:
-        if typesetter.search:
-            typesetter.search.warm()
-        # The check reads every finished page. Its text can be fetched meanwhile.
-        numbers = range(1, len(sources) + len(english) + 1) if growing else [number for number, *_ in pages]
-        made = {out / f"{number - 1:03}.png": out / f"{number - 1:03}.json" for number in numbers}
-        with Ahead(transplant.read_ahead, made if transplant.LENS_CACHE and not a.joining else (),
-                   lambda p: made[p].exists() and p.exists()) as ahead:
-            share_pages(work, a.workers, out, ahead=ahead, claims=a.claims)
-        if growing:
+    try:
+        if a.workers > 1:
+            if typesetter.search:
+                typesetter.search.warm()
+            # The check reads every finished page. Its text can be fetched meanwhile.
+            numbers = range(1, len(sources) + len(english) + 1) if growing else [number for number, *_ in pages]
+            made = {out / f"{number - 1:03}.png": out / f"{number - 1:03}.json" for number in numbers}
+            with Ahead(transplant.read_ahead, made if transplant.LENS_CACHE and not a.joining else (),
+                       lambda p: made[p].exists() and p.exists()) as ahead:
+                share_pages(work, a.workers, out, ahead=ahead, claims=a.claims)
+            if growing:
+                return
+        reports = work()  # What a stopped worker left undone is made up here.
+        if a.ahead:
             return
-    reports = work()  # What a stopped worker left undone is made up here.
-    if a.ahead:
-        return
-    collect(out, reports)
-    look_for_voices(a, out, reports, done, argv)
+        collect(out, reports)
+        look_for_voices(a, out, reports, done, argv)
+    finally:
+        if enlarger is not None:
+            _, err = enlarger.communicate()
+            if enlarger.returncode:
+                print("English is not enlarged:", (err.strip().splitlines() or ["unknown"])[-1][:200], flush=True)
 
 
 if __name__ == "__main__":

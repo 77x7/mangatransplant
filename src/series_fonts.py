@@ -64,18 +64,42 @@ def plain(family):
 
 def faces_of(library):
     """Every font file below fonts/, once: path, family and style."""
+    cache_path = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "mangatransplant" / "font_hashes.json"
+    try:
+        cached = json.loads(cache_path.read_text()) if cache_path.is_file() else {}
+    except (OSError, ValueError):
+        cached = {}
+    dirty = False
     result, seen = [], set()
     for path in sorted((Path(library) / "fonts").rglob("*")):
-        if path.suffix.lower() not in (".ttf", ".otf") or path.stat().st_size > 4_000_000:
+        if path.suffix.lower() not in (".ttf", ".otf"):
             continue
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        st = path.stat()
+        if st.st_size > 4_000_000:
+            continue
+        key = str(path)
+        entry = cached.get(key)
+        if entry and entry[0] == st.st_mtime_ns and entry[1] == st.st_size:
+            digest = entry[2]
+        else:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            cached[key] = [st.st_mtime_ns, st.st_size, digest]
+            dirty = True
         if digest not in seen:
             seen.add(digest)
-            result.append((str(path), digest))
+            result.append((key, digest))
+    if dirty:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            part = cache_path.with_suffix(f".{os.getpid()}.part")
+            part.write_text(json.dumps(cached))
+            part.replace(cache_path)
+        except OSError:
+            pass
     return result
 
 
-def sample(paths, words, count=LINES, least=7):
+def sample(paths, words, count=LINES, least=7, wanted=None):
     """The lines which say most about the font: long, level, in capitals and made of known words."""
     vocabulary = block_type.vocabulary()
     rows = []
@@ -83,12 +107,16 @@ def sample(paths, words, count=LINES, least=7):
         found = words.get(path, [])
         if not found:
             continue
+        keep_texts = None if wanted is None else wanted.get(number)
+        if wanted is not None and not keep_texts:
+            continue
         page = cv2.cvtColor(transplant.read(path), cv2.COLOR_BGR2GRAY)
         scale = HEIGHT / page.shape[0]
         if scale > 1.05:
             page = cv2.resize(page, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
         else:
             scale = 1.0
+        seen_places = []
         for r in found:
             text = block_type.clean_text(r["text"])
             letters = sum(c.isalpha() for c in text)
@@ -100,12 +128,13 @@ def sample(paths, words, count=LINES, least=7):
             x, y, w, h = (r[k] * scale for k in "xywh")
             if not 14 <= h <= 88:
                 continue
+            place = np.array([x, y])
+            if any(abs(p - place).max() < h for p in seen_places):
+                continue  # Read twice.
             m = round(.45 * h)
             left, top = max(0, round(x) - m), max(0, round(y) - m)
             guide = page[top:round(y + h) + m, left:round(x + w) + m]
             poly = np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]]) - (left, top)
-            if any(o["page"] == number and abs(o["place"] - (x, y)).max() < h for o in rows):
-                continue  # Read twice.
             if tilted:  # Names of effects. Turned level they can be compared like any line.
                 corners = cv2.boxPoints(((x + w / 2, y + h / 2), (w, h), float(np.degrees(r["r"]))))
                 m = round(max(w, h))
@@ -114,7 +143,10 @@ def sample(paths, words, count=LINES, least=7):
             box = block_type.ink_box(guide, poly, h)
             if box is None or box[3] - box[1] < 9 or (guide > 200).mean() < .4:
                 continue
-            rows.append(dict(page=number, place=np.array([x, y]), text=text, guide=guide, poly=poly, box=box, letters=letters,
+            seen_places.append(place)
+            if keep_texts is not None and text not in keep_texts:
+                continue
+            rows.append(dict(page=number, place=place, text=text, guide=guide, poly=poly, box=box, letters=letters,
                              size=float(box[3] - box[1]), target=block_type.lettering_only(guide, poly)))
     # Every page has its turn, longest line first, so that one talkative page does not decide alone.
     by_page = defaultdict(list)
@@ -130,12 +162,14 @@ def fits(job):
     path, indices, how = job
     patient = how == "all"
     scores = [None] * len(indices)
+    fonts = f = None
     try:
         fonts = Fonts(path)
         for n, i in enumerate(indices):
             r = _lines[i]
             if how == "glance":
-                scores[n] = block_type.glance(fonts, 0, r["text"], r["guide"], r["box"], r["target"])
+                scores[n] = block_type.glance(fonts, 0, r["text"], r["guide"], r["box"], r["target"],
+                                              prepared_level=r.get("level"))
                 continue
             f = block_type.fit_line(fonts, 0, r["text"], r["guide"], r["box"], r["target"],
                                     scale=2 if patient else 1, rounds=2 if patient else 1,
@@ -147,11 +181,14 @@ def fits(job):
     except Exception:  # Broken fonts raise all kinds of errors.
         pass
     finally:
-        # The caches would keep every font of a large collection in memory.
-        for cached in (block_type.outline, block_type.plain_i, block_type.second_capitals, block_type.shaped_parts, block_type.contextual):
+        # Clear caches without forcing cyclic GC on every font: Fonts has no reference cycles.
+        if fonts is not None:
+            fonts.clear_caches()
+        for cached in (block_type.outline, block_type.plain_i, block_type.second_capitals,
+                       block_type.shaped_parts, block_type.contextual, block_type._cap_height):
             cached.cache_clear()
+        block_type._WORD_CACHE.clear()
         fonts = f = None
-        gc.collect()
     return path, scores
 
 
@@ -160,6 +197,11 @@ def note(*words):
 
 
 def table(paths, indices, how, workers):
+    if how == "glance":
+        for i in indices:
+            r = _lines[i]
+            if "level" not in r:
+                r["level"] = block_type._glance_level(r["box"], r["target"])
     context = multiprocessing.get_context("fork")
     # What is loaded already stays. Looking through all of it again after every font took half of the time.
     with ProcessPoolExecutor(workers, mp_context=context, initializer=gc.freeze) as pool:

@@ -49,7 +49,7 @@ def look(english, finished, catalog, series, workers=4):
     paths, missing = transplant.list_pages(english), unset(finished)
     if sum(sum(map(str.isalpha, t)) for texts in missing.values() for t in texts) < LETTERS:
         return []
-    lines = [r for r in series_fonts.sample(paths, transplant.EnglishWords(paths).result() or {}, 400, 3)
+    lines = [r for r in series_fonts.sample(paths, transplant.EnglishWords(paths).result() or {}, 400, 3, wanted=missing)
              if r["text"] in missing.get(r["page"], ())]
     lines = sorted(lines, key=lambda r: -r["letters"])[:MOST]
     if sum(r["letters"] for r in lines) < LETTERS or len(lines) < 2:

@@ -164,6 +164,34 @@ class SuperRes:
         self.last_time = time.time() - t0
         return cv2.cvtColor(out, cv2.COLOR_RGB2BGR)
 
+    def upscale_gray(self, img):
+        """Return a grayscale image scaled by the model factor, skipping redundant BGR/RGB full-page copies."""
+        if img.ndim != 2:
+            return cv2.cvtColor(self.upscale(img), cv2.COLOR_BGR2GRAY)
+        h, w = img.shape
+        f = self.scale
+        rgb = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+        out = np.empty((h * f, w * f), np.uint8)
+        torch = self.torch
+        if self.cuda:
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+        t0 = time.time()
+        for y0 in range(0, h, self.TILE):
+            for x0 in range(0, w, self.TILE):
+                y1, x1 = min(y0 + self.TILE, h), min(x0 + self.TILE, w)
+                py0, px0 = max(0, y0 - self.PAD), max(0, x0 - self.PAD)
+                py1, px1 = min(h, y1 + self.PAD), min(w, x1 + self.PAD)
+                o = self._tile(rgb[py0:py1, px0:px1])
+                oy, ox = (y0 - py0) * f, (x0 - px0) * f
+                crop = o[oy:oy + (y1 - y0) * f, ox:ox + (x1 - x0) * f]
+                out[y0 * f:y1 * f, x0 * f:x1 * f] = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+        if self.cuda:
+            torch.cuda.synchronize()
+            self.peak = torch.cuda.max_memory_allocated()
+        self.last_time = time.time() - t0
+        return out
+
     def free(self):
         if self.cuda:
             self.torch.cuda.empty_cache()
