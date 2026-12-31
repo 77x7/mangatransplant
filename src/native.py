@@ -101,12 +101,18 @@ def library():
     lib.solve_word.restype = None
     lib.align_cluster_shift.argtypes = [p, i, i, i, i, d, p, i, i, i, i, p, p]
     lib.align_cluster_shift.restype = i
+    lib.render_glyphs_u8.argtypes = [p] * 7 + [i] * 5 + [p, i]
+    lib.render_glyphs_u8.restype = i
     return lib
 
 
 def plain(a, kind):
     """The array in one piece and of one kind."""
     return np.ascontiguousarray(a, dtype=kind)
+
+
+_DRAW_CANVAS = np.empty(0, "f4")
+_DRAW_PLACE = np.empty(4, "i4")
 
 
 class Glyphs:
@@ -121,15 +127,19 @@ class Glyphs:
         self.table, self.at = table, [t.ctypes.data for t in table]
 
     def draw(self, p, shape, shifts, scale, only, window, pad):
+        global _DRAW_CANVAS
         height, width = shape
         y, x, v, u = window or (0, 0, height, width)
         out = np.empty((v - y, u - x), "f4")
-        canvas = np.empty(out.size * scale * scale, "f4")
-        p, place = plain(p, "f8"), np.array([y, x, v, u], "i4")
+        need = out.size * scale * scale
+        if _DRAW_CANVAS.size < need:
+            _DRAW_CANVAS = np.empty(need, "f4")
+        p = p if (isinstance(p, np.ndarray) and p.dtype == np.float64 and p.flags.c_contiguous) else plain(p, "f8")
+        _DRAW_PLACE[0], _DRAW_PLACE[1], _DRAW_PLACE[2], _DRAW_PLACE[3] = y, x, v, u
         shifts = None if shifts is None else plain(shifts, "f8")
         library().draw_word(*self.at, len(self.fields), p.ctypes.data, None if shifts is None else shifts.ctypes.data,
-                            -1 if only is None else only, pad, height, width, scale, place.ctypes.data,
-                            canvas.ctypes.data, out.ctypes.data)
+                            -1 if only is None else only, pad, height, width, scale, _DRAW_PLACE.ctypes.data,
+                            _DRAW_CANVAS.ctypes.data, out.ctypes.data)
         return out
 
 
@@ -531,3 +541,47 @@ def shrink4_u8(canvas, out):
     cc = plain(canvas, "u1")
     assert out.flags.c_contiguous or out.strides[1] == 1
     lib.shrink4_u8(cc.ctypes.data, cc.strides[0], out.ctypes.data, out.strides[0], w, h)
+
+
+_RG_CAP = 64
+_RG_PTRS = (ctypes.c_uint64 * _RG_CAP)()
+_RG_SWS = (ctypes.c_int32 * _RG_CAP)()
+_RG_SHS = (ctypes.c_int32 * _RG_CAP)()
+_RG_IXS = (ctypes.c_int32 * _RG_CAP)()
+_RG_IYS = (ctypes.c_int32 * _RG_CAP)()
+_RG_IWS = (ctypes.c_int32 * _RG_CAP)()
+_RG_IHS = (ctypes.c_int32 * _RG_CAP)()
+
+
+def render_glyphs_u8(placed, x0, y0, cw, ch, out_view):
+    """Fused INTER_AREA glyph resize + max composite + 4x shrink directly into out_view."""
+    global _RG_CAP, _RG_PTRS, _RG_SWS, _RG_SHS, _RG_IXS, _RG_IYS, _RG_IWS, _RG_IHS
+    lib = library()
+    n = len(placed)
+    if not lib or not n:
+        return False
+    if n > _RG_CAP:
+        _RG_CAP = max(n, _RG_CAP * 2)
+        _RG_PTRS = (ctypes.c_uint64 * _RG_CAP)()
+        _RG_SWS = (ctypes.c_int32 * _RG_CAP)()
+        _RG_SHS = (ctypes.c_int32 * _RG_CAP)()
+        _RG_IXS = (ctypes.c_int32 * _RG_CAP)()
+        _RG_IYS = (ctypes.c_int32 * _RG_CAP)()
+        _RG_IWS = (ctypes.c_int32 * _RG_CAP)()
+        _RG_IHS = (ctypes.c_int32 * _RG_CAP)()
+    keep = None
+    for idx, (a, ix, iy, iw, ih) in enumerate(placed):
+        if a.dtype != np.uint8 or not a.flags.c_contiguous:
+            a = np.ascontiguousarray(a, dtype="u1")
+            if keep is None:
+                keep = [a]
+            else:
+                keep.append(a)
+        _RG_PTRS[idx] = a.__array_interface__["data"][0]
+        _RG_SHS[idx], _RG_SWS[idx] = a.shape
+        _RG_IXS[idx], _RG_IYS[idx] = ix, iy
+        _RG_IWS[idx], _RG_IHS[idx] = iw, ih
+    return bool(lib.render_glyphs_u8(
+        _RG_PTRS, _RG_SWS, _RG_SHS, _RG_IXS, _RG_IYS, _RG_IWS, _RG_IHS, n,
+        int(x0), int(y0), int(cw), int(ch), out_view.ctypes.data, out_view.strides[0],
+    ))

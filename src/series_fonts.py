@@ -227,6 +227,15 @@ def describe(path):
 
 def family_of(path):
     """Only the name, which is much quicker than describe."""
+    import vector_type
+    try:
+        p = Path(path)
+        digest, _ = vector_type._file_sha256(p)
+        cached = vector_type._facts_cached(digest)
+        if cached and "family" in cached:
+            return cached["family"]
+    except OSError:
+        pass
     from fontTools.ttLib import TTFont
 
     try:

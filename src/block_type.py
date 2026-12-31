@@ -122,7 +122,7 @@ def cut_word(fonts, face, text):
         if a is None:
             return None
     else:
-        a, x, y, _ = fonts.glyph(face, text)
+        a, x, y, _ = fonts.glyph_mask(face, text)
     n, labels, stats, _ = cv2.connectedComponentsWithStats((a >= 96).astype("uint8"))
     ids = [k for k in range(1, n) if stats[k, 4] > 12]
     if len(ids) != len(text):

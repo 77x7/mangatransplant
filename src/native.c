@@ -516,9 +516,18 @@ typedef float v4u __attribute__((vector_size(16), aligned(4)));
    n is 2 for a shift, 6 for an affine warp and 8 for a homography. out gets, in this order: the count, the sums of I, T, II, TT, IT,
    then for every parameter the sums of J, JI, JT, then the upper triangle of JJ. */
 void ecc_sums(const float *want, int h, int w, const float *cells, int sh, int sw, const double *m, int n, double *out) {
+    static __thread float *tls_room = NULL;
+    static __thread size_t tls_cap = 0;
     int tri = n * (n + 1) / 2, count = 6 + 3 * n + tri;
-    float *room = aligned_alloc(64, sizeof(float) * (size_t)((w + 16) * 16 + 64));
     size_t step = ((size_t)w + 15) / 16 * 16;
+    size_t need = step * 11 + 64;
+    if (need > tls_cap) {
+        free(tls_room);
+        tls_room = aligned_alloc(64, ((sizeof(float) * need + 63) / 64) * 64);
+        tls_cap = tls_room ? need : 0;
+    }
+    float *room = tls_room;
+    if (!room) return;
     float *I = room, *T = I + step, *K = T + step, *J[8];
     for (int k = 0; k < n; k++) J[k] = K + step * (k + 1);
     memset(out, 0, sizeof(double) * count);
@@ -568,7 +577,6 @@ void ecc_sums(const float *want, int h, int w, const float *cells, int sh, int s
             *o++ += s;
         }
     }
-    free(room);
 }
 
 static int mirrored(int i, int n)
@@ -1262,7 +1270,8 @@ static int resize_area_u8(const uint8_t *restrict src, int sh, int sw,
     double scale_x = (double)sw / (double)dw;
     double scale_y = (double)sh / (double)dh;
     AreaSpan *spans = tls_span((size_t)dw + (size_t)dh);
-    float *buf = tls_buf((size_t)sh * dw + (size_t)dw);
+    /* Streaming L1-resident horizontal buffer: only 3 rows of dw floats (acc, hrow, prev_hrow). */
+    float *buf = tls_buf((size_t)dw * 3);
     if (!spans || !buf) return 0;
     AreaSpan *xspan = spans, *yspan = spans + dw;
 
@@ -1301,38 +1310,58 @@ static int resize_area_u8(const uint8_t *restrict src, int sh, int sw,
         yspan[dy] = (AreaSpan){sy1 - 1, sy1, sy2, a0, am, a2};
     }
 
-    for (int sy = 0; sy < sh; sy++) {
-        const uint8_t *restrict srow = src + (size_t)sy * sw;
-        float *restrict brow = buf + (size_t)sy * dw;
-        for (int dx = 0; dx < dw; dx++) {
-            const AreaSpan sp = xspan[dx];
-            float acc = sp.a0 ? (float)srow[sp.sx0] * sp.a0 : 0.0f;
-            for (int sx = sp.sx1; sx < sp.sx2; sx++) {
-                acc += (float)srow[sx] * sp.am;
-            }
-            if (sp.a2) acc += (float)srow[sp.sx2] * sp.a2;
-            brow[dx] = acc;
-        }
-    }
-    float *restrict acc = buf + (size_t)sh * dw;
+    float *restrict acc = buf;
+    float *restrict hrow = buf + (size_t)dw;
+    float *restrict cached_row = buf + (size_t)dw * 2;
+    int cached_sy = -1;
+
     for (int dy = 0; dy < dh; dy++) {
-        const AreaSpan sp = yspan[dy];
-        if (sp.a0) {
-            const float *restrict brow = buf + (size_t)sp.sx0 * dw;
-            float a = sp.a0;
+        const AreaSpan ysp = yspan[dy];
+        if (ysp.a0) {
+            int sy = ysp.sx0;
+            const float *restrict brow;
+            if (sy == cached_sy) {
+                brow = cached_row;
+            } else {
+                const uint8_t *restrict srow = src + (size_t)sy * sw;
+                for (int dx = 0; dx < dw; dx++) {
+                    const AreaSpan sp = xspan[dx];
+                    float v = sp.a0 ? (float)srow[sp.sx0] * sp.a0 : 0.0f;
+                    for (int sx = sp.sx1; sx < sp.sx2; sx++) v += (float)srow[sx] * sp.am;
+                    if (sp.a2) v += (float)srow[sp.sx2] * sp.a2;
+                    hrow[dx] = v;
+                }
+                brow = hrow;
+            }
+            float a = ysp.a0;
             for (int dx = 0; dx < dw; dx++) acc[dx] = brow[dx] * a;
         } else {
             memset(acc, 0, sizeof(float) * (size_t)dw);
         }
-        float am = sp.am;
-        for (int sy = sp.sx1; sy < sp.sx2; sy++) {
-            const float *restrict brow = buf + (size_t)sy * dw;
-            for (int dx = 0; dx < dw; dx++) acc[dx] += brow[dx] * am;
+        float am = ysp.am;
+        for (int sy = ysp.sx1; sy < ysp.sx2; sy++) {
+            const uint8_t *restrict srow = src + (size_t)sy * sw;
+            for (int dx = 0; dx < dw; dx++) {
+                const AreaSpan sp = xspan[dx];
+                float v = sp.a0 ? (float)srow[sp.sx0] * sp.a0 : 0.0f;
+                for (int sx = sp.sx1; sx < sp.sx2; sx++) v += (float)srow[sx] * sp.am;
+                if (sp.a2) v += (float)srow[sp.sx2] * sp.a2;
+                acc[dx] += v * am;
+            }
         }
-        if (sp.a2) {
-            const float *restrict brow = buf + (size_t)sp.sx2 * dw;
-            float a = sp.a2;
-            for (int dx = 0; dx < dw; dx++) acc[dx] += brow[dx] * a;
+        if (ysp.a2) {
+            int sy = ysp.sx2;
+            const uint8_t *restrict srow = src + (size_t)sy * sw;
+            float a = ysp.a2;
+            for (int dx = 0; dx < dw; dx++) {
+                const AreaSpan sp = xspan[dx];
+                float v = sp.a0 ? (float)srow[sp.sx0] * sp.a0 : 0.0f;
+                for (int sx = sp.sx1; sx < sp.sx2; sx++) v += (float)srow[sx] * sp.am;
+                if (sp.a2) v += (float)srow[sp.sx2] * sp.a2;
+                cached_row[dx] = v;
+                acc[dx] += v * a;
+            }
+            cached_sy = sy;
         }
         uint8_t *restrict drow = dst + (size_t)dy * dw;
         for (int dx = 0; dx < dw; dx++) {
@@ -1441,6 +1470,7 @@ double shortlist_ascii(const uint64_t *ptrs, const int *ws, const int *hs,
     uint8_t *tile = scratch;
     uint8_t *stamp = scratch + tile_sz;
     memset(tile, 0, tile_sz);
+    int max_x = 0;
     for (int i = 0; i < n; i++) {
         int px = px_arr[i];
         if (px == (1 << 30)) continue;
@@ -1450,14 +1480,22 @@ double shortlist_ascii(const uint64_t *ptrs, const int *ws, const int *hs,
         int ox = px - tx0, oy = ys[c] - ty0;
         int r0 = oy < 0 ? -oy : 0, r1 = oy + h > th ? th - oy : h;
         int c0 = ox < 0 ? -ox : 0, c1 = ox + w > tw ? tw - ox : w;
-        for (int r = r0; r < r1; r++) {
-            const uint8_t *restrict sr = src + (size_t)r * w + c0;
-            uint8_t *restrict dr = tile + (size_t)(oy + r) * tw + (ox + c0);
-            int len = c1 - c0;
-            for (int j = 0; j < len; j++) {
-                dr[j] = sr[j] > dr[j] ? sr[j] : dr[j];
+        int len = c1 - c0;
+        if (len <= 0 || r1 <= r0) continue;
+        if (ox + c0 >= max_x) {
+            for (int r = r0; r < r1; r++) {
+                memcpy(tile + (size_t)(oy + r) * tw + (ox + c0), src + (size_t)r * w + c0, (size_t)len);
+            }
+        } else {
+            for (int r = r0; r < r1; r++) {
+                const uint8_t *restrict sr = src + (size_t)r * w + c0;
+                uint8_t *restrict dr = tile + (size_t)(oy + r) * tw + (ox + c0);
+                for (int j = 0; j < len; j++) {
+                    dr[j] = sr[j] > dr[j] ? sr[j] : dr[j];
+                }
             }
         }
+        if (ox + c1 > max_x) max_x = ox + c1;
     }
     if (!resize_area_u8(tile, th, tw, stamp, dst_h, dst_w)) return -2.0;
     if (fixed5) {
@@ -2214,5 +2252,50 @@ int align_cluster_shift(const uint8_t *restrict patch, int ph, int pw, int sw, i
     }
     *px_out = bx;
     *py_out = by;
+    return 1;
+}
+
+/* Fused vector_type.render(): INTER_AREA resize of every glyph + max composite onto 4x canvas + 4x4 shrink.
+   Returns 1 on success, 0 if any glyph needs upsampling (Python fallback). */
+int render_glyphs_u8(const uint64_t *ptrs, const int *sws, const int *shs,
+                     const int *ixs, const int *iys, const int *iws, const int *ihs, int n,
+                     int x0, int y0, int cw, int ch, uint8_t *restrict out, int out_stride)
+{
+    size_t max_patch = 0;
+    for (int k = 0; k < n; k++) {
+        if (sws[k] < iws[k] || shs[k] < ihs[k] || iws[k] <= 0 || ihs[k] <= 0)
+            return 0;
+        size_t psz = (size_t)iws[k] * ihs[k];
+        if (psz > max_patch) max_patch = psz;
+    }
+    size_t csz = (size_t)cw * ch;
+    uint8_t *scratch = tls_u8(csz + max_patch);
+    if (!scratch) return 0;
+    uint8_t *canvas = scratch;
+    uint8_t *patch = scratch + csz;
+    if (n == 1 && ixs[0] == x0 && iys[0] == y0 && iws[0] == cw && ihs[0] == ch) {
+        if (!resize_area_u8((const uint8_t *)(uintptr_t)ptrs[0], shs[0], sws[0], canvas, ch, cw))
+            return 0;
+    } else {
+        memset(canvas, 0, csz);
+        for (int k = 0; k < n; k++) {
+            int iw = iws[k], ih = ihs[k];
+            int ox = ixs[k] - x0, oy = iys[k] - y0;
+            if (!resize_area_u8((const uint8_t *)(uintptr_t)ptrs[k], shs[k], sws[k], patch, ih, iw))
+                return 0;
+            if (k == 0) {
+                for (int r = 0; r < ih; r++)
+                    memcpy(canvas + (size_t)(oy + r) * cw + ox, patch + (size_t)r * iw, (size_t)iw);
+            } else {
+                for (int r = 0; r < ih; r++) {
+                    const uint8_t *restrict sr = patch + (size_t)r * iw;
+                    uint8_t *restrict dr = canvas + (size_t)(oy + r) * cw + ox;
+                    for (int c = 0; c < iw; c++)
+                        dr[c] = sr[c] > dr[c] ? sr[c] : dr[c];
+                }
+            }
+        }
+    }
+    shrink4_u8(canvas, cw, out, out_stride, cw / 4, ch / 4);
     return 1;
 }

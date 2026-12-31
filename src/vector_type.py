@@ -25,7 +25,28 @@ SIZE = 96
 LINE_WORKERS = int(os.environ.get("MT_LINE_WORKERS", 1))  # For a page with very many lines.
 LINE_MEMORY = 4.5  # GB which must be free for them.
 FACTS = Path(os.environ.get("MT_FONT_FACTS", Path.home() / f".cache/mangatransplant/font-facts/1-{PILLOW}"))
+_HASH_CACHE_PATH = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "mangatransplant" / "font_hashes.json"
+_HASH_CACHE = None
 _fitted = None  # What fits_ahead() found for the page in work.
+
+
+def _file_sha256(path, st=None):
+    """Fast file sha256 cached by (mtime_ns, size), re-hashing whenever a file changes."""
+    global _HASH_CACHE
+    if _HASH_CACHE is None:
+        try:
+            _HASH_CACHE = json.loads(_HASH_CACHE_PATH.read_text()) if _HASH_CACHE_PATH.is_file() else {}
+        except (OSError, ValueError):
+            _HASH_CACHE = {}
+    st = st or path.stat()
+    key = str(path)
+    entry = _HASH_CACHE.get(key)
+    if entry and entry[0] == st.st_mtime_ns and entry[1] == st.st_size:
+        return entry[2], None
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    _HASH_CACHE[key] = [st.st_mtime_ns, st.st_size, digest]
+    return digest, data
 
 
 def _free_memory():
@@ -194,14 +215,19 @@ def three_faces(archive):
     return families.pop(), styles, [found[s] for s in styles]
 
 
+def _facts_cached(digest):
+    try:
+        return json.loads((FACTS / f"{digest}.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
 def facts(data, digest=None):
     """What a font file says about itself, remembered on the disk. Reading its tables takes longer than drawing with it."""
     digest = digest or hashlib.sha256(data).hexdigest()
-    place = FACTS / f"{digest}.json"
-    try:
-        return json.loads(place.read_text())
-    except (OSError, ValueError):
-        pass
+    hit = _facts_cached(digest)
+    if hit is not None:
+        return hit
     from fontTools.ttLib import TTFont
 
     whole = with_capitals(data)
@@ -231,23 +257,44 @@ def keep_facts(data, found, digest=None):
 
 
 class Fonts:
-    def __init__(self, path, ascender=None):
-        from fontTools.ttLib import TTFont
-
+    def __init__(self, path, ascender=None, digest=None):
         path = Path(path)
+        self._path = path
+        self._file = None
         self.known = {}
         self.alternates = path.suffix.lower() not in {".ttf", ".otf"}
         if not self.alternates:
-            if path.stat().st_size > 4_000_000:
+            st = path.stat()
+            if st.st_size > 4_000_000:
                 raise ValueError("Oversized font")
-            raw = [path.read_bytes()]
-            self.file = raw[0]
-            h0 = hashlib.sha256(raw[0]).hexdigest()
+            if not ascender:
+                h0, data = (digest, None) if digest else _file_sha256(path, st)
+                cached = _facts_cached(h0)
+                if cached and cached.get("complete"):
+                    self.known = cached
+                    self.family, self.styles = cached["family"], (cached["style"],)
+                    self.face_hashes = [h0]
+                    self.digest = h0
+                    self._file = data
+                    self.faces = [ImageFont.truetype(str(path), SIZE)]
+                    self.chars = [{chr(k) for first, last in cached["chars"] for k in range(first, last + 1)}]
+                    self.plain = [cached["plain"]]
+                    self.keep(4096)
+                    return
+                if data is None:
+                    data = path.read_bytes()
+                    h0 = hashlib.sha256(data).hexdigest()
+            else:
+                data = path.read_bytes()
+                h0 = hashlib.sha256(data).hexdigest()
+            raw = [data]
+            self._file = data
             if not ascender:
                 self.known = facts(raw[0], h0)
             if self.known:
                 self.family, self.styles = self.known["family"], (self.known["style"],)
             else:
+                from fontTools.ttLib import TTFont
                 with TTFont(BytesIO(raw[0])) as font:
                     self.family = font["name"].getBestFamilyName()
                     self.styles = (font["name"].getBestSubFamilyName(),)
@@ -289,13 +336,21 @@ class Fonts:
         if self.known:
             self.chars.append({chr(k) for first, last in self.known["chars"] for k in range(first, last + 1)})
             self.plain.append(self.known["plain"])
-        for data in raw if not self.known else ():
-            with TTFont(BytesIO(data)) as font:
-                self.chars.append(set(map(chr, font.getBestCmap())))
-                self.plain.append(
-                    not any(k in font for k in ("GSUB", "GPOS", "kern", "morx", "kerx"))
-                )
+        if not self.known:
+            from fontTools.ttLib import TTFont
+            for data in raw:
+                with TTFont(BytesIO(data)) as font:
+                    self.chars.append(set(map(chr, font.getBestCmap())))
+                    self.plain.append(
+                        not any(k in font for k in ("GSUB", "GPOS", "kern", "morx", "kerx"))
+                    )
         self.keep(4096)
+
+    @property
+    def file(self):
+        if self._file is None:
+            self._file = self._path.read_bytes()
+        return self._file
 
     def remembered(self, key, find):
         """A fact about the only face of this file which its letters have to be drawn for."""
@@ -303,8 +358,18 @@ class Fonts:
             return find()
         if key not in self.known:
             self.known[key] = find()
-            keep_facts(self.file, self.known)
+            keep_facts(None, self.known, self.face_hashes[0])
         return self.known[key]
+
+    def letter_ratios(self, face=0):
+        """Lowercase-to-uppercase height ratios for 'aehmnorst', cached on disk for single-face fonts."""
+        def measure():
+            return [
+                len(self.glyph_mask(face, c)[0]) / max(1, len(self.glyph_mask(face, c.upper())[0]))
+                if c in self.chars[face] else None
+                for c in "aehmnorst"
+            ]
+        return self.remembered("ratios", measure) if face == 0 and self.known else measure()
 
     def keep(self, words):
         """Remember every letter which was drawn, and so many of the words. Words would push the letters out."""
@@ -394,8 +459,30 @@ class Fonts:
         val = cache.get(key)
         if val is not None:
             cache.move_to_end(key)
+            if val[3] is None:
+                val = (val[0], val[1], val[2], self.faces[face].getlength(text))
+                cache[key] = val
             return val
         val = self._glyph(face, text)
+        cache[key] = val
+        if len(cache) > self._word_limit:
+            cache.popitem(last=False)
+        return val
+
+    def glyph_mask(self, face, text):
+        """Like glyph(), but skips f.getlength(text) for multi-char runs whose advance is unused."""
+        if len(text) == 1:
+            return self.glyph(face, text)
+        key = (face, text)
+        cache = self._word_cache
+        val = cache.get(key)
+        if val is not None:
+            cache.move_to_end(key)
+            return val
+        f = self.faces[face]
+        mask, (x, y) = f.getmask2(text, mode="L", anchor="ls")
+        arr = np.array(Image.Image()._new(mask)) if all(mask.size) else np.zeros(mask.size[::-1], "uint8")
+        val = (arr, x, y, None)
         cache[key] = val
         if len(cache) > self._word_limit:
             cache.popitem(last=False)
@@ -503,7 +590,7 @@ class Fonts:
                 if tile is None:
                     return None
                 return tile, [(tile, 0, 0)]
-            mask = self.glyph(face, text)[0]
+            mask = self.glyph_mask(face, text)[0]
             x, y, w, h = cv2.boundingRect(mask)
             if not w or not h:
                 return None
@@ -652,12 +739,14 @@ def render(layout, shape, box, offsets=None):
     # Only rasterize and shrink the 4x block covering the drawn glyphs.
     x0, y0 = (min_i // scale) * scale, (min_j // scale) * scale
     x1, y1 = ((max_i + scale - 1) // scale) * scale, ((max_j + scale - 1) // scale) * scale
-    canvas = np.zeros((y1 - y0, x1 - x0), np.uint8)
-    for a, i, j, iw, ih in placed:
-        patch = cv2.resize(a, (iw, ih), interpolation=cv2.INTER_AREA)
-        target = canvas[j - y0 : j - y0 + ih, i - x0 : i - x0 + iw]
-        np.maximum(patch, target, out=target)
-    native.shrink4_u8(canvas, out[y0 // scale : y1 // scale, x0 // scale : x1 // scale])
+    out_view = out[y0 // scale : y1 // scale, x0 // scale : x1 // scale]
+    if not native.render_glyphs_u8(placed, x0, y0, x1 - x0, y1 - y0, out_view):
+        canvas = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        for a, i, j, iw, ih in placed:
+            patch = cv2.resize(a, (iw, ih), interpolation=cv2.INTER_AREA)
+            target = canvas[j - y0 : j - y0 + ih, i - x0 : i - x0 + iw]
+            np.maximum(patch, target, out=target)
+        native.shrink4_u8(canvas, out_view)
     return out, []
 
 
@@ -860,7 +949,8 @@ def conflicting_forms(fonts, face, variants, ink, ref):
 
 class Typesetter:
     def __init__(
-        self, font_zip, weights=None, device=None, *, series="", profiles=None, inventory=None
+        self, font_zip, weights=None, device=None, *, series="", profiles=None, inventory=None,
+        dialogue_only=False,
     ):
         self.fonts = Fonts(font_zip)
         self.series = series_key(series)
@@ -880,12 +970,8 @@ class Typesetter:
             bool(self.series)
             and all(
                 all(
-                    letter in self.fonts.chars[i]
-                    and 0.82
-                    <= len(self.fonts.glyph(i, letter)[0])
-                    / max(1, len(self.fonts.glyph(i, letter.upper())[0]))
-                    <= 1.18
-                    for letter in "aehmnorst"
+                    r is not None and 0.82 <= r <= 1.18
+                    for r in self.fonts.letter_ratios(i)
                 )
                 for i in range(len(self.fonts.faces))
             )
@@ -893,7 +979,7 @@ class Typesetter:
         self.search = None
         if inventory is not None:
             from font_search import FontSearch
-            self.search = FontSearch(inventory, self, profiles)
+            self.search = FontSearch(inventory, self, profiles, dialogue_only=dialogue_only)
         self.model = None
         if weights and len(self.fonts.faces) != 3:
             raise ValueError("Style weights require a three-face archive")
@@ -1864,11 +1950,30 @@ def covered(source, target):
 def faithful(ink, draw):
     """Reject joined letters and unsupported strokes even on long lines."""
     # A P misread as F can share most of its pixels yet lose the bowl.
-    # Require the enclosed paper to survive in both directions.
-    for source, target in ((ink, draw), (draw, ink)):
-        n, holes, stats, _ = cv2.connectedComponentsWithStats(
-            (~source).astype("uint8"), connectivity=4
-        )
+    # Require the enclosed paper to survive in both directions, reusing the
+    # connected-component maps computed in the first direction for the second.
+    hole_cc = [None, None]
+    ink_cc = [None, None]
+    imgs = (ink, draw)
+
+    def get_holes(idx):
+        res = hole_cc[idx]
+        if res is None:
+            res = cv2.connectedComponentsWithStats((~imgs[idx]).astype("uint8"), connectivity=4)
+            hole_cc[idx] = res
+        return res
+
+    def get_ink(idx):
+        res = ink_cc[idx]
+        if res is None:
+            res = cv2.connectedComponentsWithStats(imgs[idx].astype("uint8"))
+            ink_cc[idx] = res
+        return res
+
+    k3 = np.ones((3, 3), "uint8")
+    for s_idx, t_idx in ((0, 1), (1, 0)):
+        source, target = imgs[s_idx], imgs[t_idx]
+        n, holes, stats, _ = get_holes(s_idx)
         x, y, w, h, area = stats.T
         interior = (
             (x > 0)
@@ -1878,9 +1983,7 @@ def faithful(ink, draw):
             & (area >= 5)
         )
         interior[0] = False
-        _, other_holes = cv2.connectedComponents(
-            (~target).astype("uint8"), connectivity=4
-        )
+        _, other_holes, _, _ = get_holes(t_idx)
         outside = np.unique(
             np.concatenate(
                 (other_holes[0], other_holes[-1], other_holes[:, 0], other_holes[:, -1])
@@ -1890,9 +1993,8 @@ def faithful(ink, draw):
         overlap = np.bincount(holes[enclosed], minlength=n)
         if np.any(overlap[interior] < area[interior] * 0.35):
             return False
-        n, labels, stats, _ = cv2.connectedComponentsWithStats(source.astype("uint8"))
-        _, other = cv2.connectedComponents(target.astype("uint8"))
-        unsupported = source & (cv2.dilate(target.astype("uint8"), np.ones((3, 3), "uint8")) == 0)
+        n, labels, stats, _ = get_ink(s_idx)
+        unsupported = source & (cv2.dilate(target.astype("uint8"), k3) == 0)
         # Adjacent letters may touch in the scan. A whole missing E crossbar
         # can then hide inside the area budget of the combined component.
         # Check contiguous unsupported strokes separately in both directions.
@@ -1903,7 +2005,8 @@ def faithful(ink, draw):
         far = np.bincount(labels[unsupported], minlength=n)
         if np.any(far[1:] > np.maximum(1, 0.065 * stats[1:, 4])):
             return False
-        if source is draw:
+        if s_idx == 1:
+            _, other, _, _ = get_ink(0)
             pairs, counts = np.unique(
                 np.stack([labels[source & target], other[source & target]]),
                 axis=1,

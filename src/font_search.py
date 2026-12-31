@@ -30,7 +30,7 @@ def new_voices_of(catalog, series):
 
 
 class FontSearch:
-    def __init__(self, inventory, primary, profiles):
+    def __init__(self, inventory, primary, profiles, *, dialogue_only=False):
         catalog = Path(inventory).resolve()
         seen = set(primary.fonts.face_hashes)
         self.faces = []
@@ -43,7 +43,7 @@ class FontSearch:
         # Optional exact face for condensed narration, confirmed per series.
         # A lookalike from another publisher's book must not pass as exact.
         self.caption = None
-        if item := content.get("captions", {}).get(primary.series):
+        if not dialogue_only and (item := content.get("captions", {}).get(primary.series)):
             file = (catalog.parent / item["path"]).resolve()
             if not file.is_relative_to(catalog.parent) or file.suffix.lower() not in (".ttf", ".otf"):
                 raise ValueError("Expected a local caption font")
@@ -53,7 +53,10 @@ class FontSearch:
                 raise ValueError(f"Caption font changed: {file.name}")
         # Families a series is known to letter its dialogue in, chosen per balloon.
         self.dialogue = tuple(content.get("dialogue", {}).get(primary.series, ()))
+        dialogue_set = set(self.dialogue)
         for item in content["faces"]:
+            if dialogue_only and item["family"] not in dialogue_set:
+                continue
             digest = item["sha256"]
             if digest in seen or not item["uppercase"]:
                 continue
@@ -72,10 +75,8 @@ class FontSearch:
             font.keep(512)
             # Lowercase slots in many comics fonts are alternate capitals.
             # Only genuine lowercase faces may interpret mixed-case narration.
-            letters = "aehmnorst"
-            ratios = [len(font.glyph(0, c)[0]) / max(1, len(font.glyph(0, c.upper())[0]))
-                      for c in letters if c in font.chars[0]]
-            mixed = len(ratios) == len(letters) and np.median(ratios) < .85 and not any(engine.preferences)
+            ratios = [r for r in font.letter_ratios(0) if r is not None]
+            mixed = len(ratios) == 9 and np.median(ratios) < .85 and not any(engine.preferences)
             if mixed:
                 engine.try_forms = False
             self.faces.append((engine, mixed))
