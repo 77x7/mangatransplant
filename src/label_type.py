@@ -458,11 +458,25 @@ def gentle_edges(ref):
     near = lambda mask: cv2.dilate(mask.astype("uint8"), np.ones((15, 15), "uint8")) > 0
     edge = (ref > 70) & (ref < 185) & (steep > 14) & (steep < 60) & near(ref > 205) & near(ref < 45)
     edge = cv2.morphologyEx(edge.astype("uint8"), cv2.MORPH_CLOSE, np.ones((5, 5), "uint8"))
+    # In a scan which is soft everywhere all lines look like that. A glow has the hard edges of its letters beside it.
+    edge &= cv2.dilate((steep > 72).astype("uint8"), np.ones((61, 61), "uint8"))
     # Dots of a screen and the ends of strokes are gentle as well, but they form no strip.
     _, labels, stats, _ = cv2.connectedComponentsWithStats(edge)
     strip = np.maximum(stats[:, 2], stats[:, 3]) >= 24
     strip[0] = False
     return strip[labels]
+
+
+def with_glow_of(page, ref, strips=None):
+    """The page with its gentle edges as smooth as in the scan. An enlarged scan has several hard ones there instead."""
+    strips = gentle_edges(ref) if strips is None else strips
+    if not strips.any():
+        return page
+    level = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 3)
+    same = np.abs(level(page) - level(ref)) < 40  # Where the page has other art the scan says nothing.
+    near = cv2.dilate(strips.astype("uint8"), np.ones((13, 13), "uint8")) > 0
+    share = cv2.GaussianBlur((near & same).astype("f"), (0, 0), 1.5)
+    return np.rint(page * (1 - share) + ref * share).clip(0, 255).astype(page.dtype)
 
 
 def sharper_lines(page, sharp, ref, lines, records, covered, seen):

@@ -546,25 +546,25 @@ def with_glow(big, ref, logos):
     return np.clip(out, 0, 255).astype("uint8")
 
 
-def smooth_glow(page, ref, logos):
-    """The page with the glow round its titles as smooth as in the scan, without the stripes a model draws in it.
-
-    Only the slope itself is replaced. The letters and all art stay as they are.
-    """
+def title_glow(ref, logos):
+    """The slopes of the glow round the titles in these boxes."""
     strips = label_type.gentle_edges(ref)
-    area = np.zeros(page.shape, bool)
+    area = np.zeros(ref.shape, bool)
     for x, y, u, v in logos:
         m = round(0.25 * (v - y))
         box = np.s_[max(0, y - m) : v + m, max(0, x - m) : u + m]
         # Without a glow there are a few short strips at most.
         if strips[box].sum() > 2 * (u - x):
             area[box] = strips[box]
-    if not area.any():
-        return page
-    level = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 3)
-    same = np.abs(level(page) - level(ref)) < 40  # Where the page has other art the scan says nothing.
-    share = cv2.GaussianBlur((qa.grow(area, 6) & same).astype("f"), (0, 0), 1.5)
-    return np.rint(page * (1 - share) + ref * share).clip(0, 255).astype(page.dtype)
+    return area
+
+
+def smooth_glow(page, ref, logos):
+    """The page with the glow round its titles as smooth as in the scan, without the stripes a model draws in it.
+
+    Only the slope itself is replaced. The letters and all art stay as they are.
+    """
+    return label_type.with_glow_of(page, ref, title_glow(ref, logos))
 
 
 def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarged=None):

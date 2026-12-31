@@ -9,6 +9,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import label_type
 import mixed_art
 
 LARGEST = 0.25  # Share of a page. With more than this from English, the page is English in all but name.
@@ -80,7 +81,8 @@ def mended(ours, source, ref, seen, findings, records, reach=40, enlarged=None):
     if not area.any() or area.mean() > LARGEST:
         return None
     sharp = same_print(source, ref, area)
-    return mixed_art.blended(np.where(sharp, source, ours), ref if enlarged is None else enlarged, area & ~sharp), area & ~sharp
+    scan = ref if enlarged is None else label_type.with_glow_of(enlarged, ref)
+    return mixed_art.blended(np.where(sharp, source, ours), scan, area & ~sharp), area & ~sharp
 
 
 def record(finished, name):

@@ -204,9 +204,12 @@ def page(job):
     # neither tells what belongs there. The new version has taken both away.
     corner = retype.closing_corner(new.shape, lines)
     guide_ = np.clip(ref, 0, 255).astype("uint8")
+    # The new version has the glow round a title from the scan itself. In the old one it can be hard or striped.
+    glow = qa.grow(retype.title_glow(guide_, [line[1] for line in lines if line[3] > 50]), 10)
     # An earlier version has crumbs along the outlines of its letters, which must not come back with a spot.
     old = np.where(seen & ~corner, retype.clean_outlines(
         old, guide_, source, lines, np.zeros(new.shape, bool), (cv2.absdiff(old, source) < 24) & (old < 250)), old)
+    old = np.where(glow, new, old)
     if job.get("read") is not None:
         old = np.where(retype.foreign_dots(old, source, guide_, job["read"], seen), 255, old).astype(old.dtype)
     out, taken = joined(np.where(corner, new, old), new, spots(
