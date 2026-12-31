@@ -9154,6 +9154,11 @@ def lone_mark(image):
     return image[max(y-10, 0):y+h+10, max(x-10, 0):x+w+10]
 
 
+def blank_sheet(image):
+    """Whether nothing at all is printed on the page."""
+    return not is_coloured_page(image) and cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).min() >= 225
+
+
 def same_logo(english, source, en_path, src_path, gain):
     """An otherwise empty page with the series logo, which both editions print in their own place."""
     left, right = lone_mark(english), lone_mark(source)
@@ -9512,8 +9517,9 @@ def main(argv=None):
                         shared_titles[k] = dict(shared_title=title, lines=[], failures=[])
                         print(f"page {k:03d}: matching title page, source pixels preserved")
                         continue
-                    if all(lone_mark(read(p[n])) is not None for p, n in ((en_pages, i), (th_pages, candidate))):
-                        # Each edition drew a logo of its own, and nothing else is on the page.
+                    foreign = read(th_pages[candidate])
+                    if lone_mark(read(en_pages[i])) is not None and (lone_mark(foreign) is not None or blank_sheet(foreign)):
+                        # Each edition drew a logo of its own, or one left the sheet blank, and nothing else is on the page.
                         reason = "logo page"
                         plan[k] = (indices, None, reason)
             if (strict and reason in ("unmatched", "sparse title") and a.keep_sfx and a.comic_vision
