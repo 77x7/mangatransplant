@@ -1853,6 +1853,7 @@ class Donors:
         self.feat = {}
         self.sharp = [[] for _ in dirs]  # measured sharpness per edition: soft ones are dropped early
         self.measured = False
+        self._measuring = False
 
     def measure(self, pages):
         """Judge every edition by two pages from the middle, before pages are done in any order.
@@ -1864,8 +1865,12 @@ class Donors:
         usual = sorted(g.size for g, _ in pages)[len(pages) // 2] if pages else 0
         pages = [p for p in pages if p[0].size < 1.5 * usual]
         middle = len(pages) // 2
-        for grey, k in pages[max(0, middle - 1):middle + 1]:
-            self.for_page(grey, k, only_measure=True)
+        self._measuring = True
+        try:
+            for grey, k in pages[max(0, middle - 1):middle + 1]:
+                self.for_page(grey, k)
+        finally:
+            self._measuring = False
         self.measured = True
 
     def _feat(self, p):
@@ -1897,7 +1902,7 @@ class Donors:
         up = np.array([[4, 0, 1.5], [0, 4, 1.5], [0, 0, 1]])  # Centres of the small pixels on the page.
         return pages[i], np.linalg.inv(up @ warp @ np.linalg.inv(up)), 10**6
 
-    def for_page(self, src_g, k, *, only_measure=False):
+    def for_page(self, src_g, k):
         import other_editions
         H, W = src_g.shape
         src_small = []
@@ -1995,7 +2000,7 @@ class Donors:
                     _align_put(key, cur)
             if q > 0 and not self.measured:
                 sh.append(q)
-            if only_measure:
+            if self._measuring:
                 return None
             src_s15 = shared("s15", lambda: cv2.GaussianBlur(src_g.astype("f"), (0, 0), 1.5))
             src_sm15 = shared("sm15", lambda: cv2.resize(src_s15, (W // 2, H // 2), interpolation=cv2.INTER_AREA))
