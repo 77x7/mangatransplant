@@ -500,38 +500,50 @@ static void blur_small(const float *restrict in, float *restrict out, int w, int
     }
 }
 
-/* How a blurred word differs from the print at the places near (in the window), for the parameters p: the seven of
-   draw_word and the blur. With steps also what the fit needs next: the slopes g and their products G for the soft
-   loss of width f_scale, from one small step in each parameter. */
-void word_look(const float *const *fields, const int *widths, const int *heights, const double *left, const double *top,
-               int count, int pad, int height, int width, int scale, const int *window, const double *p,
-               const int *near, const float *want, int points, float *f, const double *steps, double f_scale,
-               double *g, double *G)
+static void gauss_kernel(double sigma, float *k, int *reach_out);
+static void blur_with_kernel(const float *restrict in, float *restrict out, int w, int h,
+                             const float *restrict k, int reach, float *restrict room);
+
+/* Helper: word_look using caller-provided scratch buffers (no malloc/free). */
+static void word_look_work(const float *const *fields, const int *widths, const int *heights,
+                           const double *left, const double *top, int count, int pad,
+                           int height, int width, int scale, const int *window, const double *p,
+                           const int *near, const float *want, int points, float *f,
+                           const double *steps, double f_scale, double *g, double *G,
+                           float *canvas, float *J, int have_drawn)
 {
     int h = window[2] - window[0], w = window[3] - window[1];
     size_t size = (size_t)w * h;
-    float *canvas = malloc(sizeof(float) * (size * scale * scale + 3 * size + w + 200));
     float *drawn = canvas + size * scale * scale, *soft = drawn + size, *room = soft + size;
-    draw_word(fields, widths, heights, left, top, count, p, 0, -1, pad, height, width, scale, window, canvas, drawn);
+    float kbase[64];
+    int rbase;
+    gauss_kernel(p[7], kbase, &rbase);
+    if (!have_drawn)
+        draw_word(fields, widths, heights, left, top, count, p, 0, -1, pad, height, width, scale, window, canvas, drawn);
     if (!steps) {
-        blur_small(drawn, soft, w, h, p[7], room);
+        blur_with_kernel(drawn, soft, w, h, kbase, rbase, room);
         for (int i = 0; i < points; i++) f[i] = soft[near[i]] - want[i];
-        free(canvas);
         return;
     }
-    float *J = malloc(sizeof(float) * points * 10), *one = J + 8 * (size_t)points, *weight = one + points;
+    float *one = J + 8 * (size_t)points, *weight = one + points;
     for (int k = 7; k >= 0; k--) {
         double q[8];
         memcpy(q, p, sizeof q);
         q[k] += steps[k];
-        if (k < 7)
+        if (k < 7) {
             draw_word(fields, widths, heights, left, top, count, q, 0, -1, pad, height, width, scale, window, canvas, drawn);
-        blur_small(drawn, soft, w, h, q[7], room);
-        float *to = J + (size_t)k * points, by = (float)(1 / steps[k]);
+            blur_with_kernel(drawn, soft, w, h, kbase, rbase, room);
+        } else {
+            float k7[64];
+            int r7;
+            gauss_kernel(q[7], k7, &r7);
+            blur_with_kernel(drawn, soft, w, h, k7, r7, room);
+        }
+        float *to = J + (size_t)k * points, by = (float)(1.0 / steps[k]);
         for (int i = 0; i < points; i++) to[i] = (soft[near[i]] - want[i] - f[i]) * by;
     }
     for (int i = 0; i < points; i++) {
-        float r = f[i] / (float)f_scale, o = 1 / sqrtf(1 + r * r), v = o - r * r * o * o * o;
+        float r = f[i] / (float)f_scale, o = 1.0f / sqrtf(1.0f + r * r), v = o - r * r * o * o * o;
         one[i] = o * f[i];
         weight[i] = v > 2.3e-16f ? v : 2.3e-16f;
     }
@@ -556,8 +568,30 @@ void word_look(const float *const *fields, const int *widths, const int *heights
     }
     for (int a = 0; a < 8; a++)
         for (int b = 0; b < a; b++) G[8 * a + b] = G[8 * b + a];
-    free(J);
-    free(canvas);
+}
+
+/* How a blurred word differs from the print at the places near (in the window), for the parameters p: the seven of
+   draw_word and the blur. With steps also what the fit needs next: the slopes g and their products G for the soft
+   loss of width f_scale, from one small step in each parameter. */
+void word_look(const float *const *fields, const int *widths, const int *heights, const double *left, const double *top,
+               int count, int pad, int height, int width, int scale, const int *window, const double *p,
+               const int *near, const float *want, int points, float *f, const double *steps, double f_scale,
+               double *g, double *G)
+{
+    static __thread float *wl_buf = NULL;
+    static __thread size_t wl_cap = 0;
+    int h = window[2] - window[0], w = window[3] - window[1];
+    size_t size = (size_t)w * h;
+    size_t cneed = size * scale * scale + 3 * size + (size_t)w + 200;
+    size_t jneed = steps ? (size_t)points * 10 : 0;
+    if (cneed + jneed > wl_cap) {
+        free(wl_buf);
+        wl_buf = malloc(sizeof(float) * (cneed + jneed));
+        wl_cap = wl_buf ? (cneed + jneed) : 0;
+    }
+    if (!wl_buf) return;
+    word_look_work(fields, widths, heights, left, top, count, pad, height, width, scale, window, p,
+                   near, want, points, f, steps, f_scale, g, G, wl_buf, wl_buf + cneed, 0);
 }
 
 /* Exact half-pixel bilinear sample of a (ah x aw) at (x0 + half_x*0.5, y0 + half_y*0.5), border replicated,
@@ -1398,4 +1432,527 @@ double score_tile_box(const uint8_t *restrict tile, int th, int tw,
     }
     double denom = sqrt(aa * target_norm);
     return ab / (denom > 1.0 ? denom : 1.0);
+}
+
+/* Exact block_type.agreement(cover, target, sigma): 9x9 dilate(>0.3) + GaussianBlur(sigma) + cosine. */
+double agreement_f32(const float *restrict cover, const float *restrict target, int h, int w, double sigma)
+{
+    int y0 = h, y1 = -1, x0 = w, x1 = -1;
+    for (int y = 0; y < h; y++) {
+        const float *row = cover + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            if (row[x] > 0.3f) {
+                if (y < y0) y0 = y;
+                if (y > y1) y1 = y;
+                if (x < x0) x0 = x;
+                if (x > x1) x1 = x;
+            }
+        }
+    }
+    if (y1 < y0) return 0.0;
+    int dy0 = y0 - 4; if (dy0 < 0) dy0 = 0;
+    int dy1 = y1 + 5; if (dy1 > h) dy1 = h;
+    int dx0 = x0 - 4; if (dx0 < 0) dx0 = 0;
+    int dx1 = x1 + 5; if (dx1 > w) dx1 = w;
+    int dh = dy1 - dy0, dw = dx1 - dx0;
+
+    float k[64];
+    int reach;
+    gauss_kernel(sigma, k, &reach);
+    int by0 = dy0 - reach; if (by0 < 0) by0 = 0;
+    int by1 = dy1 + reach; if (by1 > h) by1 = h;
+    int bh = by1 - by0;
+
+    /* Scratch: near_h (dh * dw u8) + near (dh * dw u8) via tls_u8, hblur (bh * dw) + line via tls_buf. */
+    uint8_t *nbuf = tls_u8((size_t)dh * dw * 2);
+    float *fbuf = tls_buf((size_t)bh * dw + (size_t)dw + (size_t)w + 140);
+    if (!nbuf || !fbuf) return 0.0;
+    uint8_t *near_h = nbuf, *near = nbuf + (size_t)dh * dw;
+    float *hblur = fbuf, *line = hblur + (size_t)bh * dw;
+
+    /* Separable 9x9 dilation of (cover > 0.3f) on [dy0..dy1, dx0..dx1]. */
+    for (int r = 0; r < dh; r++) {
+        const float *crow = cover + (size_t)(dy0 + r) * w;
+        uint8_t *nh = near_h + (size_t)r * dw;
+        int cnt = 0;
+        int init_l = dx0 - 4; if (init_l < 0) init_l = 0;
+        int init_r = dx0 + 4; if (init_r >= w) init_r = w - 1;
+        for (int gx = init_l; gx <= init_r; gx++) cnt += (crow[gx] > 0.3f);
+        nh[0] = (uint8_t)(cnt > 0);
+        for (int j = 1; j < dw; j++) {
+            int gx_out = dx0 + j - 5;
+            int gx_in = dx0 + j + 4;
+            if (gx_out >= 0) cnt -= (crow[gx_out] > 0.3f);
+            if (gx_in < w) cnt += (crow[gx_in] > 0.3f);
+            nh[j] = (uint8_t)(cnt > 0);
+        }
+    }
+    for (int j = 0; j < dw; j++) {
+        int cnt = 0;
+        for (int r = 0; r < 5 && r < dh; r++) cnt += near_h[(size_t)r * dw + j];
+        near[j] = (uint8_t)(cnt > 0);
+        for (int r = 1; r < dh; r++) {
+            if (r - 5 >= 0) cnt -= near_h[(size_t)(r - 5) * dw + j];
+            if (r + 4 < dh) cnt += near_h[(size_t)(r + 4) * dw + j];
+            near[(size_t)r * dw + j] = (uint8_t)(cnt > 0);
+        }
+    }
+
+    /* Horizontal Gaussian blur on rows [by0..by1) for cols [dx0..dx1), respecting full-image mirror. */
+    int lx0 = dx0 - reach, lx1 = dx1 + reach;
+    for (int gy = by0; gy < by1; gy++) {
+        const float *crow = cover + (size_t)gy * w;
+        for (int gx = lx0; gx < lx1; gx++) line[gx - lx0] = crow[mirrored(gx, w)];
+        const float *mid = line + reach;
+        float *to = hblur + (size_t)(gy - by0) * dw;
+        float k0 = k[0];
+        for (int j = 0; j < dw; j++) to[j] = mid[j] * k0;
+        for (int i = 1; i <= reach; i++) {
+            const float *a = mid - i, *b = mid + i;
+            float f = k[i];
+            for (int j = 0; j < dw; j++) to[j] += (a[j] + b[j]) * f;
+        }
+    }
+
+    /* Vertical Gaussian blur on [dy0..dy1) + cosine over near pixels. */
+    double ab = 0.0, aa = 0.0, bb = 0.0;
+    float *out_row = line;
+    for (int gy = dy0; gy < dy1; gy++) {
+        const float *mid = hblur + (size_t)(gy - by0) * dw;
+        float k0 = k[0];
+        for (int j = 0; j < dw; j++) out_row[j] = mid[j] * k0;
+        for (int i = 1; i <= reach; i++) {
+            int m1 = mirrored(gy - i, h) - by0;
+            int m2 = mirrored(gy + i, h) - by0;
+            const float *a = hblur + (size_t)m1 * dw;
+            const float *b = hblur + (size_t)m2 * dw;
+            float f = k[i];
+            for (int j = 0; j < dw; j++) out_row[j] += (a[j] + b[j]) * f;
+        }
+        const uint8_t *nr = near + (size_t)(gy - dy0) * dw;
+        const float *tr = target + (size_t)gy * w + dx0;
+        for (int j = 0; j < dw; j++) {
+            if (nr[j]) {
+                double av = out_row[j], bv = tr[j];
+                ab += av * bv;
+                aa += av * av;
+                bb += bv * bv;
+            }
+        }
+    }
+    double denom = sqrt(aa * bb);
+    return ab / (denom > 1.0 ? denom : 1.0);
+}
+
+/* 8x8 symmetric eigendecomposition via Jacobi rotations (descending eigenvalues). */
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+static void eigh8_desc(const double *H, double *evals, double *V)
+{
+    double A[64];
+    memcpy(A, H, sizeof A);
+    memset(V, 0, sizeof(double) * 64);
+    for (int i = 0; i < 8; i++) V[i * 8 + i] = 1.0;
+
+    for (int sweep = 0; sweep < 50; sweep++) {
+        double off = 0.0;
+        for (int p = 0; p < 7; p++)
+            for (int q = p + 1; q < 8; q++)
+                off += A[p * 8 + q] * A[p * 8 + q];
+        if (off < 1e-30) break;
+        for (int p = 0; p < 7; p++) {
+            for (int q = p + 1; q < 8; q++) {
+                double apq = A[p * 8 + q];
+                if (fabs(apq) < 1e-16 * sqrt(fabs(A[p * 8 + p] * A[q * 8 + q]) + 1e-300)) continue;
+                double tau = (A[q * 8 + q] - A[p * 8 + p]) / (2.0 * apq);
+                double t = (tau >= 0.0) ? 1.0 / (tau + sqrt(1.0 + tau * tau))
+                                        : -1.0 / (-tau + sqrt(1.0 + tau * tau));
+                double c = 1.0 / sqrt(1.0 + t * t);
+                double s = t * c;
+                double app = A[p * 8 + p] - t * apq;
+                double aqq = A[q * 8 + q] + t * apq;
+                A[p * 8 + p] = app;
+                A[q * 8 + q] = aqq;
+                A[p * 8 + q] = A[q * 8 + p] = 0.0;
+                for (int r = 0; r < 8; r++) {
+                    if (r == p || r == q) continue;
+                    double arp = A[r * 8 + p], arq = A[r * 8 + q];
+                    A[r * 8 + p] = A[p * 8 + r] = c * arp - s * arq;
+                    A[r * 8 + q] = A[q * 8 + r] = s * arp + c * arq;
+                }
+                for (int r = 0; r < 8; r++) {
+                    double vrp = V[r * 8 + p], vrq = V[r * 8 + q];
+                    V[r * 8 + p] = c * vrp - s * vrq;
+                    V[r * 8 + q] = s * vrp + c * vrq;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < 8; i++) evals[i] = A[i * 8 + i];
+    /* Sort descending by eigenvalue. */
+    for (int i = 0; i < 7; i++) {
+        int best = i;
+        for (int j = i + 1; j < 8; j++)
+            if (evals[j] > evals[best]) best = j;
+        if (best != i) {
+            double tmp = evals[i]; evals[i] = evals[best]; evals[best] = tmp;
+            for (int r = 0; r < 8; r++) {
+                tmp = V[r * 8 + i]; V[r * 8 + i] = V[r * 8 + best]; V[r * 8 + best] = tmp;
+            }
+        }
+    }
+}
+
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+static double norm8(const double *a)
+{
+    double s = 0.0;
+    for (int i = 0; i < 8; i++) s += a[i] * a[i];
+    return sqrt(s);
+}
+
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+static double dot8(const double *a, const double *b)
+{
+    double s = 0.0;
+    for (int i = 0; i < 8; i++) s += a[i] * b[i];
+    return s;
+}
+
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+static double quad8(const double *s, const double *H, const double *g_h)
+{
+    double q = 0.0;
+    for (int i = 0; i < 8; i++) {
+        double hs = 0.0;
+        for (int j = 0; j < 8; j++) hs += H[i * 8 + j] * s[j];
+        q += 0.5 * s[i] * hs + s[i] * g_h[i];
+    }
+    return q;
+}
+
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+static double bound_step8(const double *x, const double *s, const double *low, const double *high, int *hits)
+{
+    double steps[8], least = INFINITY;
+    for (int i = 0; i < 8; i++) {
+        if (s[i] != 0.0) {
+            double a = (low[i] - x[i]) / s[i], b = (high[i] - x[i]) / s[i];
+            steps[i] = a > b ? a : b;
+        } else {
+            steps[i] = INFINITY;
+        }
+        if (steps[i] < least) least = steps[i];
+    }
+    if (hits) {
+        for (int i = 0; i < 8; i++) hits[i] = (steps[i] == least);
+    }
+    return least;
+}
+
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+static void lowest_parabola(double a, double b, double lo, double hi, double c, double *best_t, double *best_v)
+{
+    double places[3] = {lo, hi, 0.0};
+    int n = 2;
+    if (a != 0.0) {
+        double turn = -0.5 * b / a;
+        if (lo < turn && turn < hi) places[n++] = turn;
+    }
+    int bi = 0;
+    double bv = places[0] * (a * places[0] + b) + c;
+    for (int i = 1; i < n; i++) {
+        double v = places[i] * (a * places[i] + b) + c;
+        if (v < bv) { bv = v; bi = i; }
+    }
+    *best_t = places[bi];
+    *best_v = bv;
+}
+
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+static double inside_trust8(const double *uf, const double *s, const double *V, int rows,
+                            double radius, double alpha, double *p_out)
+{
+    const double EPS = 2.220446049250313e-16;
+    double suf[8];
+    for (int i = 0; i < 8; i++) suf[i] = s[i] * uf[i];
+    int full = s[7] > EPS * (double)rows * s[0];
+    if (full) {
+        double tmp[8];
+        for (int i = 0; i < 8; i++) tmp[i] = uf[i] / s[i];
+        for (int r = 0; r < 8; r++) {
+            double v = 0.0;
+            for (int c = 0; c < 8; c++) v += V[r * 8 + c] * tmp[c];
+            p_out[r] = -v;
+        }
+        if (norm8(p_out) <= radius) return 0.0;
+    }
+    double upper = norm8(suf) / radius, lower = 0.0;
+    if (full) {
+        double d2[8], q[8];
+        for (int i = 0; i < 8; i++) { d2[i] = s[i] * s[i]; q[i] = suf[i] / d2[i]; }
+        double sz = norm8(q), phi = sz - radius, slp = 0.0;
+        for (int i = 0; i < 8; i++) slp += suf[i] * suf[i] / (d2[i] * d2[i] * d2[i]);
+        slp = -slp / sz;
+        lower = -phi / slp;
+    } else if (alpha == 0.0) {
+        double g = sqrt(lower * upper);
+        alpha = 0.001 * upper > g ? 0.001 * upper : g;
+    }
+    for (int it = 0; it < 10; it++) {
+        if (alpha < lower || alpha > upper) {
+            double g = sqrt(lower * upper);
+            alpha = 0.001 * upper > g ? 0.001 * upper : g;
+        }
+        double q[8], slp = 0.0;
+        for (int i = 0; i < 8; i++) {
+            double den = s[i] * s[i] + alpha;
+            q[i] = suf[i] / den;
+            slp += suf[i] * suf[i] / (den * den * den);
+        }
+        double sz = norm8(q), phi = sz - radius;
+        slp = -slp / sz;
+        if (phi < 0.0) upper = alpha;
+        double ratio = phi / slp;
+        if (alpha - ratio > lower) lower = alpha - ratio;
+        alpha -= (phi + radius) * ratio / radius;
+        if (fabs(phi) < 0.01 * radius) break;
+    }
+    double tmp[8];
+    for (int i = 0; i < 8; i++) tmp[i] = suf[i] / (s[i] * s[i] + alpha);
+    for (int r = 0; r < 8; r++) {
+        double v = 0.0;
+        for (int c = 0; c < 8; c++) v += V[r * 8 + c] * tmp[c];
+        p_out[r] = -v;
+    }
+    double pn = norm8(p_out);
+    for (int i = 0; i < 8; i++) p_out[i] *= radius / pn;
+    return alpha;
+}
+
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+static double choose8(const double *x, const double *H, const double *g_h,
+                      const double *p_in, const double *ph_in, const double *d,
+                      double radius, const double *low, const double *high, double theta,
+                      double *step_out, double *step_h_out)
+{
+    int inside = 1;
+    for (int i = 0; i < 8; i++) {
+        double v = x[i] + p_in[i];
+        if (v < low[i] || v > high[i]) { inside = 0; break; }
+    }
+    if (inside) {
+        memcpy(step_out, p_in, sizeof(double) * 8);
+        memcpy(step_h_out, ph_in, sizeof(double) * 8);
+        return -quad8(ph_in, H, g_h);
+    }
+    int hits[8];
+    double stride = bound_step8(x, p_in, low, high, hits);
+    double r_h[8], r[8], p[8], p_h[8], xp[8];
+    for (int i = 0; i < 8; i++) {
+        r_h[i] = hits[i] ? -ph_in[i] : ph_in[i];
+        r[i] = d[i] * r_h[i];
+        p[i] = p_in[i] * stride;
+        p_h[i] = ph_in[i] * stride;
+        xp[i] = x[i] + p[i];
+    }
+    double a = dot8(r_h, r_h), b = dot8(p_h, r_h), c = dot8(p_h, p_h) - radius * radius;
+    double disc = b * b - a * c;
+    double q = -(b + copysign(sqrt(disc > 0.0 ? disc : 0.0), b));
+    double t1 = q / a, t2 = c / q;
+    double to_trust = t1 > t2 ? t1 : t2;
+    double to_bound = bound_step8(xp, r, low, high, NULL);
+    double r_stride = to_bound < to_trust ? to_bound : to_trust;
+    double first = 0.0, last = -1.0;
+    if (r_stride > 0.0) {
+        first = (1.0 - theta) * stride / r_stride;
+        last = (r_stride == to_bound) ? theta * to_bound : to_trust;
+    }
+    double r_value = INFINITY;
+    if (first <= last) {
+        double Hrh[8];
+        for (int i = 0; i < 8; i++) {
+            double s = 0.0;
+            for (int j = 0; j < 8; j++) s += H[i * 8 + j] * r_h[j];
+            Hrh[i] = s;
+        }
+        double pa = 0.5 * dot8(r_h, Hrh);
+        double pb = dot8(g_h, r_h) + dot8(p_h, Hrh);
+        lowest_parabola(pa, pb, first, last, quad8(p_h, H, g_h), &r_stride, &r_value);
+        for (int i = 0; i < 8; i++) {
+            r_h[i] = r_h[i] * r_stride + p_h[i];
+            r[i] = r_h[i] * d[i];
+        }
+    }
+    for (int i = 0; i < 8; i++) { p[i] *= theta; p_h[i] *= theta; }
+    double p_value = quad8(p_h, H, g_h);
+    double down_h[8], down[8], Hdh[8];
+    for (int i = 0; i < 8; i++) { down_h[i] = -g_h[i]; down[i] = d[i] * down_h[i]; }
+    to_trust = radius / norm8(down_h);
+    to_bound = bound_step8(x, down, low, high, NULL);
+    stride = to_bound < to_trust ? theta * to_bound : to_trust;
+    for (int i = 0; i < 8; i++) {
+        double s = 0.0;
+        for (int j = 0; j < 8; j++) s += H[i * 8 + j] * down_h[j];
+        Hdh[i] = s;
+    }
+    double down_value;
+    lowest_parabola(0.5 * dot8(down_h, Hdh), dot8(g_h, down_h), 0.0, stride, 0.0, &stride, &down_value);
+    if (p_value < r_value && p_value < down_value) {
+        memcpy(step_out, p, sizeof p);
+        memcpy(step_h_out, p_h, sizeof p_h);
+        return -p_value;
+    }
+    if (r_value < p_value && r_value < down_value) {
+        memcpy(step_out, r, sizeof r);
+        memcpy(step_h_out, r_h, sizeof r_h);
+        return -r_value;
+    }
+    for (int i = 0; i < 8; i++) {
+        step_out[i] = down[i] * stride;
+        step_h_out[i] = down_h[i] * stride;
+    }
+    return -down_value;
+}
+
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+static double soft_l1_loss(const float *f, int n, double f_scale)
+{
+    double sum = 0.0;
+    for (int i = 0; i < n; i++) {
+        double r = (double)f[i] / f_scale;
+        sum += sqrt(1.0 + r * r) - 1.0;
+    }
+    return f_scale * f_scale * sum;
+}
+
+/* Complete 8-parameter bounded_fit.solve loop for word_look in C (zero Python/NumPy dispatch). */
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+void solve_word(const float *const *fields, const int *widths, const int *heights,
+                const double *left, const double *top, int count, int pad,
+                int height, int width, int scale, const int *window,
+                const int *near, const float *want, int points,
+                double *x, const double *low, const double *high,
+                const double *scale_v, double f_scale, int most, const double *steps)
+{
+    static __thread float *sw_buf = NULL;
+    static __thread size_t sw_cap = 0;
+    int h = window[2] - window[0], w = window[3] - window[1];
+    size_t sz = (size_t)w * h;
+    size_t cneed = sz * scale * scale + 3 * sz + (size_t)w + 200;
+    size_t jneed = (size_t)points * 10;
+    size_t fneed = (size_t)points * 2;
+    size_t total = cneed + jneed + fneed;
+    if (total > sw_cap) {
+        free(sw_buf);
+        sw_buf = malloc(sizeof(float) * total);
+        sw_cap = sw_buf ? total : 0;
+    }
+    if (!sw_buf) return;
+    float *canvas = sw_buf, *J = canvas + cneed, *f = J + jneed, *f_new = f + points;
+
+    const double TOL = 1e-8;
+    const double NEAR = 1e-10;
+    for (int i = 0; i < 8; i++) {
+        double la = fabs(low[i]), ha = fabs(high[i]);
+        double lower = NEAR * (la > 1.0 ? la : 1.0);
+        double upper = NEAR * (ha > 1.0 ? ha : 1.0);
+        double dl = x[i] - low[i], dh = high[i] - x[i];
+        if (dl <= (dh < lower ? dh : lower)) x[i] = low[i] + lower;
+        else if (dh <= (dl < upper ? dl : upper)) x[i] = high[i] - upper;
+        if (x[i] < low[i] || x[i] > high[i]) x[i] = 0.5 * (low[i] + high[i]);
+    }
+
+    double g[8], G[64];
+    word_look_work(fields, widths, heights, left, top, count, pad, height, width, scale, window, x,
+                   near, want, points, f, NULL, f_scale, g, G, canvas, J, 0);
+    double cost = soft_l1_loss(f, points, f_scale);
+    word_look_work(fields, widths, heights, left, top, count, pad, height, width, scale, window, x,
+                   near, want, points, f, steps, f_scale, g, G, canvas, J, 1);
+
+    int looks = 1, done = 0, has_radius = 0;
+    double alpha = 0.0, radius = 1.0;
+
+    while (1) {
+        double v[8], dv[8], slope = 0.0;
+        for (int i = 0; i < 8; i++) {
+            v[i] = 1.0; dv[i] = 0.0;
+            if (g[i] < 0.0) { v[i] = high[i] - x[i]; dv[i] = -1.0; }
+            else if (g[i] > 0.0) { v[i] = x[i] - low[i]; dv[i] = 1.0; }
+            double gv = fabs(g[i] * v[i]);
+            if (gv > slope) slope = gv;
+            if (dv[i] != 0.0) v[i] /= scale_v[i];
+        }
+        if (!has_radius) {
+            double tmp[8];
+            for (int i = 0; i < 8; i++) tmp[i] = x[i] / scale_v[i] / sqrt(v[i]);
+            radius = norm8(tmp);
+            if (radius == 0.0) radius = 1.0;
+            has_radius = 1;
+        }
+        if (slope < TOL || done || looks >= most) return;
+
+        double d[8], g_h[8], H[64];
+        for (int i = 0; i < 8; i++) {
+            d[i] = sqrt(v[i]) * scale_v[i];
+            g_h[i] = d[i] * g[i];
+        }
+        for (int i = 0; i < 8; i++) {
+            for (int j = 0; j < 8; j++) H[i * 8 + j] = G[i * 8 + j] * d[i] * d[j];
+            H[i * 8 + i] += g[i] * dv[i] * scale_v[i];
+        }
+        double evals[8], V[64], s[8], uf[8];
+        eigh8_desc(H, evals, V);
+        for (int i = 0; i < 8; i++) s[i] = sqrt(evals[i] > 0.0 ? evals[i] : 0.0);
+        for (int i = 0; i < 8; i++) {
+            double vt = 0.0;
+            for (int r = 0; r < 8; r++) vt += V[r * 8 + i] * g_h[r];
+            uf[i] = vt / (s[i] > 1e-300 ? s[i] : 1e-300);
+        }
+        double theta = (1.0 - slope) > 0.995 ? (1.0 - slope) : 0.995;
+        double won = -1.0, cost_new = cost;
+        double new_x[8];
+        while (won <= 0.0 && looks < most) {
+            double p_h[8], p[8], step[8], step_h[8];
+            alpha = inside_trust8(uf, s, V, points + 8, radius, alpha, p_h);
+            for (int i = 0; i < 8; i++) p[i] = d[i] * p_h[i];
+            double hoped = choose8(x, H, g_h, p, p_h, d, radius, low, high, theta, step, step_h);
+            for (int i = 0; i < 8; i++) {
+                double nx = x[i] + step[i];
+                if (nx <= low[i]) nx = nextafter(low[i], high[i]);
+                else if (nx >= high[i]) nx = nextafter(high[i], low[i]);
+                new_x[i] = nx;
+            }
+            word_look_work(fields, widths, heights, left, top, count, pad, height, width, scale, window, new_x,
+                           near, want, points, f_new, NULL, f_scale, g, G, canvas, J, 0);
+            looks++;
+            double length = norm8(step_h);
+            int finite = 1;
+            for (int i = 0; i < points; i++) {
+                if (!isfinite(f_new[i])) { finite = 0; break; }
+            }
+            if (!finite) {
+                radius = 0.25 * length;
+                continue;
+            }
+            cost_new = soft_l1_loss(f_new, points, f_scale);
+            won = cost - cost_new;
+            double ratio = hoped > 0.0 ? won / hoped : (hoped == 0.0 && won == 0.0 ? 1.0 : 0.0);
+            double wider = ratio < 0.25 ? 0.25 * length
+                         : (ratio > 0.75 && length > 0.95 * radius ? 2.0 * radius : radius);
+            if ((won < TOL * cost && ratio > 0.25) || norm8(step) < TOL * (TOL + norm8(x))) {
+                done = 1;
+                break;
+            }
+            alpha *= radius / wider;
+            radius = wider;
+        }
+        if (won > 0.0) {
+            memcpy(x, new_x, sizeof new_x);
+            float *tmp = f; f = f_new; f_new = tmp;
+            cost = cost_new;
+            if (done || looks >= most) return;
+            word_look_work(fields, widths, heights, left, top, count, pad, height, width, scale, window, x,
+                           near, want, points, f, steps, f_scale, g, G, canvas, J, 1);
+        }
+    }
 }

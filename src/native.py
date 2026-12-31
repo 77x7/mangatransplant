@@ -89,6 +89,10 @@ def library():
     lib.shortlist_ascii.restype = d
     lib.score_tile_box.argtypes = [p, i, i, i, i, i, i, i, i, d, p, d]
     lib.score_tile_box.restype = d
+    lib.agreement_f32.argtypes = [p, p, i, i, d]
+    lib.agreement_f32.restype = d
+    lib.solve_word.argtypes = [p] * 5 + [i] * 5 + [p] * 3 + [i] + [p] * 4 + [d, i, p]
+    lib.solve_word.restype = None
     return lib
 
 
@@ -141,6 +145,16 @@ class Look:
         library().word_look(*self.head, p.ctypes.data, self.near.ctypes.data, self.want.ctypes.data, len(f),
                             f.ctypes.data, steps.ctypes.data, f_scale, g.ctypes.data, G.ctypes.data)
         return g, G
+
+    def solve(self, start, low, high, scale, f_scale, most, steps):
+        """Run bounded_fit.solve for this word entirely in C."""
+        x = np.array(start, dtype="f8", copy=True)
+        lo, hi = plain(low, "f8"), plain(high, "f8")
+        sc, st = plain(scale, "f8"), plain(steps, "f8")
+        library().solve_word(*self.head, self.near.ctypes.data, self.want.ctypes.data, len(self.want),
+                             x.ctypes.data, lo.ctypes.data, hi.ctypes.data, sc.ctypes.data,
+                             float(f_scale), int(most), st.ctypes.data)
+        return x
 
 
 def draw_field(field, matrix, shape, scale, border, gain, add):
@@ -389,6 +403,17 @@ def score_tile_box(tile, x, y, w, h, sigma, target, target_norm):
     return lib.score_tile_box(tc.__array_interface__["data"][0], tc.shape[0], tc.shape[1],
                               int(x), int(y), int(w), int(h), trg.shape[0], trg.shape[1],
                               float(sigma), trg.__array_interface__["data"][0], float(target_norm))
+
+
+def agreement_f32(cover, target, sigma):
+    """Exact block_type.agreement(cover, target, sigma) in C over tight dilated ink bbox."""
+    lib = library()
+    if not lib:
+        return None
+    cc = cover if (cover.dtype == np.float32 and cover.flags.c_contiguous) else np.ascontiguousarray(cover, dtype="f4")
+    tc = target if (target.dtype == np.float32 and target.flags.c_contiguous) else np.ascontiguousarray(target, dtype="f4")
+    return lib.agreement_f32(cc.__array_interface__["data"][0], tc.__array_interface__["data"][0],
+                             cc.shape[0], cc.shape[1], float(sigma))
 
 
 def cosine_f32(a, b, bb=None):

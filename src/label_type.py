@@ -62,7 +62,9 @@ def fitted(faces, text, guide, corners, height, outlined=False):
     boxes = [(x0, y0 + 0.12 * height, x1, y1 - 0.12 * height)]
     if (box := block_type.ink_box(guide, corners, height)) is not None:
         boxes.insert(0, box)
-    seen = [(max(block_type.glance(f, k, text, guide, b, target) or 0 for b in boxes), i) for i, (f, k) in enumerate(faces)]
+    levels = [block_type._glance_level(b, target) for b in boxes]
+    seen = [(max(block_type.glance(f, k, text, guide, b, target, prepared_level=lv) or 0
+                 for b, lv in zip(boxes, levels)), i) for i, (f, k) in enumerate(faces)]
     options = {}
     for look, i in sorted(seen, reverse=True)[:TRIED]:
         if look < 0.5:
@@ -494,17 +496,27 @@ def sharper_lines(page, sharp, ref, lines, records, covered, seen):
     for text, box, poly, height in lines:
         if (text, *box) in done or not 11 <= height <= 160:
             continue
-        zone = np.zeros(page.shape, "uint8")
-        cv2.fillConvexPoly(zone, np.asarray(poly, "int32") + np.int32(box[:2]), 1)
-        zone = cv2.dilate(zone, np.ones((2 * round(0.35 * height) + 1,) * 2, "uint8")) > 0
-        x, y, w, h = cv2.boundingRect(zone.astype("uint8"))
-        place = np.s_[y : y + h, x : x + w]
+        pts = np.asarray(poly, "int32") + np.int32(box[:2])
+        pad = round(0.35 * height)
+        px0, py0 = max(0, int(pts[:, 0].min()) - pad), max(0, int(pts[:, 1].min()) - pad)
+        px1 = min(page.shape[1], int(pts[:, 0].max()) + pad + 1)
+        py1 = min(page.shape[0], int(pts[:, 1].max()) + pad + 1)
+        if px1 <= px0 or py1 <= py0:
+            continue
+        local = np.zeros((py1 - py0, px1 - px0), "uint8")
+        cv2.fillConvexPoly(local, pts - np.int32([px0, py0]), 1)
+        local = cv2.dilate(local, np.ones((2 * pad + 1,) * 2, "uint8")) > 0
+        x, y, w, h = cv2.boundingRect(local.astype("uint8"))
+        if not w or not h:
+            continue
+        zone_local = local[y : y + h, x : x + w]
+        place = np.s_[py0 + y : py0 + y + h, px0 + x : px0 + x + w]
         # Very short lines have no record. In a drawing they are often no words at all.
         if (text, *box) not in known and (
-                len(re.sub(r"\W", "", text)) < 2 or (ref[place][zone[place]] > 215).mean() < 0.5):
+                len(re.sub(r"\W", "", text)) < 2 or (ref[place][zone_local] > 215).mean() < 0.5):
             continue
         better = sharpened_copy(out[place], sharp[place], ref[place])
-        use = zone[place] & seen[place] & ~covered[place] & (better != out[place])
+        use = zone_local & seen[place] & ~covered[place] & (better != out[place])
         if use.sum() > 30:
             out[place], count = np.where(use, better, out[place]), count + 1
     return out, count

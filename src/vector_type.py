@@ -407,14 +407,16 @@ class Fonts:
     def getlength(self, face, text):
         if not text:
             return 0.0
-        if len(text) == 1:
-            return self.glyph(face, text)[3]
-        if self.plain[face] and text.isascii():
-            return sum(round(self.glyph(face, ch)[3] * 64) for ch in text) / 64.0
-        key = (face, text)
+        f = self.faces[face]
+        if isinstance(f, ImageFont.FreeTypeFont):
+            if len(text) == 1:
+                return self.glyph(face, text)[3]
+            if self.plain[face] and text.isascii():
+                return sum(round(self.glyph(face, ch)[3] * 64) for ch in text) / 64.0
+        key = (face, id(f), text)
         val = self._length_cache.get(key)
         if val is None:
-            val = self.faces[face].getlength(text)
+            val = f.getlength(text)
             if len(self._length_cache) >= 8192:
                 self._length_cache.clear()
             self._length_cache[key] = val

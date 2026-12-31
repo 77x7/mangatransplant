@@ -5,6 +5,7 @@ touching lettering never gives them that, and used to stay a scan. Here each wor
 fitted as a unit, and one face must explain every line of the block together.
 """
 
+from collections import OrderedDict
 import gzip
 import copy
 import re
@@ -32,7 +33,7 @@ def clean_text(text):
     )
 
 
-@lru_cache(maxsize=1500)
+@lru_cache(maxsize=4096)
 def outline(fonts, face, ch):
     """Signed distance to one glyph's outline, in font raster units."""
     a, x, y, advance = fonts.glyph(face, ch)
@@ -50,7 +51,12 @@ def cut_word(fonts, face, text):
         {"i"} if plain_i(fonts, face) else set()
     ):
         return None
-    a, x, y, _ = fonts.glyph(face, text)
+    if fonts.plain[face] and text.isascii():
+        a, x, y, _ = fonts._plain_word(face, text)
+        if a is None:
+            return None
+    else:
+        a, x, y, _ = fonts.glyph(face, text)
     n, labels, stats, _ = cv2.connectedComponentsWithStats((a >= 96).astype("uint8"))
     ids = [k for k in range(1, n) if stats[k, 4] > 12]
     if len(ids) != len(text):
@@ -67,7 +73,7 @@ def cut_word(fonts, face, text):
     return [partial(measured, k) for k in sorted(ids, key=lambda k: stats[k, 0] + stats[k, 2] / 2)]
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=2048)
 def shaped_parts(fonts, face, text):
     """Split a shaped word into letters, so contextual alternates survive.
 
@@ -77,7 +83,7 @@ def shaped_parts(fonts, face, text):
     return letters and [measured() for measured in letters]
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=16384)
 def contextual(fonts, face, before, ch, after):
     """One letter as the font draws it between these neighbours."""
     before, after = (c if c.isalpha() else "" for c in (before, after))
@@ -87,8 +93,7 @@ def contextual(fonts, face, before, ch, after):
         if letters:
             field, x, y = letters[len(l)]()
             # A lone I can be wider than the I inside a word.
-            length = fonts.faces[face].getlength
-            return field, x - (length(l + "N") - length("N") if l else 0), y
+            return field, x - (fonts.getlength(face, l + "N") - fonts.getlength(face, "N") if l else 0), y
     return None
 
 
@@ -99,6 +104,14 @@ def remembered(fonts, key, look):
 
 
 LONE_I = "\ue049"  # An I in the form which the font only gives a lone one, with its bars, inside a word.
+_WORD_CACHE = OrderedDict()
+_WORD_CACHE_LIMIT = 2048
+
+
+@lru_cache(maxsize=1024)
+def _cap_height(fonts, face):
+    """Cap height of 'E' in font raster units, cached per (fonts, face)."""
+    return -Word(fonts, face, "E").top
 
 
 class Word:
@@ -106,43 +119,52 @@ class Word:
 
     def __init__(self, fonts, face, text):
         marked, text = text, text.replace(LONE_I, "I")
-        self.fonts, self.face, self.text = fonts, face, text
+        self.fonts, self.face, self.text, self.marked = fonts, face, text, marked
+        key = (fonts, face, id(fonts.faces[face]), marked)
+        cached = _WORD_CACHE.get(key)
+        if cached is not None:
+            _WORD_CACHE.move_to_end(key)
+            self.parts, self.pens, self.advance, self.left, self.right, self.top, self.bottom, self._gbox = cached
+            self.glyphs = self._gbox[0]
+            return
         self.glyphs = None
-        self.parts, self.pens = [], []
-        pen = 0.0
-        for i, ch in enumerate(text):
-            field, x, y, advance, _ = outline(fonts, face, ch)
-            if i and ch in "!?" and text[i - 1] in "!?":
-                # A font can draw !! as one form, closer than two single marks. The room before the
-                # second one only shows once it is there.
-                length = fonts.faces[face].getlength
-                pen = length(text[: i + 1]) - length(ch)
-            # Kerning comes from the shaped prefix, not from isolated advances.
-            self.parts.append((field, pen + x, y))
-            self.pens.append(pen)
-            pen = fonts.faces[face].getlength(text[: i + 1])
         shaped = shaped_parts(fonts, face, text)
-        core = re.search(r"[A-Za-z](?:.*[A-Za-z])?", text)
         if shaped:
-            self.parts = shaped
-        elif core and core[0] != text and (inner := shaped_parts(fonts, face, core[0])):
-            # Marks like ! have two islands, but must not cost the letters
-            # between them their contextual shapes.
-            start = fonts.faces[face].getlength(text[: core.start()])
-            self.parts[core.start() : core.end()] = [(f, x + start, y) for f, x, y in inner]
-        elif len(text) > 1:
-            # Touching letters cannot be cut from the whole word. Take each one
-            # from a short context, which selects the same alternate shape.
-            length = fonts.faces[face].getlength
+            self.parts = list(shaped)
+            self.pens = []
+            pen = fonts.getlength(face, text) if text else 0.0
+        else:
+            self.parts, self.pens = [], []
+            pen = 0.0
             for i, ch in enumerate(text):
-                if i and text[i - 1].isalpha() and ch.isalpha():
-                    # Measure the prefix inside a word. Its last letter can
-                    # have another width when nothing follows.
-                    self.pens[i] = length(text[:i] + "N") - length("N")
-                part = ch.isalpha() and contextual(
-                    fonts, face, text[i - 1 : i] if i else "", ch, text[i + 1 : i + 2])
-                if part:
-                    self.parts[i] = part[0], part[1] + self.pens[i], part[2]
+                field, x, y, advance, _ = outline(fonts, face, ch)
+                if i and ch in "!?" and text[i - 1] in "!?":
+                    # A font can draw !! as one form, closer than two single marks. The room before the
+                    # second one only shows once it is there.
+                    pen = fonts.getlength(face, text[: i + 1]) - fonts.getlength(face, ch)
+                # Kerning comes from the shaped prefix, not from isolated advances.
+                self.parts.append((field, pen + x, y))
+                self.pens.append(pen)
+                pen = fonts.getlength(face, text[: i + 1])
+            core = re.search(r"[A-Za-z](?:.*[A-Za-z])?", text)
+            if core and core[0] != text and (inner := shaped_parts(fonts, face, core[0])):
+                # Marks like ! have two islands, but must not cost the letters
+                # between them their contextual shapes.
+                start = fonts.getlength(face, text[: core.start()])
+                self.parts[core.start() : core.end()] = [(f, x + start, y) for f, x, y in inner]
+            elif len(text) > 1:
+                # Touching letters cannot be cut from the whole word. Take each one
+                # from a short context, which selects the same alternate shape.
+                n_len = fonts.getlength(face, "N")
+                for i, ch in enumerate(text):
+                    if i and text[i - 1].isalpha() and ch.isalpha():
+                        # Measure the prefix inside a word. Its last letter can
+                        # have another width when nothing follows.
+                        self.pens[i] = fonts.getlength(face, text[:i] + "N") - n_len
+                    part = ch.isalpha() and contextual(
+                        fonts, face, text[i - 1 : i] if i else "", ch, text[i + 1 : i + 2])
+                    if part:
+                        self.parts[i] = part[0], part[1] + self.pens[i], part[2]
         for i in (i for i, c in enumerate(marked) if c == LONE_I):
             field, x, y, advance, _ = outline(fonts, face, "I")
             old, left, _ = self.parts[i]
@@ -150,17 +172,22 @@ class Word:
             self.parts[i] = field, left, y
             self.parts[i + 1 :] = [(f, at + wider, down) for f, at, down in self.parts[i + 1 :]]
             pen += wider
-        self.marked = marked
         self.advance = pen
         self.left = min(x for _, x, _ in self.parts) + PAD
         self.right = max(x + f.shape[1] for f, x, _ in self.parts) - PAD
         self.top = min(y for _, _, y in self.parts) + PAD
         self.bottom = max(y + len(f) for f, _, y in self.parts) - PAD
+        self._gbox = [None]
+        _WORD_CACHE[key] = (self.parts, self.pens, self.advance, self.left, self.right, self.top, self.bottom, self._gbox)
+        if len(_WORD_CACHE) > _WORD_CACHE_LIMIT:
+            _WORD_CACHE.popitem(last=False)
 
     def prepared(self):
         """The same letters for the compiled drawing."""
         if self.glyphs is None or self.glyphs.parts is not self.parts:
             self.glyphs = native.Glyphs(self.parts)
+            if hasattr(self, "_gbox") and self._gbox[0] is None and self.glyphs.parts is self.parts:
+                self._gbox[0] = self.glyphs
         return self.glyphs
 
     def draw(self, p, shape, shifts=None, scale=2, only=None, window=None):
@@ -248,13 +275,19 @@ def refine(word, target, start, sigma, room, scale=2, rounds=2):
         scale = final if turn == rounds - 1 else 1
         # Compare inside the white keyline. Art beyond it is not evidence.
         drawn = word.draw(p[:7], target.shape, scale=scale)
-        y, x = np.where(cv2.dilate(drawn, np.ones((9, 9), "uint8")) > 0.3)
+        dilated = cv2.dilate(drawn, np.ones((9, 9), "uint8")) > 0.3
+        y, x = np.where(dilated)
         if not len(y):
             return None
         sl = np.s_[max(0, y.min()) : y.max() + 1, max(0, x.min()) : x.max() + 1]
         window = [int(k) for k in (sl[0].start, sl[1].start, sl[0].stop, sl[1].stop)]
-        near = (cv2.dilate(drawn, np.ones((9, 9), "uint8")) > 0.3)[sl]
+        near = dilated[sl]
         want = target[sl][near]
+
+        if native.library():
+            look = native.Look(word.prepared(), target.shape, scale, window, near, want, PAD)
+            p = look.solve(p, low, high, STEPS * 8, 0.2, 10 if scale > 1 else 5, STEPS)
+            continue
 
         last = [None, None]
 
@@ -273,16 +306,15 @@ def refine(word, target, start, sigma, room, scale=2, rounds=2):
             columns = [(error(q + s) - base) / d for s, d in reversed(list(zip(np.diag(STEPS), STEPS)))]
             return np.stack(columns[::-1], 1)
 
-        slopes = None
-        if native.library():
-            look = native.Look(word.prepared(), target.shape, scale, window, near, want, PAD)
-            error, slopes = look.error, lambda q, f: look.slopes(q, f, STEPS, 0.2)
         p = bounded_fit.solve(error, p, jacobian, low, high, scale=STEPS * 8, f_scale=0.2,
-                              most=10 if scale > 1 else 5, slopes=slopes)
+                              most=10 if scale > 1 else 5)
     return p
 
 
 def agreement(cover, target, sigma):
+    score = native.agreement_f32(cover, target, sigma)
+    if score is not None:
+        return score
     near = cv2.dilate(cover, np.ones((9, 9), "uint8")) > 0.3
     return cosine(blurred(cover, sigma)[near], target[near])
 
@@ -393,29 +425,39 @@ def forms(fonts, face, text):
     return [t for t in dict.fromkeys(options) if set(t) <= fonts.chars[face] | {" "}]
 
 
-def glance(fonts, face, text, guide, box, target, slope=0.0):
-    """A cheap template score, used only to shorten the list of faces."""
+def _glance_level(box, target, slope=0.0):
+    """Precompute the levelled reference crop and its squared norm for glance()."""
     x0, top, x1, base = box
     x0, x1 = int(x0), int(x1)
     t, b = max(0, round(top)), min(len(target), round(base) + 1)
-    # Follow the baseline so a tilted line compares like a level one.
-    shear = np.float32([[1, 0, 0], [slope, 1, -slope * (x0 + x1) / 2]])
-    level = cv2.warpAffine(target.astype("f"), shear, target.shape[::-1],
-                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)[t:b, x0:x1]
+    if slope == 0.0:
+        level = np.ascontiguousarray(target[t:b, x0:x1], dtype="f4")
+    else:
+        # Follow the baseline so a tilted line compares like a level one.
+        shear = np.float32([[1, 0, 0], [slope, 1, -slope * (x0 + x1) / 2]])
+        level = np.ascontiguousarray(
+            cv2.warpAffine(target.astype("f"), shear, target.shape[::-1],
+                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)[t:b, x0:x1],
+            dtype="f4",
+        )
     if min(level.shape) < 5:
+        return None
+    return level, float(np.sum(level * level)), x1 - x0, max(1, b - t)
+
+
+def glance(fonts, face, text, guide, box, target, slope=0.0, *, prepared_level=None):
+    """A cheap template score, used only to shorten the list of faces."""
+    prep = _glance_level(box, target, slope) if prepared_level is None else prepared_level
+    if prep is None:
         return
+    level, level_norm, bw, bh = prep
+    dst_h, dst_w = level.shape
     core = text.strip(".,!?-' ") or text
     best = None
     for form in forms(fonts, face, core):
-        layout = fonts.layout(face, form)
-        if layout is None:
+        score = fonts.score_layout(face, form, bw, bh, 0.6, 1.65, dst_w, dst_h, level, level_norm, fixed5=0, sigma=1.2)
+        if score is None:
             continue
-        tile = layout[0]
-        ratio = (x1 - x0) * len(tile) / (max(1, b - t) * tile.shape[1])
-        if not 0.6 < ratio < 1.65:
-            continue
-        stamp = cv2.resize(tile, level.shape[::-1], interpolation=cv2.INTER_AREA)
-        score = cosine(blurred(stamp.astype("f"), 1.2), level)
         best = max(best or 0, score)
     return best
 
@@ -437,7 +479,7 @@ def fit_line(fonts, face, text, guide, box, target, slope=0.0, scale=2, rounds=2
         best = None
         line = Word(fonts, face, form)
         mixed = text.upper() != text
-        cap = -Word(fonts, face, "E" if "E" in fonts.chars[face] and not mixed else form).top
+        cap = _cap_height(fonts, face) if "E" in fonts.chars[face] and not mixed else -line.top
         # The measured box spans letters only, not marks at either end. A tall
         # parenthesis, ! or ? may or may not have been counted, so compare both.
         for extra in ("", "()!?") if set(form) & set("()!?") else ("",):
@@ -501,12 +543,12 @@ def fit_words(line, p, target, slack=1.0, elastic=False):
     """Release each word from the line, then each letter from its word."""
     result = []
     fonts, face = line.fonts, line.face
-    height = p[3] * -Word(fonts, face, "E").top if "E" in fonts.chars[face] else 20
+    height = p[3] * _cap_height(fonts, face) if "E" in fonts.chars[face] else 20
     pos = 0
     drift = 0.0
     for token, marked in zip(line.text.split(" "), line.marked.split(" ")):
         word = Word(fonts, face, marked)
-        run = p[2] * fonts.faces[face].getlength(line.text[:pos])
+        run = p[2] * fonts.getlength(face, line.text[:pos])
         x, y = p[0] + run, p[1] + p[6] * run
         pos += len(token) + 1
         room = np.array(
@@ -1127,8 +1169,15 @@ def as_drawn(score, p):
     return score - 0.03 * abs(float(p[5])) - 0.04 * abs(float(p[4]))
 
 
-def rank(group, ref, faces, fine=True):
-    """Give every line of a block one vote on the face, so a single word cannot choose."""
+_PREPARED_CACHE = OrderedDict()
+
+
+def _prepare_group(group, ref):
+    key = (id(ref), ref.shape, tuple((r["box"], r["readings"][0], r["h"], len(r["polys"])) for r in group))
+    hit = _PREPARED_CACHE.get(key)
+    if hit is not None and hit[0] is ref:
+        _PREPARED_CACHE.move_to_end(key)
+        return hit[1]
     prepared = []
     for row in group:
         x, y, u, v = row["box"]
@@ -1138,16 +1187,33 @@ def rank(group, ref, faces, fine=True):
             continue
         slope = float(np.median([poly_slope(p) for p in row["polys"]]))
         prepared.append((row, guide, box, lettering_only(guide, row["poly"]), slope))
+    _PREPARED_CACHE[key] = (ref, prepared)
+    if len(_PREPARED_CACHE) > 8:
+        _PREPARED_CACHE.popitem(last=False)
+    return prepared
+
+
+def rank(group, ref, faces, fine=True):
+    """Give every line of a block one vote on the face, so a single word cannot choose."""
+    prepared = _prepare_group(group, ref)
     letters = [sum(c.isalpha() for c in r["readings"][0]) for r, *_ in prepared]
     if sum(letters) < (6 if len(faces) > 4 else 3):
         return prepared, []
 
-    def total(call, pool):
+    levels = [_glance_level(box, target, slope) for _, _, box, target, slope in prepared]
+
+    def total(call, pool, with_level=False):
         scored = []
         for fonts, face in pool:
-            values = [
-                call(fonts, face, r["readings"][0], *rest) for r, *rest in prepared
-            ]
+            if with_level:
+                values = [
+                    glance(fonts, face, r["readings"][0], *rest, prepared_level=lv)
+                    for (r, *rest), lv in zip(prepared, levels)
+                ]
+            else:
+                values = [
+                    call(fonts, face, r["readings"][0], *rest) for r, *rest in prepared
+                ]
             found = [v is not None for v in values]
             if np.dot(letters, found) < 0.6 * sum(letters):
                 # Wildly different widths, or missing glyphs, in most lines.
@@ -1157,7 +1223,7 @@ def rank(group, ref, faces, fine=True):
             scored.append((float(np.average(values, weights=letters)), fonts, face))
         return sorted(scored, key=lambda s: -s[0])
 
-    short = total(glance, faces)[:9]
+    short = total(glance, faces, with_level=True)[:9]
     coarse = total(lambda *a: fit_line(*a, scale=1, rounds=1), [s[1:] for s in short])
     if not fine:
         return prepared, coarse
@@ -1401,7 +1467,7 @@ def clear_ghosts(guide, out, cover, poly, allowed, fixed):
 
 def finish_line(fonts, face, words, p, guide, out, allowed, owned):
     """Add the dots after a line which OCR did not report."""
-    cap = p[3] * -Word(fonts, face, "E").top
+    cap = p[3] * _cap_height(fonts, face)
     cover = np.max([w[-1] for w in words], axis=0)
     text = words[-1][0].text
     if text[-1:] in ".!?-," or "." not in fonts.chars[face]:
@@ -1453,7 +1519,7 @@ def measured_dashes(text, line, p, guide):
     if len(kinds) < 2 or text.upper() == text or not (text[0] in "-–—" or text[-1] in "-–—"):
         return text
     n, _, stats, centers = cv2.connectedComponentsWithStats((guide < 128).astype("uint8"))
-    cap = p[3] * -Word(fonts, face, "E").top
+    cap = p[3] * _cap_height(fonts, face)
     result = list(text)
     letters = [i for i, c in enumerate(line.text) if c.isalnum()]
     for edge, i, side in ((0, letters[0], -1), (-1, letters[-1], 1)):
@@ -2021,7 +2087,7 @@ def finish_marks(engine, ref, image, lines, records, allowed, owned):
         if not fit or fit[0] < 0.75:
             continue
         _, line, p = fit
-        cap = p[3] * -Word(fonts, face, "E").top
+        cap = p[3] * _cap_height(fonts, face)
         found = []
         used = set()
         # The fitted line predicts where every mark must be.
