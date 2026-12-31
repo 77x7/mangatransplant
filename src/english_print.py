@@ -11,6 +11,7 @@ import hashlib
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import cv2
@@ -19,6 +20,7 @@ import numpy as np
 MODEL = "4x_MangaJaNai_1200p_V1_ESRGAN_70k.pth"
 CACHE = Path(os.environ.get("MT_ENLARGED_CACHE", Path.home() / ".cache/mangatransplant/enlarged"))
 KEPT = 600  # Pages. A chapter has about 20, each of some megabytes.
+IN_USE = 6 * 3600  # Seconds. What a job asked for so lately may still be read by it, however many there are.
 HARD = 1.8
 TALLEST = 1500  # A larger page is no scan which needs this.
 
@@ -39,14 +41,37 @@ def prepare(paths):
     """Enlarge the pages which are not yet in the cache. Without a graphics card or model nothing happens."""
     if weights() is None:
         return
-    missing = [p for p in paths if (page := cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)) is not None
-               and page.shape[0] <= TALLEST and not place(page).is_file()]
+    wanted, missing = {}, []
+    for p in paths:
+        page = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+        if page is None or page.shape[0] > TALLEST:
+            continue
+        wanted[p] = place(page)
+        try:
+            os.utime(wanted[p])  # Another job clears away what was not used for the longest time.
+        except FileNotFoundError:
+            missing.append(p)
     if missing:
         # In a process of its own, because a graphics card session cannot be split among workers.
         done = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), *map(str, missing)],
                               capture_output=True, text=True, check=False)
         if done.returncode:
             print("English is not enlarged:", (done.stderr.strip().splitlines() or ["unknown"])[-1][:200], flush=True)
+    if lost := sum(not file.is_file() for file in wanted.values()):
+        print(f"{lost} of {len(wanted)} English pages are not enlarged", flush=True)
+
+
+def clear_old():
+    """Remove what was not used for the longest time, but nothing a job may still need."""
+    files = []
+    for path in CACHE.glob("*.png"):
+        try:
+            files.append((path.stat().st_mtime, path))
+        except FileNotFoundError:
+            continue
+    for used, path in sorted(files, reverse=True)[KEPT:]:
+        if time.time() - used > IN_USE:
+            path.unlink(missing_ok=True)
 
 
 def laid(pages, warp, shape):
@@ -108,9 +133,7 @@ def main(paths):
             part = target.with_name(f"{target.stem}.{os.getpid()}.png")
             cv2.imwrite(str(part), big, [cv2.IMWRITE_PNG_COMPRESSION, 3])
             part.replace(target)
-        old = sorted(CACHE.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)[KEPT:]
-        for path in old:
-            path.unlink(missing_ok=True)
+        clear_old()
 
 
 if __name__ == "__main__":

@@ -738,3 +738,22 @@ def audit_print(source, guide, output, letters, prints=None):
             continue
         (issues if pixels >= 1200*(len(source)/2100)**2 else warnings).append(item)
     return issues, warnings
+
+
+def false_lines(image, ref, source):
+    """Thin dark lines which neither the scan nor the foreign print has, such as the wavy edge of an old fill.
+
+    The foreign print is asked only where it shows the same as English. Elsewhere its own words stand.
+    """
+    soft = lambda what: cv2.GaussianBlur(what.astype("f"), (0, 0), 3)
+    same = cv2.erode((np.abs(soft(source) - soft(ref)) < 22).astype("uint8"), np.ones((9, 9), "uint8")) > 0
+    dark = lambda what: cv2.subtract(cv2.medianBlur(what, 9), what)
+    near = lambda what: cv2.dilate(dark(what), np.ones((5, 5), "uint8"))
+    ref = np.clip(ref, 0, 255).astype("uint8")
+    line = (dark(image) > 45) & (near(ref) < 40) & ~(same & (near(source) > 40))
+    # It is often broken. A line is long and thin, and grain is neither.
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(line.astype("uint8"), np.ones((3, 3), "uint8")))
+    ink, long = np.bincount(labels[line], minlength=n), np.hypot(stats[:, 2], stats[:, 3])
+    good = (long >= 14) & (ink >= 0.5 * long) & (ink < 3 * long)
+    good[0] = False
+    return good[labels] & line

@@ -7909,7 +7909,8 @@ def whole_end_lines(gray, rows):
     return cut
 
 
-END_PLATE = re.compile(r"to be continue|next chapter|continued|final chapter|^\W*the end\W*$", re.I)
+# Often only its first letters are read, such as "To be con".
+END_PLATE = re.compile(r"to be continue|^\W*to be con(?:t(?:i(?:nu?)?)?)?\W*$|next chapter|continued|final chapter|^\W*the end\W*$", re.I)
 # When replacing one English lettering pass with another, the source may retain the
 # series logo on the final plate. It is artwork/title branding, not a leftover line.
 SAME_LANGUAGE_END_PLATE = re.compile(END_PLATE.pattern + r"|^\W*one\s+piece\W*$", re.I)

@@ -102,13 +102,15 @@ def small_print(ours, ref, report):
     return found
 
 
-def spoiled(ours, base, ref, seen, english, least=250, shades=None):
+def spoiled(ours, base, ref, seen, english, least=250, shades=None, source=None):
     """Where the finishing pass left the page worse than it was: washed out tone, flat grey, torn lines."""
     free = seen.copy()
     for text, (x, y, u, v) in english:  # Type which was set anew is compared letter by letter.
         if check.words(text):
             free[max(0, y - 12) : v + 12, max(0, x - 12) : u + 12] = False
     worse = retype.harmed(ours, base, ref) & free
+    if source is not None and worse.any():  # A fill with a wavy edge is no measure for the new one.
+        worse &= ~qa.grow(qa.false_lines(base, ref, source), 8)
     grey = retype.flat_grey(ours) & ~retype.flat_grey(base) & seen
     if shades is not None:
         grey &= ~shades
@@ -324,7 +326,7 @@ def judged(job):
     found += check.broken(ours, ref.astype("uint8"), records + kept, read, english, source)
     strip = qa.grow(retype.foreign_plate(ours.shape, job["source_read"]), 70)  # Taken away on purpose.
     found += spoiled(ours, base, ref.astype("uint8"), seen & ~strip, english,
-                     shades=printed_shades(ours, ref.astype("uint8"), source, job["retype"].get("titles") or ()))
+                     shades=printed_shades(ours, ref.astype("uint8"), source, job["retype"].get("titles") or ()), source=source)
     found += check.torn(ours, ref.astype("uint8"), source, seen,
                         [b for t, b in english if check.words(t)])
     odd = check.spelling(records, job["known"])

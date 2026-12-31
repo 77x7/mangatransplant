@@ -122,8 +122,10 @@ def spots(old, new, ref, source, seen, kept=(), covered=None):
     softness = [np.maximum(0, np.minimum(other, np.maximum(crisp, own)) - own) * same * SOFTNESS for own, other in (hard, hard[::-1])]
     smear = np.fmax(0.42, usual(greys(source), free & judge) + 0.12)
     fits = [[np.maximum(0, np.maximum(look - most, least - look) - 8) * np.where(free, 0.5, 1) for look in image] for image in looks]
-    trials = [[fit + np.abs(image[0] - print_) * print_counts * 0.6 + np.maximum(0, mid - smear) * 90 * same + price for fit in own]
-              for own, image, mid, price in zip(fits, looks, grey, softness)]
+    # The wavy edge of an old fill is too thin to count in a softened picture.
+    false = [qa.false_lines(image, ref, source) * 255.0 for image in (old, new)]
+    trials = [[fit + np.abs(image[0] - print_) * print_counts * 0.6 + np.maximum(0, mid - smear) * 90 * same + price + wrong for fit in own]
+              for own, image, mid, price, wrong in zip(fits, looks, grey, softness, false)]
     found = []
     for k in range(1, n):
         x, y, w, h = (int(c) for c in stats[k][:4])

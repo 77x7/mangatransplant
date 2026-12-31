@@ -163,7 +163,7 @@ def without_traces(page, source, ref, hidden):
 
     hidden marks its closing strip, behind which only our own page around a trace can tell.
     """
-    black = cv2.dilate(np.clip(ref, 0, 255).astype("uint8"), np.ones((5, 5), "uint8")) < 16
+    black = (cv2.dilate(np.clip(ref, 0, 255).astype("uint8"), np.ones((5, 5), "uint8")) < 16) & ~hidden
     ours = qa.grow(cv2.absdiff(page, source) > 60, 4)
     dim = hidden & (cv2.GaussianBlur(page.astype("f"), (0, 0), 8) < 14) & (page < 40)
     return np.where(ours & (black & (page < 80) | dim), 0, page).astype("uint8")
@@ -246,19 +246,26 @@ def joined_lines(page, area, reach=90):
 def strip_of(ref, lines, rim=7):
     """Where the black closing strip of the English scan lies, with its words and its rim."""
     out = np.zeros(ref.shape, bool)
-    n, labels, stats, _ = cv2.connectedComponentsWithStats((ref < 80).astype("uint8"))
+    # On a dark drawing everything around the strip is dark as well. Only the strip itself is evenly black.
+    even = cv2.dilate(np.clip(ref, 0, 255).astype("uint8"), np.ones((3, 3), "uint8")) < 30
+    loose, tight = (cv2.connectedComponents(dark.astype("uint8")) for dark in (ref < 80, even))
     for i in plate_lines(ref.shape, lines):
         x, y, u, v = (max(0, int(c)) for c in lines[i][1])
-        inside = np.bincount(labels[y:v, x:u].ravel(), minlength=n)
-        inside[0] = 0
-        if not inside.any():
-            continue
-        strip = (labels == inside.argmax()).astype("uint8")
-        outlines, _ = cv2.findContours(strip, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        cv2.drawContours(strip, outlines, -1, 1, -1)
-        # A drawn line can touch the strip. It is thin, and the strip is not.
-        strip = cv2.morphologyEx(strip, cv2.MORPH_OPEN, np.ones((21, 21), "uint8"))
-        out |= qa.grow(strip > 0, rim)
+        found = []
+        for n, labels in (loose, tight):
+            inside = np.bincount(labels[y:v, x:u].ravel(), minlength=n)
+            inside[0] = 0
+            if not inside.any():
+                continue
+            strip = (labels == inside.argmax()).astype("uint8")
+            outlines, _ = cv2.findContours(strip, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(strip, outlines, -1, 1, -1)
+            # A drawn line can touch the strip. It is thin, and the strip is not.
+            found.append(cv2.morphologyEx(strip, cv2.MORPH_OPEN, np.ones((21, 21), "uint8")) > 0)
+        if len(found) == 2 and found[0].sum() > 3 * found[1].sum() and found[1][y:v, x:u].mean() > 0.8:
+            found[0] = qa.grow(found[1], 1)
+        if found:
+            out |= qa.grow(found[0], rim)
     return out
 
 
@@ -450,6 +457,7 @@ def open_plate(page, ref, source, rows, lines, seen=None):
     # Beside the plate English shows what belongs there. The repair which agrees with it stays.
     soft = [cv2.GaussianBlur(i.astype("f"), (0, 0), 2) for i in (page, ref)]
     unknown = qa.grow(zone(page.shape, lines, 1.9, 0.9), 3)
+    unknown |= strip_of(ref, lines)  # It can reach far beyond its words, and its black is no drawing.
     if seen is not None:
         unknown |= ~seen  # The English scan ends before the page does.
     wrong = qa.grow(np.abs(soft[0] - soft[1]) > 28, 5) | unknown

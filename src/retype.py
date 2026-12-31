@@ -746,7 +746,7 @@ def harmed(page, original, guide, lent=None):
     return out
 
 
-def true_tone(guide, source, untouched, step=8, least=1500):
+def true_tone(guide, source, untouched, step=8, least=1500, darkest=140):
     """The tone each shade of the English scan has in the sharp print, learned where the page still is that print.
 
     A light screen can be ten levels lighter in the scan. Returns the tone and where it is known.
@@ -756,7 +756,7 @@ def true_tone(guide, source, untouched, step=8, least=1500):
     calm &= cv2.erode(untouched.astype("uint8"), np.ones((25, 25), "uint8")) > 0
     bins = (wide / step).astype(int)
     target, known = wide.copy(), np.zeros(guide.shape, bool)
-    for k in range(140 // step, 240 // step + 1):
+    for k in range(darkest // step, 240 // step + 1):
         here = bins == k
         learn = here & calm
         if learn.sum() < least:
@@ -1706,16 +1706,23 @@ def crisp(page, ref, lines, fixed, source=None):
     return out
 
 
-def without_end_matter(source, art, ref, hidden, shown, words):
-    """The foreign page with the drawing of the English one where its end matter hid it (hidden), in the dots of its print."""
+def without_end_matter(source, art, ref, hidden, shown, words, grain=None):
+    """The foreign page with the drawing of the English one where its end matter hid it (hidden), in the dots of its print.
+
+    grain marks dark grain, where art has the tone of the print already and no dots to fit.
+    """
+    given = art
     ref = np.clip(ref, 0, 255).astype("uint8")
     bare, lettered = shown & ~hidden & ~words, words & ~hidden
     if bare.sum() > 20000:
         tones = print_tones(ref, source, bare)
         art = screen_run.toned(like_print(art.astype("uint8"), source, bare, ref), source, ref, lettered | hidden, tones)
+    if grain is not None:
+        art = np.where(grain, given, art).astype("uint8")
     out = closing.without_end_matter(source, hidden, art, shown)
     if bare.sum() > 20000:
-        out, _ = screen_run.fill(source, ref, out, hidden & shown, lettered, tones)
+        filled, _ = screen_run.fill(source, ref, out, hidden & shown, lettered, tones)
+        out = filled if grain is None else np.where(grain, out, filled)
     return out
 
 
@@ -1787,6 +1794,92 @@ def end_words(source, rows, page, story=()):
     return words if (source[around] > 200).mean() < 0.95 else None
 
 
+def dark_grain(source, ref, hidden):
+    """Where what is hidden stands on dark grain, such as water at night. closing.grainy asks for much stronger grain.
+
+    Only the dark ground around it is asked. Solid black is smooth, and beside line art or a light screen most is light.
+    """
+    free = ~qa.grow(hidden, 6)
+    wide = cv2.GaussianBlur(np.asarray(ref, "f"), (0, 0), 8)
+    dark = (free & (wide < 110)).astype("f")
+    rough = np.abs(source.astype("f") - cv2.medianBlur(source, 5)) * dark
+    # In the middle of a wide gap only the print further away can tell.
+    near = lambda what: cv2.blur(what, (81, 81)) + 0.05 * cv2.blur(what, (301, 301))
+    share = near(dark) / np.maximum(near(free.astype("f")), 1e-3)
+    much = near(rough) / np.maximum(near(dark), 1e-3)
+    grain = (share > 0.6) & (much > 5) & (much < 28)  # Rain and dense hatching are drawn, and the enlarged scan has them sharp.
+    # Hatched hair and folds have solid black between their strokes. Grain is everywhere.
+    solid = (cv2.dilate(source, np.ones((7, 7), "uint8")) < 30) * dark
+    # Between white splashes the ground is hard to tell, so a dark area which is mostly grain is all grain.
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((hidden & (wide < 110)).astype("uint8"))
+    out = np.zeros(hidden.shape, bool)
+    for k in range(1, n):
+        x, y, w, h, size = (int(c) for c in stats[k])
+        box = np.s_[max(0, y - 60) : y + h + 60, max(0, x - 60) : x + w + 60]
+        own = labels[box] == k
+        if size > 1000 and grain[box][own].mean() > 0.6 and solid[box].sum() < 0.25 * dark[box].sum():
+            out[box] |= own
+    return out
+
+
+def with_grain(clean, source, ref, hidden, shown, grain):
+    """clean with real print where grain was covered. Neither the soft scan nor the drawing model has any.
+
+    Pieces from places near by which look alike in the scan are joined there. What the scan hides as well
+    is looked up by the tone which was drawn.
+    """
+    import print_quilt
+
+    hole = hidden & grain
+    if not hole.any():
+        return clean
+    away = shown & ~qa.grow(hidden, 6)
+    target, known = true_tone(ref, source, away, darkest=0)
+    if not known.any():
+        return clean
+    soft = lambda image: cv2.GaussianBlur(np.asarray(image, "f"), (0, 0), 4)
+    wide = soft(ref)
+    shades = np.arange(0, 256, 4)
+    tones = [np.median(target[known & (np.abs(wide - k) < 4)]) if (known & (np.abs(wide - k) < 4)).any() else k for k in shades]
+    drawn = np.interp(soft(clean), np.maximum.accumulate(tones), shades)
+    # The drawing model makes plain black out of dark grain. There it is as dark as what is dark around it.
+    dark = (away & (wide < 110)).astype("f")
+    share = cv2.GaussianBlur(dark, (0, 0), 40)
+    around = cv2.GaussianBlur(np.asarray(ref, "f") * dark, (0, 0), 40) / np.maximum(share, 1e-3)
+    drawn = np.where((drawn < 110) & (share > 0.02), np.maximum(drawn, around), drawn)
+    guide = np.where(shown, ref, drawn).clip(0, 255).astype("uint8")
+    bare = away & known & (np.abs(soft(source) - target) < 14)
+    bare = cv2.erode(bare.astype("uint8"), np.ones((5, 5), "uint8")) > 0
+    out, real = print_quilt.rebuild(source, guide, clean, hole, bare)
+    out = np.where(real, out, clean).astype("uint8")
+    # No other place has the same specks. There the grain is looked up without them, and they stay as they are.
+    calm = cv2.medianBlur(guide, 21)
+    marks = qa.grow(cv2.absdiff(guide, calm) > 45, 2)
+    more, filled = print_quilt.rebuild(source, calm, out, hole & ~real & ~marks, bare)
+    return np.where(filled, more, out).astype("uint8")
+
+
+def too_pale(page, source, rows, lines, ref, shown):
+    """Where the closing words stood if they and the words beside them were painted over much paler than English shows it."""
+    marks = [r for r in rows if r["y"] > 0.82 * len(source) and transplant.SRC_END.search(r["text"])]
+    if not marks:
+        return None
+    words, none = np.zeros(source.shape, bool), np.zeros(source.shape, bool)
+    for r in marks:
+        x, y, u, v = (round(max(0, k)) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+        words[y:v, x:u] = True
+    none[0, 0] = True
+    plate = closing.plate_lines(source.shape, lines)
+    hidden, _ = closing.end_matter(source, none, rows, [r[1] for k, r in enumerate(lines) if k not in plate])
+    target, known = true_tone(ref, source, shown & (cv2.absdiff(page, source) < 24), darkest=0)
+    here = hidden & known & shown
+    here[:20, :20] = False
+    if here.sum() < 3000:
+        return None
+    paler = (cv2.GaussianBlur(page.astype("f"), (0, 0), 4) - target)[here]
+    return words if (np.abs(paler) > 12).mean() > 0.4 and paler.mean() > 6 else None
+
+
 def before_the_end(source, rows, lines, ref, seen, enlarged, page):
     """(the foreign page without its end badge and the words around it, its other rows, where they were), or None.
 
@@ -1796,9 +1889,11 @@ def before_the_end(source, rows, lines, ref, seen, enlarged, page):
     only_words = badge is None
     if only_words:
         badge = end_words(source, rows, page, [r[1] for k, r in enumerate(lines) if k not in plate])
+    strip = closing.strip_of(ref, lines, 14)
+    if badge is None and not closing.own_plate(source, rows):
+        badge = too_pale(page, source, rows, lines, ref, seen & ~strip)
     if badge is None:
         return None
-    strip = closing.strip_of(ref, lines, 14)
     inside = lambda b: strip[max(0, b[1]) : b[3], max(0, b[0]) : b[2]].mean() > 0.5
     hidden, marks = closing.end_matter(source, badge, rows, [
         r[1] for k, r in enumerate(lines) if k not in plate and not inside(r[1])])
@@ -1842,8 +1937,20 @@ def before_the_end(source, rows, lines, ref, seen, enlarged, page):
                 break
             gone |= near & unseen
         hidden = hidden | other | qa.grow(gone[labels], 5)
-    clean = without_end_matter(source, ref if enlarged is None else enlarged, ref, hidden, shown,
-                               near_words(source.shape, rows, wide=True) | type_area(source.shape, lines))
+    # The model makes an even screen out of dark grain, which is not in the print.
+    grain = dark_grain(source, ref, hidden)
+    drawn = ref if enlarged is None else enlarged
+    away = shown & ~qa.grow(hidden, 6)
+    if (hidden & shown & grain).any() and away.any():
+        # The scan can be darker or lighter than the print, and then what it shows would stand there as a patch.
+        target, _ = true_tone(ref, source, away, darkest=0)
+        even = np.rint(ref + target - cv2.GaussianBlur(np.asarray(ref, "f"), (0, 0), 4)).clip(0, 255)
+        drawn = np.where(grain, even, drawn).astype("uint8")
+    grain = grain if grain.any() else None
+    clean = without_end_matter(source, drawn, ref, hidden, shown,
+                               near_words(source.shape, rows, wide=True) | type_area(source.shape, lines), grain)
+    if grain is not None:
+        clean = with_grain(clean, source, ref, hidden, shown, grain)
     # A dim speck alone on black is a rest of the words or of the English plate.
     n, labels, stats, _ = cv2.connectedComponentsWithStats((clean > 12).astype("uint8"))
     level = np.zeros(n)
@@ -1956,7 +2063,8 @@ def clear_ghosts(out, ref, source, records, before=None):
     its own line, but the tops of the old letters stay between the lines.
     """
     paper = cv2.erode(ref, np.ones((7, 7), "uint8")) > 240
-    free = cv2.erode(source, np.ones((3, 3), "uint8")) > 200
+    # The dots of a pale screen are light as well, but they stand in the foreign print just so.
+    free = (cv2.erode(source, np.ones((3, 3), "uint8")) > 200) & (out.astype(int) < source.astype(int) - 12)
     rows = []
     for r in records:
         x, y, u, v = (max(0, k) for k in r["box"])
@@ -2049,7 +2157,17 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         if ended:
             # From here on the foreign page never had its badge.
             sources, found = list(sources), list(found)
+            grain = dark_grain(sources[own], ref, ended[2])
             sources[own], found[own], hidden = ended
+            # The first pass often cleared a box a little larger than the words.
+            plate = closing.plate_lines(page.shape, lines)
+            # A letter which reaches out of the words is still in the foreign print, but not in English.
+            untouched = cv2.absdiff(page, sources[own]) < 24
+            as_english, _ = true_tone(ref, sources[own], untouched)
+            foreign = np.abs(cv2.GaussianBlur(sources[own].astype("f"), (0, 0), 4) - as_english) > 14
+            rim = qa.grow(hidden, 24) & ~untouched & ~qa.grow(foreign, 6) & ~type_area(
+                page.shape, [r for k, r in enumerate(lines) if k not in plate])
+            hidden = hidden | qa.grow(rim, 2) & qa.grow(hidden, 24)
             page = np.where(hidden, sources[own], page)
             original = page.copy()
             report["badge"] = int(hidden.sum())
@@ -2073,7 +2191,11 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             art_guide = np.where(effects, original, art_guide)
         elif same:
             # The repair follows the tone of its guide, so that has to be the tone of the print.
-            target, _ = true_tone(ref, sources[own], cv2.absdiff(original, sources[own]) < 24)
+            untouched = cv2.absdiff(original, sources[own]) < 24
+            target, _ = true_tone(ref, sources[own], untouched)
+            if ended:  # Dark grain round the closing words was filled in the tone of the print.
+                near = qa.grow(grain, 40) & (cv2.GaussianBlur(ref.astype("f"), (0, 0), 8) < 110)
+                target = np.where(near, true_tone(ref, sources[own], untouched, darkest=0)[0], target)
             art_guide = np.rint(ref + target - cv2.GaussianBlur(ref.astype("f"), (0, 0), 4)).clip(0, 255).astype(ref.dtype)
         if same and not keep_sfx:
             # The black closing strip of the English page is no art. A repair which follows it draws a bar.
