@@ -72,7 +72,7 @@ def _char_island(fonts, face, ch):
     a, gx, gy, adv = fonts.glyph(face, ch)
     if not a.size:
         return (False, gx, gy, 0, 0, 0, 0, 0, 0, None, adv)
-    n, labels, stats, _ = cv2.connectedComponentsWithStats((a >= 96).astype("uint8"))
+    n, labels, stats = native.cc_stats_u8(a, 96, connectivity=8)
     ids = [k for k in range(1, n) if stats[k, 4] > 12]
     if len(ids) != 1:
         return (False, gx, gy, a.shape[1], a.shape[0], 0, 0, 0, 0, None, adv)
@@ -123,7 +123,7 @@ def cut_word(fonts, face, text):
             return None
     else:
         a, x, y, _ = fonts.glyph_mask(face, text)
-    n, labels, stats, _ = cv2.connectedComponentsWithStats((a >= 96).astype("uint8"))
+    n, labels, stats = native.cc_stats_u8(a, 96, connectivity=8)
     ids = [k for k in range(1, n) if stats[k, 4] > 12]
     if len(ids) != len(text):
         return None

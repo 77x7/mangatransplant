@@ -527,7 +527,7 @@ class Fonts:
             f.getlength(ch),
         )
 
-    def _plain_word(self, face, text):
+    def _plain_word(self, face, text, *, aspect=None):
         """Exact Pillow getmask2 output (trimmed to ink, plus its origin and advance) for a plain ASCII run."""
         p64 = 0
         chunks = []
@@ -549,6 +549,10 @@ class Fonts:
         if not chunks:
             return None, 0, 0, p64 / 64.0
         tw, th = tx1 - tx0, ty1 - ty0
+        if aspect is not None:
+            bw, bh, lo, hi = aspect
+            if not lo < bw * th / (bh * tw) < hi:
+                return None, 0, 0, p64 / 64.0
         tile = native.compose_tile([(a, px - tx0, py - ty0) for a, px, py in chunks], tw, th, mode=1)
         return tile, tx0, ty0, p64 / 64.0
 
@@ -563,30 +567,7 @@ class Fonts:
             )
         if space == 1.0:
             if self.plain[face] and text.isascii():
-                if aspect is not None:
-                    p64 = 0
-                    tx0 = ty0 = 1 << 30
-                    tx1 = ty1 = -(1 << 30)
-                    has_ink = False
-                    for ch in text:
-                        a, x, y, adv = self.glyph(face, ch)
-                        a64 = round(adv * 64)
-                        if a.size:
-                            gx, gy, gw, gh = self._glyph_bbox(face, ch, a)
-                            if gw and gh:
-                                has_ink = True
-                                px = ((p64 + 32) >> 6) + x
-                                if px + gx < tx0: tx0 = px + gx
-                                if y + gy < ty0: ty0 = y + gy
-                                if px + gx + gw > tx1: tx1 = px + gx + gw
-                                if y + gy + gh > ty1: ty1 = y + gy + gh
-                        p64 += a64
-                    if not has_ink:
-                        return None
-                    bw, bh, lo, hi = aspect
-                    if not lo < bw * (ty1 - ty0) / (bh * (tx1 - tx0)) < hi:
-                        return None
-                tile, _, _, _ = self._plain_word(face, text)
+                tile, _, _, _ = self._plain_word(face, text, aspect=aspect)
                 if tile is None:
                     return None
                 return tile, [(tile, 0, 0)]
@@ -769,6 +750,34 @@ def _ref_prep(ref):
     return hit
 
 
+_align_tile_cache = OrderedDict()
+_penalty_cache = {}
+
+
+def _tile_cc(tile):
+    key = (id(tile), tile.shape)
+    hit = _align_tile_cache.get(key)
+    if hit is not None and hit[0] is tile:
+        _align_tile_cache.move_to_end(key)
+        return hit[1]
+    n, labels, stats = native.cc_stats_u8(tile, 1, connectivity=8)
+    order = np.argsort(stats[1:, 0]) + 1 if n > 1 else np.empty(0, int)
+    res = (n, labels, stats, order)
+    _align_tile_cache[key] = (tile, res)
+    if len(_align_tile_cache) > 64:
+        _align_tile_cache.popitem(last=False)
+    return res
+
+
+def _penalty_grid(search):
+    grid = _penalty_cache.get(search)
+    if grid is None:
+        p = np.arange(-search, search + 1) ** 2
+        grid = 0.035 * (p[:, None] + p[None, :]) / max(1, search**2)
+        _penalty_cache[search] = grid
+    return grid
+
+
 def align_clusters(layout, text, params, ref, sigma):
     """Translate isolated ink in the shaped mask only when scan spacing warrants it."""
     tile = layout[0]
@@ -776,15 +785,10 @@ def align_clusters(layout, text, params, ref, sigma):
     if not re.fullmatch(r"[A-Za-z.,'-]+", chars):
         return None
 
-    def components(mask):
-        n, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype("uint8"))
-        if n != len(chars) + 1:
-            return None
-        return labels, stats, np.argsort(stats[1:, 0]) + 1
-
-    src = components(tile > 0)
-    if not src:
+    tn, tlabels, tstats, torder = _tile_cc(tile)
+    if tn != len(chars) + 1:
         return None
+    src = (tlabels, tstats, torder)
     rn, rlabels, rstats, rorder, large = _ref_prep(ref)
     dst = (rlabels, rstats, rorder) if rn == len(chars) + 1 else None
     x, y, w, h = params
@@ -822,13 +826,7 @@ def align_clusters(layout, text, params, ref, sigma):
             q = cv2.GaussianBlur(np.pad(q.astype("f"), 3), (0, 0), sigma * 3)
             roi = large[yy - border : yy + sh + border, xx - border : xx + sw + border]
             corr = cv2.matchTemplate(roi, q, cv2.TM_CCORR)
-            penalties = np.arange(-search, search + 1) ** 2
-            corr -= (
-                corr.max()
-                * 0.035
-                * (penalties[:, None] + penalties[None, :])
-                / max(1, search**2)
-            )
+            corr -= corr.max() * _penalty_grid(search)
             _, _, _, (px, py) = cv2.minMaxLoc(corr)
             dx, dy = (
                 float((xx + px - search) / 3 - x - u * sx),
@@ -1124,15 +1122,42 @@ class Typesetter:
         params = native.fit_box(layout[0], target, sigma, target_norm, box)
         if params is None:
             params = np.array(box, dtype="f")
+            tile0 = layout[0]
+            th0, tw0 = tile0.shape
+            H_ref, W_ref = ref.shape
+            reach = (int(round(max(0.3, float(sigma)) * 8 + 1)) | 1) // 2
+            use_sub = native.library() is not None
 
             @functools.cache
             def likeness(p):
                 p = np.frombuffer(p, "f")
-                sx, sy = p[2] / layout[0].shape[1], p[3] / len(layout[0])
-                mat = np.float32(
-                    [[sx, 0, p[0] + 0.5 * sx - 0.5], [0, sy, p[1] + 0.5 * sy - 0.5]]
-                )
-                a = cv2.warpAffine(layout[0], mat, ref.shape[::-1])
+                sx, sy = float(p[2]) / tw0, float(p[3]) / th0
+                tx = float(p[0]) + 0.5 * sx - 0.5
+                ty = float(p[1]) + 0.5 * sy - 0.5
+                if use_sub:
+                    # Warp & blur only on the 8-aligned 2*reach-padded bbox of the warped tile; outside is 0.
+                    ix0 = int(np.floor(float(p[0]) - 2.0))
+                    ix1 = int(np.ceil(float(p[0] + p[2]) + 2.0))
+                    iy0 = int(np.floor(float(p[1]) - 2.0))
+                    iy1 = int(np.ceil(float(p[1] + p[3]) + 2.0))
+                    px0 = max(0, (ix0 - 2 * reach) & ~7)
+                    px1 = min(W_ref, ix1 + 2 * reach + 8)
+                    py0 = max(0, iy0 - 2 * reach)
+                    py1 = min(H_ref, iy1 + 2 * reach)
+                    if px1 > px0 and py1 > py0 and (py1 - py0) * (px1 - px0) < H_ref * W_ref:
+                        mat = np.float32([[sx, 0, tx - px0], [0, sy, ty - py0]])
+                        sub = cv2.warpAffine(tile0, mat, (px1 - px0, py1 - py0))
+                        sub = cv2.GaussianBlur(sub.astype("f"), (0, 0), sigma)
+                        by0, by1 = max(0, iy0 - reach), min(H_ref, iy1 + reach)
+                        bx0, bx1 = max(0, ix0 - reach), min(W_ref, ix1 + reach)
+                        if by1 > by0 and bx1 > bx0:
+                            return native.cosine_sub_f32(
+                                sub[by0 - py0 : by1 - py0, bx0 - px0 : bx1 - px0],
+                                target, by0, by1, bx0, bx1, target_norm,
+                            )
+                        return 0.0
+                mat = np.float32([[sx, 0, tx], [0, sy, ty]])
+                a = cv2.warpAffine(tile0, mat, (W_ref, H_ref))
                 return native.cosine_f32(cv2.GaussianBlur(a.astype("f"), (0, 0), sigma), target, target_norm)
 
             def estimate(p):
@@ -1949,21 +1974,21 @@ def faithful(ink, draw):
     def get_holes(idx):
         res = hole_cc[idx]
         if res is None:
-            res = cv2.connectedComponentsWithStats((~imgs[idx]).astype("uint8"), connectivity=4)
+            res = native.cc_stats_u8(imgs[idx], 1, invert=True, connectivity=4)
             hole_cc[idx] = res
         return res
 
     def get_ink(idx):
         res = ink_cc[idx]
         if res is None:
-            res = cv2.connectedComponentsWithStats(imgs[idx].astype("uint8"))
+            res = native.cc_stats_u8(imgs[idx], 1, connectivity=8)
             ink_cc[idx] = res
         return res
 
     k3 = np.ones((3, 3), "uint8")
     for s_idx, t_idx in ((0, 1), (1, 0)):
         source, target = imgs[s_idx], imgs[t_idx]
-        n, holes, stats, _ = get_holes(s_idx)
+        n, holes, stats = get_holes(s_idx)
         x, y, w, h, area = stats.T
         interior = (
             (x > 0)
@@ -1973,30 +1998,31 @@ def faithful(ink, draw):
             & (area >= 5)
         )
         interior[0] = False
-        _, other_holes, _, _ = get_holes(t_idx)
-        outside = np.unique(
-            np.concatenate(
-                (other_holes[0], other_holes[-1], other_holes[:, 0], other_holes[:, -1])
+        if interior.any():
+            _, other_holes, _ = get_holes(t_idx)
+            outside = np.unique(
+                np.concatenate(
+                    (other_holes[0], other_holes[-1], other_holes[:, 0], other_holes[:, -1])
+                )
             )
-        )
-        enclosed = (other_holes != 0) & ~np.isin(other_holes, outside)
-        overlap = np.bincount(holes[enclosed], minlength=n)
-        if np.any(overlap[interior] < area[interior] * 0.35):
-            return False
-        n, labels, stats, _ = get_ink(s_idx)
+            enclosed = (other_holes != 0) & ~np.isin(other_holes, outside)
+            overlap = native.label_counts_u8(holes, enclosed, n)
+            if np.any(overlap[interior] < area[interior] * 0.35):
+                return False
+        n, labels, stats = get_ink(s_idx)
         unsupported = source & (cv2.dilate(target.astype("uint8"), k3) == 0)
         # Adjacent letters may touch in the scan. A whole missing E crossbar
         # can then hide inside the area budget of the combined component.
         # Check contiguous unsupported strokes separately in both directions.
         if unsupported.any():
-            fragments = cv2.connectedComponentsWithStats(unsupported.astype("uint8"))[2][1:]
+            fragments = native.cc_stats_u8(unsupported, 1, connectivity=8)[2][1:]
             if np.any(fragments[:, 4] >= max(4, .25 * stats[1:, 3].max())):
                 return False
-        far = np.bincount(labels[unsupported], minlength=n)
+        far = native.label_counts_u8(labels, unsupported, n)
         if np.any(far[1:] > np.maximum(1, 0.065 * stats[1:, 4])):
             return False
         if s_idx == 1:
-            _, other, _, _ = get_ink(0)
+            _, other, _ = get_ink(0)
             pairs, counts = np.unique(
                 np.stack([labels[source & target], other[source & target]]),
                 axis=1,

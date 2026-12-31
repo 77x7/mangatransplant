@@ -736,10 +736,10 @@ static void word_look_work(const float *const *fields, const int *widths, const 
 /* How a blurred word differs from the print at the places near (in the window), for the parameters p: the seven of
    draw_word and the blur. With steps also what the fit needs next: the slopes g and their products G for the soft
    loss of width f_scale, from one small step in each parameter. */
-void word_look(const float *const *fields, const int *widths, const int *heights, const double *left, const double *top,
-               int count, int pad, int height, int width, int scale, const int *window, const double *p,
-               const int *near, const float *want, int points, float *f, const double *steps, double f_scale,
-               double *g, double *G)
+void word_look_ex(const float *const *fields, const int *widths, const int *heights, const double *left, const double *top,
+                  int count, int pad, int height, int width, int scale, const int *window, const double *p,
+                  const int *near, const float *want, int points, float *f, const double *steps, double f_scale,
+                  double *g, double *G, int reuse_drawn)
 {
     static __thread float *wl_buf = NULL;
     static __thread size_t wl_cap = 0;
@@ -751,10 +751,20 @@ void word_look(const float *const *fields, const int *widths, const int *heights
         free(wl_buf);
         wl_buf = malloc(sizeof(float) * (cneed + jneed));
         wl_cap = wl_buf ? (cneed + jneed) : 0;
+        reuse_drawn = 0;
     }
     if (!wl_buf) return;
     word_look_work(fields, widths, heights, left, top, count, pad, height, width, scale, window, p,
-                   near, want, points, f, steps, f_scale, g, G, wl_buf, wl_buf + cneed, 0);
+                   near, want, points, f, steps, f_scale, g, G, wl_buf, wl_buf + cneed, reuse_drawn);
+}
+
+void word_look(const float *const *fields, const int *widths, const int *heights, const double *left, const double *top,
+               int count, int pad, int height, int width, int scale, const int *window, const double *p,
+               const int *near, const float *want, int points, float *f, const double *steps, double f_scale,
+               double *g, double *G)
+{
+    word_look_ex(fields, widths, heights, left, top, count, pad, height, width, scale, window, p,
+                 near, want, points, f, steps, f_scale, g, G, 0);
 }
 
 /* Exact half-pixel bilinear sample of a (ah x aw) at (x0 + half_x*0.5, y0 + half_y*0.5), border replicated,
@@ -1063,6 +1073,100 @@ double cosine_f32_norm(const float *restrict a, const float *restrict b, size_t 
 {
     float sab = pw_dot_f32(a, b, n);
     float saa = pw_dot_f32(a, a, n);
+    float den_f = sqrtf(saa * sbb);
+    double den_d = (double)den_f;
+    if (den_d <= 1.0) return (double)(sab / 1.0f);
+    return (double)(sab / den_f);
+}
+
+/* Exact NumPy float32 pairwise dot product when array A is zero outside [by0..by1, bx0..bx1] in an (H x W) image.
+   Preserves the exact pairwise summation tree and 8-accumulator slots bit for bit for non-negative finite floats. */
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+static void pw_sub_pair_f32(const float *restrict sub, int sw,
+                            const float *restrict b, int W,
+                            int by0, int by1, int bx0, int bx1,
+                            size_t off, size_t n, float *out_ab, float *out_aa)
+{
+    size_t lo_px = (size_t)by0 * W + (size_t)bx0;
+    size_t hi_px = (size_t)(by1 - 1) * W + (size_t)bx1;
+    if (off >= hi_px || off + n <= lo_px) {
+        *out_ab = 0.0f;
+        *out_aa = 0.0f;
+        return;
+    }
+    if (n < 8) {
+        float rab = 0.0f, raa = 0.0f;
+        int y = (int)(off / (size_t)W), x = (int)(off - (size_t)y * W);
+        for (size_t i = 0; i < n; i++) {
+            if (y >= by0 && y < by1 && x >= bx0 && x < bx1) {
+                float av = sub[(size_t)(y - by0) * sw + (x - bx0)];
+                rab += av * b[off + i];
+                raa += av * av;
+            }
+            if (++x == W) { x = 0; y++; }
+        }
+        *out_ab = rab; *out_aa = raa;
+        return;
+    } else if (n <= 128) {
+        float rab[8] = {0}, raa[8] = {0};
+        size_t i = 0;
+        int y = (int)(off / (size_t)W), x = (int)(off - (size_t)y * W);
+        for (; i + 8 <= n; i += 8) {
+            if (y >= by0 && y < by1 && x >= bx0 && x + 8 <= bx1) {
+                const float *sr = sub + (size_t)(y - by0) * sw + (x - bx0);
+                const float *br = b + off + i;
+                for (int k = 0; k < 8; k++) {
+                    float av = sr[k];
+                    rab[k] += av * br[k];
+                    raa[k] += av * av;
+                }
+                x += 8;
+                if (x >= W) { x -= W; y++; }
+            } else if (x + 8 <= W && (y < by0 || y >= by1 || x + 8 <= bx0 || x >= bx1)) {
+                x += 8;
+                if (x == W) { x = 0; y++; }
+            } else {
+                for (int k = 0; k < 8; k++) {
+                    if (y >= by0 && y < by1 && x >= bx0 && x < bx1) {
+                        float av = sub[(size_t)(y - by0) * sw + (x - bx0)];
+                        rab[k] += av * b[off + i + k];
+                        raa[k] += av * av;
+                    }
+                    if (++x == W) { x = 0; y++; }
+                }
+            }
+        }
+        float res_ab = ((rab[0] + rab[1]) + (rab[2] + rab[3])) + ((rab[4] + rab[5]) + (rab[6] + rab[7]));
+        float res_aa = ((raa[0] + raa[1]) + (raa[2] + raa[3])) + ((raa[4] + raa[5]) + (raa[6] + raa[7]));
+        for (; i < n; i++) {
+            if (y >= by0 && y < by1 && x >= bx0 && x < bx1) {
+                float av = sub[(size_t)(y - by0) * sw + (x - bx0)];
+                res_ab += av * b[off + i];
+                res_aa += av * av;
+            }
+            if (++x == W) { x = 0; y++; }
+        }
+        *out_ab = res_ab; *out_aa = res_aa;
+        return;
+    } else {
+        size_t n2 = n / 2;
+        n2 -= n2 % 8;
+        float ab1, aa1, ab2, aa2;
+        pw_sub_pair_f32(sub, sw, b, W, by0, by1, bx0, bx1, off, n2, &ab1, &aa1);
+        pw_sub_pair_f32(sub, sw, b, W, by0, by1, bx0, bx1, off + n2, n - n2, &ab2, &aa2);
+        *out_ab = ab1 + ab2;
+        *out_aa = aa1 + aa2;
+    }
+}
+
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+double cosine_sub_f32_norm(const float *restrict sub, int sw,
+                           const float *restrict b, int H, int W,
+                           int by0, int by1, int bx0, int bx1, float sbb)
+{
+    if (by0 >= by1 || bx0 >= bx1) return 0.0;
+    float sab = 0.0f, saa = 0.0f;
+    pw_sub_pair_f32(sub, sw, b, W, by0, by1, bx0, bx1, 0, (size_t)H * W, &sab, &saa);
     float den_f = sqrtf(saa * sbb);
     double den_d = (double)den_f;
     if (den_d <= 1.0) return (double)(sab / 1.0f);
@@ -1900,4 +2004,141 @@ int screen_freq_best(const double *restrict pos, const float *restrict residual,
         }
     }
     return best;
+}
+
+static int32_t *tls_i32(size_t need)
+{
+    static __thread int32_t *buf = NULL;
+    static __thread size_t cap = 0;
+    if (need > cap) {
+        free(buf);
+        buf = malloc(sizeof(int32_t) * need);
+        cap = buf ? need : 0;
+    }
+    return buf;
+}
+
+static inline int32_t uf_find(int32_t *parent, int32_t x)
+{
+    while (parent[x] != x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    return x;
+}
+
+static inline int32_t uf_union(int32_t *parent, int32_t a, int32_t b)
+{
+    a = uf_find(parent, a);
+    b = uf_find(parent, b);
+    if (a == b) return a;
+    if (a < b) { parent[b] = a; return a; }
+    parent[a] = b;
+    return b;
+}
+
+/* Exact 2-pass connectedComponentsWithStats on uint8 (pixel >= thresh, or < thresh if invert),
+   matching OpenCV's row-major label numbering and [left, top, width, height, area] stats without
+   computing centroids. Returns component count (including background 0), or -1 if > max_labels. */
+int cc_stats_u8(const uint8_t *restrict img, int h, int w, int thresh, int invert, int conn,
+                int32_t *restrict labels, int32_t *restrict stats, int max_labels)
+{
+    size_t max_runs = (size_t)h * ((size_t)w / 2 + 2) + 4;
+    int32_t *scratch = tls_i32(2 * max_runs);
+    if (!scratch) return -1;
+    int32_t *parent = scratch;
+    int32_t *remap = scratch + max_runs;
+    int32_t next_lbl = 1;
+    parent[0] = 0;
+
+    if (conn == 8) {
+        for (int y = 0; y < h; y++) {
+            const uint8_t *row = img + (size_t)y * w;
+            int32_t *lrow = labels + (size_t)y * w;
+            const int32_t *prev = y ? labels + (size_t)(y - 1) * w : NULL;
+            for (int x = 0; x < w; x++) {
+                int fg = invert ? (row[x] < thresh) : (row[x] >= thresh);
+                if (!fg) { lrow[x] = 0; continue; }
+                int32_t best = 0;
+                if (x > 0 && lrow[x - 1]) best = lrow[x - 1];
+                if (prev) {
+                    int32_t a = x > 0 ? prev[x - 1] : 0;
+                    int32_t b = prev[x];
+                    int32_t c = x + 1 < w ? prev[x + 1] : 0;
+                    if (a) best = best ? uf_union(parent, best, a) : a;
+                    if (b) best = best ? uf_union(parent, best, b) : b;
+                    if (c) best = best ? uf_union(parent, best, c) : c;
+                }
+                if (!best) {
+                    best = next_lbl++;
+                    parent[best] = best;
+                }
+                lrow[x] = best;
+            }
+        }
+    } else {
+        for (int y = 0; y < h; y++) {
+            const uint8_t *row = img + (size_t)y * w;
+            int32_t *lrow = labels + (size_t)y * w;
+            const int32_t *prev = y ? labels + (size_t)(y - 1) * w : NULL;
+            for (int x = 0; x < w; x++) {
+                int fg = invert ? (row[x] < thresh) : (row[x] >= thresh);
+                if (!fg) { lrow[x] = 0; continue; }
+                int32_t best = x > 0 ? lrow[x - 1] : 0;
+                int32_t b = prev ? prev[x] : 0;
+                if (b) best = best ? uf_union(parent, best, b) : b;
+                if (!best) {
+                    best = next_lbl++;
+                    parent[best] = best;
+                }
+                lrow[x] = best;
+            }
+        }
+    }
+
+    for (int32_t i = 0; i < next_lbl; i++) remap[i] = 0;
+    int32_t n = 1;
+    stats[0] = w; stats[1] = h; stats[2] = -1; stats[3] = -1; stats[4] = 0;
+    for (int y = 0; y < h; y++) {
+        int32_t *lrow = labels + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            int32_t v = lrow[x];
+            if (!v) {
+                if (x < stats[0]) stats[0] = x;
+                if (y < stats[1]) stats[1] = y;
+                if (x > stats[2]) stats[2] = x;
+                if (y > stats[3]) stats[3] = y;
+                stats[4]++;
+                continue;
+            }
+            int32_t r = uf_find(parent, v);
+            int32_t id = remap[r];
+            if (!id) {
+                if (n >= max_labels) return -1;
+                id = n++;
+                remap[r] = id;
+                int32_t *st = stats + (size_t)id * 5;
+                st[0] = x; st[1] = y; st[2] = x; st[3] = y; st[4] = 1;
+            } else {
+                int32_t *st = stats + (size_t)id * 5;
+                if (x < st[0]) st[0] = x;
+                if (x > st[2]) st[2] = x;
+                if (y > st[3]) st[3] = y;
+                st[4]++;
+            }
+            lrow[x] = id;
+        }
+    }
+    if (stats[4] == 0) {
+        stats[0] = 0; stats[1] = 0; stats[2] = 0; stats[3] = 0;
+    } else {
+        stats[2] = stats[2] - stats[0] + 1;
+        stats[3] = stats[3] - stats[1] + 1;
+    }
+    for (int32_t id = 1; id < n; id++) {
+        int32_t *st = stats + (size_t)id * 5;
+        st[2] = st[2] - st[0] + 1;
+        st[3] = st[3] - st[1] + 1;
+    }
+    return n;
 }

@@ -47,6 +47,8 @@ def library():
     lib.draw_word.restype = None
     lib.word_look.argtypes = [p] * 5 + [i] * 5 + [p] * 4 + [i, p, p, ctypes.c_double, p, p]
     lib.word_look.restype = None
+    lib.word_look_ex.argtypes = [p] * 5 + [i] * 5 + [p] * 4 + [i, p, p, ctypes.c_double, p, p, i]
+    lib.word_look_ex.restype = None
     d = ctypes.c_double
     lib.draw_field.argtypes = [p, i, i, p, d, d, d, i, i, i, p, p]
     lib.draw_field.restype = None
@@ -83,12 +85,16 @@ def library():
     lib.row_line_best.restype = i
     lib.screen_freq_best.argtypes = [p, p, i, d, d, d]
     lib.screen_freq_best.restype = i
+    lib.cc_stats_u8.argtypes = [p, i, i, i, i, i, p, p, i]
+    lib.cc_stats_u8.restype = i
     lib.compose_tile.argtypes = [p, p, p, p, p, i, i, i, i, p]
     lib.compose_tile.restype = None
     lib.cosine_f32.argtypes = [p, p, z]
     lib.cosine_f32.restype = d
     lib.cosine_f32_norm.argtypes = [p, p, z, ctypes.c_float]
     lib.cosine_f32_norm.restype = d
+    lib.cosine_sub_f32_norm.argtypes = [p, i, p, i, i, i, i, i, i, ctypes.c_float]
+    lib.cosine_sub_f32_norm.restype = d
     lib.cosine_masked_f32.argtypes = [p, i, p, i, p, i, i]
     lib.cosine_masked_f32.restype = d
     lib.dilate9_bbox_f32.argtypes = [p, i, i, p, p]
@@ -143,6 +149,9 @@ class Glyphs:
         return out
 
 
+_LAST_LOOK = (None, None)
+
+
 class Look:
     """A word against the print, as one step of block_type.refine needs it. Only with the compiled code."""
 
@@ -152,16 +161,24 @@ class Look:
         self.head = *glyphs.at, len(glyphs.fields), pad, *shape, scale, self.place.ctypes.data
 
     def error(self, p):
+        global _LAST_LOOK
         p, f = plain(p, "f8"), np.empty(len(self.want), "f4")
-        library().word_look(*self.head, p.ctypes.data, self.near.ctypes.data, self.want.ctypes.data, len(f),
-                            f.ctypes.data, None, 0, None, None)
+        library().word_look_ex(*self.head, p.ctypes.data, self.near.ctypes.data, self.want.ctypes.data, len(f),
+                               f.ctypes.data, None, 0, None, None, 0)
+        _LAST_LOOK = (self, (float(p[0]), float(p[1]), float(p[2]), float(p[3]),
+                             float(p[4]), float(p[5]), float(p[6])))
         return f
 
     def slopes(self, p, f, steps, f_scale):
         """What bounded_fit.solve needs at p, where the error is f: the gradient and the squared Jacobian."""
+        global _LAST_LOOK
         p, f, steps, g, G = plain(p, "f8"), plain(f, "f4"), plain(steps, "f8"), np.empty(8), np.empty((8, 8))
-        library().word_look(*self.head, p.ctypes.data, self.near.ctypes.data, self.want.ctypes.data, len(f),
-                            f.ctypes.data, steps.ctypes.data, f_scale, g.ctypes.data, G.ctypes.data)
+        reuse = 1 if (_LAST_LOOK[0] is self and _LAST_LOOK[1] == (
+            float(p[0]), float(p[1]), float(p[2]), float(p[3]),
+            float(p[4]), float(p[5]), float(p[6]))) else 0
+        _LAST_LOOK = (None, None)
+        library().word_look_ex(*self.head, p.ctypes.data, self.near.ctypes.data, self.want.ctypes.data, len(f),
+                               f.ctypes.data, steps.ctypes.data, f_scale, g.ctypes.data, G.ctypes.data, reuse)
         return g, G
 
 
@@ -385,6 +402,42 @@ def screen_freq_best(pos, residual, fy, fx, step):
                                     float(fy), float(fx), float(step)))
 
 
+def cc_stats_u8(img, thresh=1, *, invert=False, connectivity=8):
+    """Exact cv2.connectedComponentsWithStats on (img < thresh if invert else img >= thresh), skipping centroids."""
+    lib = library()
+    if lib and img.ndim == 2 and (img.dtype == np.uint8 or img.dtype == np.bool_):
+        ic = img.view("u1") if img.dtype == np.bool_ else img
+        if not ic.flags.c_contiguous:
+            ic = np.ascontiguousarray(ic, dtype="u1")
+        h, w = ic.shape
+        if h > 0 and w > 0:
+            labels = np.empty((h, w), "i4")
+            max_l = min(h * w + 2, max(256, (h * w) // 4 + 16))
+            stats = np.empty((max_l, 5), "i4")
+            n = lib.cc_stats_u8(ic.__array_interface__["data"][0], h, w, int(thresh),
+                                1 if invert else 0, int(connectivity),
+                                labels.__array_interface__["data"][0],
+                                stats.__array_interface__["data"][0], max_l)
+            if n >= 0:
+                return n, labels, stats[:n]
+    m = (img < thresh) if invert else (img >= thresh)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(m.astype("uint8"), connectivity=connectivity)
+    return n, labels, stats
+
+
+def cosine_sub_f32(sub, target, by0, by1, bx0, bx1, target_norm):
+    """Bit-identical cosine_f32 when the first array is zero outside [by0:by1, bx0:bx1]."""
+    lib = library()
+    sc = sub if sub.strides[1] == 4 else np.ascontiguousarray(sub, dtype="f4")
+    tc = target if target.flags.c_contiguous else np.ascontiguousarray(target, dtype="f4")
+    H, W = tc.shape
+    return lib.cosine_sub_f32_norm(
+        sc.__array_interface__["data"][0], sc.strides[0] // 4,
+        tc.__array_interface__["data"][0], H, W,
+        int(by0), int(by1), int(bx0), int(bx1), float(target_norm),
+    )
+
+
 _CT_CAP = 64
 _CT_PTRS = (ctypes.c_uint64 * _CT_CAP)()
 _CT_WS = (ctypes.c_int32 * _CT_CAP)()
@@ -477,7 +530,21 @@ def resize_area_u8(src, dst_w, dst_h):
 
 
 def score_tile_box(tile, x, y, w, h, sigma, target, target_norm, tmp=None):
-    """Exact INTER_AREA resize + placement + cv2.GaussianBlur + exact cosine."""
+    """Exact INTER_AREA resize + placement + 8-aligned tight cv2.GaussianBlur + exact cosine."""
+    lib = library()
+    H, W = target.shape
+    if lib and target.dtype == np.float32:
+        reach = (int(round(max(0.3, float(sigma)) * 8 + 1)) | 1) // 2
+        py0, py1 = max(0, y - 2 * reach), min(H, y + h + 2 * reach)
+        px0, px1 = max(0, (x - 2 * reach) & ~7), min(W, x + w + 2 * reach + 8)
+        if (py1 - py0) * (px1 - px0) < H * W:
+            sub = np.zeros((py1 - py0, px1 - px0), "f4")
+            sub[y - py0 : y - py0 + h, x - px0 : x - px0 + w] = resize_area_u8(tile, w, h)
+            sub = cv2.GaussianBlur(sub, (0, 0), sigma)
+            by0, by1 = max(0, y - reach), min(H, y + h + reach)
+            bx0, bx1 = max(0, x - reach), min(W, x + w + reach)
+            return cosine_sub_f32(sub[by0 - py0 : by1 - py0, bx0 - px0 : bx1 - px0],
+                                  target, by0, by1, bx0, bx1, target_norm)
     if tmp is None:
         tmp = np.zeros(target.shape, "u1")
     tmp[y : y + h, x : x + w] = resize_area_u8(tile, w, h)

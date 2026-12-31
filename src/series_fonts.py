@@ -159,12 +159,16 @@ def sample(paths, words, count=LINES, least=7, wanted=None):
 
 def fits(job):
     """How well each line is set in one face, without bending any letter. None where it cannot be."""
-    path, indices, how = job
+    if len(job) == 4:
+        path, indices, how, digest = job
+    else:
+        path, indices, how = job
+        digest = None
     patient = how == "all"
     scores = [None] * len(indices)
     fonts = f = None
     try:
-        fonts = Fonts(path)
+        fonts = Fonts(path, digest=digest)
         for n, i in enumerate(indices):
             r = _lines[i]
             if how == "glance":
@@ -198,24 +202,32 @@ def note(*words):
     print(f"{time.monotonic() - _begun:.0f} s", *words, file=sys.stderr, flush=True)
 
 
-def table(paths, indices, how, workers):
+def _table_on(pool, paths, indices, how, workers, digests=None):
+    if len(paths) >= 8 * workers:
+        jobs = [(p, indices, how, digests.get(p) if digests else None) for p in paths]
+        return dict(pool.map(fits, jobs, chunksize=4))
+    # Few fonts and many lines: the lines are shared out.
+    size = max(3, min(24, len(indices) // workers + 1))
+    jobs = [(p, indices[k:k + size], how, digests.get(p) if digests else None)
+            for p in paths for k in range(0, len(indices), size)]
+    result = defaultdict(list)
+    for path, scores in pool.map(fits, jobs):
+        result[path] += scores
+    return dict(result)
+
+
+def table(paths, indices, how, workers, *, pool=None, digests=None):
     if how == "glance":
         for i in indices:
             r = _lines[i]
             if "level" not in r:
                 r["level"] = block_type._glance_level(r["box"], r["target"])
+    if pool is not None:
+        return _table_on(pool, paths, indices, how, workers, digests=digests)
     context = multiprocessing.get_context("fork")
     # What is loaded already stays. Looking through all of it again after every font took half of the time.
-    with ProcessPoolExecutor(workers, mp_context=context, initializer=gc.freeze) as pool:
-        if len(paths) >= 8 * workers:
-            return dict(pool.map(fits, [(p, indices, how) for p in paths], chunksize=4))
-        # Few fonts and many lines: the lines are shared out.
-        size = max(3, min(24, len(indices) // workers + 1))
-        jobs = [(p, indices[k:k + size], how) for p in paths for k in range(0, len(indices), size)]
-        result = defaultdict(list)
-        for path, scores in pool.map(fits, jobs):
-            result[path] += scores
-        return dict(result)
+    with ProcessPoolExecutor(workers, mp_context=context, initializer=gc.freeze) as own_pool:
+        return _table_on(own_pool, paths, indices, how, workers, digests=digests)
 
 
 def describe(path):
@@ -398,15 +410,21 @@ def voices_among(lines, known, files, workers, sure=SURE):
         if len(_lines) < 2:
             return {}
         everyone = list(range(len(_lines)))
+        for i in everyone:
+            r = _lines[i]
+            if "level" not in r:
+                r["level"] = block_type._glance_level(r["box"], r["target"])
 
         def leaders(scores, count):
             return list(dict.fromkeys(p for i in everyone for p in sorted(scores, key=lambda p: -(scores[p][i] or 0))[:count]))
 
-        seen = table(files, everyone, "glance", workers)
-        first = table(leaders(seen, KEPT), everyone, "each", workers)  # One line in a voice is enough to stay.
-        info = {p: d for p in leaders(first, CLOSE) if (d := describe(p)) and d["uppercase"]}
-        note(len(info), "compared on", len(_lines), "of them")
-        rows = families(table(info, everyone, "all", workers), info)
+        context = multiprocessing.get_context("fork")
+        with ProcessPoolExecutor(workers, mp_context=context, initializer=gc.freeze) as pool:
+            seen = table(files, everyone, "glance", workers, pool=pool, digests=files)
+            first = table(leaders(seen, KEPT), everyone, "each", workers, pool=pool, digests=files)  # One line in a voice is enough to stay.
+            info = {p: d for p in leaders(first, CLOSE) if (d := describe(p)) and d["uppercase"]}
+            note(len(info), "compared on", len(_lines), "of them")
+            rows = families(table(info, everyone, "all", workers, pool=pool, digests=files), info)
         designs = defaultdict(list)
         for family in rows:
             designs[plain(family)].append(family)
