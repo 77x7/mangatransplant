@@ -2797,7 +2797,7 @@ def main(argv=None):
             if a.resume and done(number).exists():
                 reports.append(json.loads(done(number).read_text()))
                 continue
-            if not growing and enlarger is not None:
+            if not growing:
                 if readers.get(number - 1):
                     english_print.await_pages({paths[i]: english[i] for i in readers[number - 1] if i < len(paths)})
                 else:
