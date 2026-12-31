@@ -17,6 +17,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import native
 import retype
 import screen_run
 import transplant
@@ -53,15 +54,16 @@ def edges(image):
 def as_printed(want, ref, source, free):
     """The scan with its greys as light as the print has them around each place. Editions differ in that by a good deal."""
     tones = retype.print_tones(np.clip(ref, 0, 255).astype("uint8"), source, free)
-    aim = np.interp(soft(ref, 2.5), np.arange(256), tones)
+    ref_s25 = soft(ref, 2.5)
+    aim = native.interp_256(ref_s25, tones)
     offset, _ = screen_run.own_tone(source, aim, np.zeros(source.shape, bool))
     # Only screens. Black and paper are the same in all of them, and so is everything at an edge.
     grey = (aim > 30) & (aim < 235) & screen_run.even(ref)
-    level = np.clip(soft(ref, 2.5), 0, 255)
+    level = np.clip(ref_s25, 0, 255)
     seen = np.histogram(level[free], 256, (0, 256))[0]
     known = np.convolve(seen, np.ones(13), "same") > 400  # Of other greys the page tells nothing.
     grey &= known[level.astype("uint8")]
-    change = np.where(grey, np.clip(aim - soft(ref, 2.5) + offset, -45, 45), 0)
+    change = np.where(grey, np.clip(aim - ref_s25 + offset, -45, 45), 0)
     return want + soft(change, 2)
 
 

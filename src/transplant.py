@@ -2017,9 +2017,16 @@ def donor_tone(don, tg, mask):
         return don
     qs = np.linspace(1, 99, 16)
     a = np.maximum.accumulate(percentiles(don[mask], qs) + np.arange(16) * 1e-3)
-    levels = np.arange(256, dtype=np.float32) if don.dtype == np.uint8 else don.astype(np.float32)
-    mapped = np.interp(levels, a, percentiles(tg[mask], qs)).clip(0, 255).astype(np.uint8)
-    return cv2.LUT(don, mapped) if don.dtype == np.uint8 else mapped
+    b = percentiles(tg[mask], qs)
+    if don.dtype == np.uint8:
+        mapped = np.interp(np.arange(256, dtype=np.float32), a, b).clip(0, 255).astype(np.uint8)
+        return cv2.LUT(don, mapped)
+    # Integer-valued float arrays (e.g. raw uint8 donor slices cast to float32) map identically via a 256-entry LUT.
+    don_u8 = don.astype(np.uint8)
+    if np.array_equal(don_u8, don):
+        mapped = np.interp(np.arange(256, dtype=np.float32), a, b).clip(0, 255).astype(np.uint8)
+        return cv2.LUT(don_u8, mapped)
+    return np.interp(don.astype(np.float32), a, b).clip(0, 255).astype(np.uint8)
 
 
 def percentiles(values, q):
@@ -2427,12 +2434,30 @@ def least_squares(rows, wanted):
     return np.linalg.lstsq(rows, wanted, rcond=None)[0]
 
 
+def _corrcoef_1d(a, b):
+    """Bit-identical float(np.corrcoef(a, b)[0, 1]) for 1D arrays without intermediate vstack/conj copies."""
+    n = a.size
+    if n <= 1:
+        return float(np.corrcoef(a, b)[0, 1])
+    X = np.empty((2, n), np.float64)
+    X[0] = a
+    X[1] = b
+    X -= X.mean(axis=1, keepdims=True)
+    c = np.dot(X, X.T)
+    c *= np.true_divide(1, n - 1)
+    d0, d1 = c[0, 0], c[1, 1]
+    if d0 <= 0.0 or d1 <= 0.0:
+        return float(np.corrcoef(a, b)[0, 1])
+    r = (c[0, 1] / np.sqrt(d0)) / np.sqrt(d1)
+    return float(np.clip(r, -1.0, 1.0))
+
+
 def match_caption_print(gray, source, sample):
     """Match a registered edition's tone and detail against the exposed source print."""
     tone = cv2.GaussianBlur(gray, (0, 0), 1)
     detail = gray - tone
     target = source - cv2.GaussianBlur(source, (0, 0), 1)
-    corr = float(np.corrcoef(detail[sample], target[sample])[0, 1])
+    corr = _corrcoef_1d(detail[sample], target[sample])
     if not corr >= 0.55:
         return None
     gray = donor_tone(gray, source, sample).astype(np.float32)

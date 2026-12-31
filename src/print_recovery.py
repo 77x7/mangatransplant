@@ -40,8 +40,9 @@ def framed_paper(source, guide, image, allowed, lines):
             # Continue the original line beyond the edge of the paper.
             # A masked eraser can cut through both sides of a narrow frame.
             outside = grow(paper,10) & ~grow(paper,2)
-            outer = outside & (abs(blur(s.astype('f'))-blur(g.astype('f')))<20)
-            original |= outer & (abs(blur(o.astype('f'))-blur(g.astype('f')))>18)
+            bg = blur(g.astype('f'))
+            outer = outside & (abs(blur(s.astype('f'))-bg)<20)
+            original |= outer & (abs(blur(o.astype('f'))-bg)>18)
             frame = grow(outline>0,3) & (outline==0)
             original |= frame & (s<120) & (cv2.erode(g,np.ones((3,3),np.uint8))<150)
             take = (original | clean) & allowed[sl] & (s!=o)
@@ -132,7 +133,8 @@ def aligned_detail(guide, image, free, candidates):
     yy = avg(y*y, 9)
     error = avg(abs(base-ref), 9)
     detail = avg(abs(image-base), 11)
-    paper = free & (yy > 38) & (avg(guide, 13) > 115) & (avg(guide, 13) < 250)
+    g13 = avg(guide, 13)
+    paper = free & (yy > 38) & (g13 > 115) & (g13 < 250)
     best = np.zeros_like(image)
     for art, valid, quality in candidates:
         a = blur(art, 1.2)
@@ -192,6 +194,7 @@ def supported_print(s,g,o,free,refs,fit, *, detail_stats=None):
     shared = (o==s) & (abs(blur(s)-gs)<22)
     old_error = avg(abs(blur(o)-gs))
     old_detail = avg(abs(o-blur(o,1)))
+    g19 = g_detail2 = english = right = support = o_off = None
     options = []
     candidates = []
     for raw,valid,registered in refs:
@@ -207,6 +210,13 @@ def supported_print(s,g,o,free,refs,fit, *, detail_stats=None):
         matched = fit(d,s,matching)
         if matched is None or matched[1]<.68:
             continue
+        if g19 is None:
+            g19 = avg(g, 19)
+            g_detail2 = avg(abs(g - blur(g, 2)))
+            english = blur(g, 1.1)
+            right = english - avg(english, 13)
+            support = avg(right * right, 13)
+            o_off = avg(abs(blur(o, 1.1) - english), 9) > 6
         art,quality = matched
         candidates.append((art, valid & registered, quality))
         tone = blur(art)
@@ -215,21 +225,18 @@ def supported_print(s,g,o,free,refs,fit, *, detail_stats=None):
         # A second witness is the actual English artwork at its own
         # bandwidth. Require agreement in shape as well as brightness.
         match = (error<15) & (abs(tone-gs)<33) & valid
-        match &= (abs(avg(art,19)-avg(g,19))<16)
+        match &= (abs(avg(art,19)-g19)<16)
         match &= (old_error>error+2) | ((detail>1.35*old_detail+3) & (error<old_error+4))
-        lines = (gs>177) & (avg(abs(g-blur(g,2)))>4) & (error<10)
+        lines = (gs>177) & (g_detail2>4) & (error<10)
         match &= (detail>6) | (lines & (detail>3))
-        match &= (avg(abs(g-blur(g,2)))>3)
+        match &= (g_detail2>3)
         # A text detector often masks a whole rectangular balloon,
         # including print beyond its sloped edge. Recover that margin
         # only if the English guide independently resolves the same
         # fine pattern. Centre both signals before comparing texture.
         raw_tone = blur(d,1.1)
-        english = blur(g,1.1)
         left = raw_tone - avg(raw_tone,13)
-        right = english - avg(english,13)
         energy = avg(left*left,13)
-        support = avg(right*right,13)
         correlation = avg(left*right,13)/np.sqrt(energy*support+1)
         strong = (correlation>.84) & (support>65) & (energy>60)
         strong &= (avg(abs(raw_tone-english),13)<36) & (abs(left-right)<36)
@@ -238,7 +245,7 @@ def supported_print(s,g,o,free,refs,fit, *, detail_stats=None):
         # extend into an isolated or unregistered block.
         strong &= registered
         strong &= cv2.dilate(valid.view(np.uint8),np.ones((99,99),np.uint8))>0
-        strong &= (avg(abs(blur(o,1.1)-english),9)>6)
+        strong &= o_off
         strong &= (detail>10) & (avg(abs(d-raw_tone),9)>9)
         calibrated = np.clip(art+np.clip(avg(english-tone,13),-25,25),0,255)
         options.append((quality+1,calibrated,strong))

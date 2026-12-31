@@ -56,14 +56,21 @@ def _missing_paths(paths):
 def start_prepare(paths):
     """Launch a single background process to enlarge all missing pages, returning Popen or None.
 
-    Waits briefly for the child to acquire the cache lock before returning so forked workers
-    calling await_pages() never race ahead and spawn a second enlarger process.
+    Skips spawning if another enlarger already holds the cache lock, and waits briefly for the
+    child to acquire the lock so forked workers calling await_pages() never spawn a duplicate.
     """
     if weights() is None:
         return None
     _, missing = _missing_paths(paths)
     if not missing:
         return None
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with open(CACHE / "lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        fcntl.flock(lock, fcntl.LOCK_UN)
     r_fd, w_fd = os.pipe()
     env = dict(os.environ, MT_ENLARGE_READY_FD=str(w_fd))
     proc = subprocess.Popen(
