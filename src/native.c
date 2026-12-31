@@ -2256,17 +2256,24 @@ void solve_word(const float *const *fields, const int *widths, const int *height
     }
 }
 
-/* Sparse multi-kernel max filter2D on uint8 (BORDER_REFLECT_101), matching cv2.max + cv2.filter2D. */
+/* Sparse multi-kernel max filter2D on uint8 (BORDER_REFLECT_101), matching cv2.max + cv2.filter2D.
+   All kernels are convex combinations inside [-5..+5]^2, so any pixel whose 11x11 box max
+   is <= min_out is guaranteed to output <= min_out and is skipped immediately. */
 __attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
 void thin_along_u8(const uint8_t *restrict src, int h, int w,
                    const int *restrict dy_arr, const int *restrict dx_arr,
                    const float *restrict wt_arr, const int *restrict k_starts, int n_kernels,
-                   uint8_t *restrict out)
+                   int min_out, uint8_t *restrict out)
 {
     int pad = 5;
     int pw = w + 2 * pad, ph = h + 2 * pad;
-    uint8_t *buf = tls_u8((size_t)ph * pw);
-    if (!buf) return;
+    size_t bsz = (size_t)ph * pw;
+    size_t hsz = (size_t)ph * w;
+    uint8_t *scratch = tls_u8(bsz + hsz + (size_t)w);
+    if (!scratch) return;
+    uint8_t *buf = scratch;
+    uint8_t *hmax = scratch + bsz;
+    uint8_t *vmax = hmax + hsz;
     /* Pre-pad once with BORDER_REFLECT_101 so the inner loop has zero bounds checks. */
     for (int y = -pad; y < h + pad; y++) {
         const uint8_t *srow = src + (size_t)mirrored(y, h) * w;
@@ -2274,6 +2281,14 @@ void thin_along_u8(const uint8_t *restrict src, int h, int w,
         for (int x = -pad; x < 0; x++) drow[x + pad] = srow[mirrored(x, w)];
         memcpy(drow + pad, srow, (size_t)w);
         for (int x = w; x < w + pad; x++) drow[x + pad] = srow[mirrored(x, w)];
+        /* Horizontal 11-wide max on this padded row (for box-max early skip). */
+        uint8_t *hrow = hmax + (size_t)(y + pad) * w;
+        for (int x = 0; x < w; x++) {
+            const uint8_t *p = drow + x;
+            uint8_t m = p[0];
+            for (int d = 1; d < 11; d++) if (p[d] > m) m = p[d];
+            hrow[x] = m;
+        }
     }
     int total_taps = k_starts[n_kernels];
     int offs[512];
@@ -2281,9 +2296,21 @@ void thin_along_u8(const uint8_t *restrict src, int h, int w,
     for (int t = 0; t < total_taps; t++) offs[t] = dy_arr[t] * pw + dx_arr[t];
 
     for (int y = 0; y < h; y++) {
+        /* Vertical 11-tall max of hmax rows [y..y+10]. */
+        memcpy(vmax, hmax + (size_t)y * w, (size_t)w);
+        for (int d = 1; d < 11; d++) {
+            const uint8_t *restrict hr = hmax + (size_t)(y + d) * w;
+            for (int x = 0; x < w; x++) {
+                if (hr[x] > vmax[x]) vmax[x] = hr[x];
+            }
+        }
         const uint8_t *prow = buf + (size_t)(y + pad) * pw + pad;
         uint8_t *orow = out + (size_t)y * w;
         for (int x = 0; x < w; x++) {
+            if ((int)vmax[x] <= min_out) {
+                orow[x] = 0;
+                continue;
+            }
             const uint8_t *c = prow + x;
             int best = 0;
             for (int k = 0; k < n_kernels; k++) {
@@ -2301,17 +2328,70 @@ void thin_along_u8(const uint8_t *restrict src, int h, int w,
 }
 
 /* Exact masked dilation of a float32 image by an ellipse defined by chord half-widths reach[0..2*r].
+   Uses a rolling 1D sparse table per row so each (y, x, dy) span max is O(1) (two loads + max).
    Writes exact cv2.dilate result wherever mask[y, x] != 0, and 0.0f elsewhere. */
 void dilate_ellipse_f32_masked(const float *restrict src, const uint8_t *restrict mask,
                                int h, int w, const int *restrict reach, int radius,
                                float *restrict out)
 {
     memset(out, 0, sizeof(float) * (size_t)h * w);
-    /* Precompute non-zero row spans of src? Even simpler: only visit masked pixels! */
+    if (radius <= 63 && w >= 1) {
+        enum { RING = 128, LEVELS = 7 };
+        size_t row_floats = (size_t)LEVELS * w;
+        float *ring = malloc(sizeof(float) * (size_t)RING * row_floats);
+        if (ring) {
+            int built = -1;
+            for (int y = 0; y < h; y++) {
+                const uint8_t *restrict mrow = mask + (size_t)y * w;
+                float *restrict orow = out + (size_t)y * w;
+                int any = 0;
+                for (int x = 0; x < w; x++) { if (mrow[x]) { any = 1; break; } }
+                if (!any) continue;
+                int need_lo = y - radius; if (need_lo < 0) need_lo = 0;
+                int need_hi = y + radius; if (need_hi >= h) need_hi = h - 1;
+                if (built < need_lo - 1) built = need_lo - 1;
+                while (built < need_hi) {
+                    built++;
+                    float *base = ring + (size_t)(built & (RING - 1)) * row_floats;
+                    memcpy(base, src + (size_t)built * w, sizeof(float) * (size_t)w);
+                    for (int lv = 1; lv < LEVELS; lv++) {
+                        int half = 1 << (lv - 1);
+                        if (half >= w) break;
+                        const float *prev = base + (size_t)(lv - 1) * w;
+                        float *cur = base + (size_t)lv * w;
+                        int lim = w - half;
+                        for (int x = 0; x < lim; x++) {
+                            float a = prev[x], b = prev[x + half];
+                            cur[x] = a > b ? a : b;
+                        }
+                    }
+                }
+                int dy0 = need_lo - y, dy1 = need_hi - y;
+                for (int x = 0; x < w; x++) {
+                    if (!mrow[x]) continue;
+                    float best = -INFINITY;
+                    for (int dy = dy0; dy <= dy1; dy++) {
+                        int rx = reach[dy + radius];
+                        if (rx < 0) continue;
+                        int x0 = x - rx; if (x0 < 0) x0 = 0;
+                        int x1 = x + rx; if (x1 >= w) x1 = w - 1;
+                        int len = x1 - x0 + 1;
+                        int lv = 31 - __builtin_clz((unsigned)len);
+                        const float *tab = ring + (size_t)((y + dy) & (RING - 1)) * row_floats + (size_t)lv * w;
+                        float a = tab[x0], b = tab[x1 - (1 << lv) + 1];
+                        float rmax = a > b ? a : b;
+                        if (rmax > best) best = rmax;
+                    }
+                    orow[x] = best;
+                }
+            }
+            free(ring);
+            return;
+        }
+    }
     for (int y = 0; y < h; y++) {
         const uint8_t *mrow = mask + (size_t)y * w;
         float *orow = out + (size_t)y * w;
-        /* Quick row check: skip rows with no masked pixels. */
         int any = 0;
         for (int x = 0; x < w; x++) { if (mrow[x]) { any = 1; break; } }
         if (!any) continue;

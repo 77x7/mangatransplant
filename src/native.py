@@ -58,7 +58,7 @@ def library():
     lib.best_patch_ex.restype = ctypes.c_double
     lib.best_patch_ex2.argtypes = [p] * 6 + [i, i, p, i, i, i, p, i, p, i, p, p]
     lib.best_patch_ex2.restype = ctypes.c_double
-    lib.thin_along_u8.argtypes = [p, i, i, p, p, p, p, i, p]
+    lib.thin_along_u8.argtypes = [p, i, i, p, p, p, p, i, i, p]
     lib.thin_along_u8.restype = None
     lib.dilate_ellipse_f32_masked.argtypes = [p, p, i, i, p, i, p]
     lib.dilate_ellipse_f32_masked.restype = None
@@ -449,7 +449,7 @@ def agreement_f32(cover, target, sigma):
                              cc.shape[0], cc.shape[1], float(sigma))
 
 
-def thin_along_u8(depth, dy, dx, wt, starts):
+def thin_along_u8(depth, dy, dx, wt, starts, min_out=0):
     """Sparse multi-kernel max filter2D on uint8, replacing 12 dense 11x11 filter2D calls."""
     lib = library()
     if not lib:
@@ -458,7 +458,7 @@ def thin_along_u8(depth, dy, dx, wt, starts):
     out = np.empty_like(dc)
     lib.thin_along_u8(dc.__array_interface__["data"][0], dc.shape[0], dc.shape[1],
                       dy.ctypes.data, dx.ctypes.data, wt.ctypes.data, starts.ctypes.data,
-                      len(starts) - 1, out.__array_interface__["data"][0])
+                      len(starts) - 1, int(min_out), out.__array_interface__["data"][0])
     return out
 
 

@@ -57,7 +57,8 @@ def thin_lines(guide, hole):
     tone = cv2.medianBlur(guide, 25)
     depth = cv2.subtract(tone, guide)
     # Averaged along the line, noise of the scan does not cut it into dashes.
-    along = native.thin_along_u8(depth, _LK_DY, _LK_DX, _LK_WT, _LK_STARTS)
+    # thin_lines only uses pixels where along > 16, so 11x11 windows with max <= 16 can be skipped.
+    along = native.thin_along_u8(depth, _LK_DY, _LK_DX, _LK_WT, _LK_STARTS, min_out=16)
     if along is None:
         along = np.zeros_like(guide)
         for kf in _LINE_KERNELS:

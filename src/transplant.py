@@ -6955,7 +6955,7 @@ def clean_caption_stubs(out, donor, area, outline, valid):
 
 def restore_straight_rules(out, source, english, mask):
     """Keep shared printed rules where lettering replacement has lightened the stroke."""
-    sg = sg_orig
+    sg = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
     og = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
     damaged = (sg < 110) & (og > 145) & (mask > 0)
     if not damaged.any():
