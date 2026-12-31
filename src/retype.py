@@ -2632,9 +2632,9 @@ def main(argv=None):
 
     def named(claims):
         """The pages of a first pass which is not over yet, each as soon as it is made."""
-        known = {}
+        known, folder = {}, Path(a.chapter)
         while True:
-            last = all_named()
+            last, checked = all_named(), (folder / "verification.json").exists()
             fresh = chapter_pages(a, skip=known)
             effects.update(fresh[1])
             readers.update(fresh[2])
@@ -2643,9 +2643,14 @@ def main(argv=None):
                 known[number] = page
                 busy[number] = sum(len(words[i]) for i in readers.get(number - 1, ()) if i < len(words))
                 digests[number] = digest(number, page[2], effects.get(number - 1, ()), a.keep_sfx)
-            left = sorted((n for n in known if not (Path(claims) / str(n)).exists()), key=lambda n: -busy[n])
-            if left:
+            unsure = {r["page"] + 1 for r in json.loads((folder / a.ahead).read_text()) if r.get("unsure")}
+            left = sorted((n for n in known if not (Path(claims) / str(n)).exists()), key=lambda n: (n in unsure, -busy[n]))
+            if left and left[0] in unsure and not checked:
+                time.sleep(0.3)  # Nothing else is left. The first pass will have looked at it once more in a moment.
+            elif left:
                 if claimed(claims, left[0]):
+                    if (folder / known[left[0]][1]).read_bytes() != known[left[0]][2]:
+                        continue  # It was changed since. Whoever began this run has that seen to.
                     if done(left[0]).exists() and json.loads(done(left[0]).read_text()).get("input") != digests[left[0]]:
                         done(left[0]).unlink()
                     if readers.get(left[0] - 1):

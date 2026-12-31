@@ -9072,13 +9072,14 @@ def clear_beyond(out, en_valid, lines, labels=()):
     return done
 
 
-def announce(out, pages, whole=True):
+def announce(out, pages, whole=True, unsure=()):
     """Say which pages are made, for whoever goes on with them while others are being made or checked.
 
     A check may still change a page, so that its digest says which one is meant. whole: no more will be named.
+    unsure are those which the last checks often change, the title and the end.
     """
     rows = [dict(page=k, sha256=hashlib.sha256((out / f"{k:03d}.png").read_bytes()).hexdigest(),
-                 suppressed_labels=labels, english=english) for k, (labels, english) in sorted(pages.items())]
+                 suppressed_labels=labels, english=english, unsure=k in unsure) for k, (labels, english) in sorted(pages.items())]
     part = out / "ahead.part"
     part.write_text(json.dumps(rows, ensure_ascii=False))
     os.replace(part, out / "ahead.json")
@@ -10240,7 +10241,7 @@ def main(argv=None):
             for file in files:
                 k = numbers[file]
                 named[k] = states.labels(k), [i for i, *_ in prep[k]]
-            announce(out, named, whole=False)
+            announce(out, named, whole=False, unsure=(order[0], order[-1]))
             if LENS_CACHE and not a.no_lens:
                 read_ahead(files)
 
@@ -10254,7 +10255,8 @@ def main(argv=None):
     with ThreadPoolExecutor(max_workers=PAGE_WORKERS) as ex:
         counts += list(ex.map(page_state, order[2:]))
     if split and states:
-        announce(out, {k: (sorted({s[-1] for s in suppressed.get(k, ())}), [i for i, *_ in prep[k]]) for k in order})
+        announce(out, {k: (sorted({s[-1] for s in suppressed.get(k, ())}), [i for i, *_ in prep[k]]) for k in order},
+                 unsure=(order[0], order[-1]))
     clip_num, clip_den = sum(c for c, _ in counts), sum(d for _, d in counts)
 
     clip = 100.0 * clip_num / clip_den if clip_den else 0.0
