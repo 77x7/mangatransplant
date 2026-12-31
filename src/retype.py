@@ -796,6 +796,38 @@ def wrong_shade(ours, source, guide, seen):
     return found
 
 
+def in_right_shade(page, source, guide, seen, words=()):
+    """page with real print where a repair is a darker or lighter patch on even ground.
+
+    The pieces come from close by, where the foreign print is whole and the scan has the same shade. words are the
+    boxes of the English lettering, which stays.
+    """
+    found = wrong_shade(page, source, guide, seen)
+    if not found:
+        return page
+    import print_quilt
+
+    soft = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 4)
+    apart = cv2.absdiff(page, source)
+    shift, calm = even_shift(guide, source, apart < 24)
+    changed, aim = qa.grow(apart > 24, 3), soft(guide) + shift
+    lettered = np.zeros(page.shape, bool)
+    for x, y, u, v in words:
+        lettered[max(0, y - 8) : v + 8, max(0, x - 8) : u + 8] = True
+    near = np.zeros(page.shape, bool)
+    for (x, y, u, v), _, _ in found:
+        near[max(0, y - 24) : v + 24, max(0, x - 24) : u + 24] = True
+    hole = near & calm & changed & (np.abs(soft(page) - aim) > 6)
+    hole = cv2.morphologyEx(hole.astype("uint8"), cv2.MORPH_CLOSE, np.ones((15, 15), "uint8")) > 0
+    hole = qa.grow(hole, 3) & changed & calm & seen & ~lettered
+    bare = ~changed & calm & seen & (np.abs(soft(source) - aim) < 10)
+    bare = cv2.erode(bare.astype("uint8"), np.ones((5, 5), "uint8")) > 0
+    made, real = print_quilt.rebuild(source, guide, page, hole, bare)
+    out = np.where(real, made, page).astype("uint8")
+    size = lambda patches: sum(area * off for _, area, off in patches)
+    return out if size(wrong_shade(out, source, guide, seen)) < 0.5 * size(found) else page
+
+
 def without_bleaching(page, original, guide, source, least=4):
     """Take back repairs which followed the lighter tone of the scan and left the dots of a screen too pale."""
     target, known = true_tone(guide, source, cv2.absdiff(original, source) < 24)
@@ -2430,6 +2462,10 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         black = true_black(out, sources[own])
         report["true_black"] = int((black != out).sum())
         before, out = np.where(black != out, black, before), black  # This is no stray typesetting.
+    if sources and same and not keep_sfx:
+        even = in_right_shade(out, sources[own], np.clip(ref, 0, 255).astype("uint8"), seen & ~closing_strip, [r[1] for r in lines])
+        report["right_shade"] = int((even != out).sum())
+        before, out = np.where(even != out, even, before), even  # Nor is this.
     near = type_area(page.shape, lines)
     changed = out != before
     out, report["put_back"] = without_stray(out, before, changed & ~near)
