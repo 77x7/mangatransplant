@@ -183,17 +183,19 @@ class Word:
     def __init__(self, fonts, face, text):
         marked, text = text, text.replace(LONE_I, "I")
         self.fonts, self.face, self.text, self.marked = fonts, face, text, marked
+        has_lone = LONE_I in marked
         key = (fonts, face, id(fonts.faces[face]), marked)
-        cached = _WORD_CACHE.get(key)
-        if cached is not None:
-            _WORD_CACHE.move_to_end(key)
-            self.parts, self.pens, self.advance, self.left, self.right, self.top, self.bottom, self._gbox = cached
-            self.glyphs = self._gbox[0]
-            return
+        if not has_lone:
+            cached = _WORD_CACHE.get(key)
+            if cached is not None:
+                _WORD_CACHE.move_to_end(key)
+                self.parts, self.pens, self.advance, self.left, self.right, self.top, self.bottom, self._gbox = cached
+                self.glyphs = self._gbox[0]
+                return
         self.glyphs = None
         shaped = shaped_parts(fonts, face, text)
         if shaped:
-            self.parts = list(shaped)
+            self.parts = shaped
             self.pens = []
             pen = fonts.getlength(face, text) if text else 0.0
         else:
@@ -228,22 +230,26 @@ class Word:
                         fonts, face, text[i - 1 : i] if i else "", ch, text[i + 1 : i + 2])
                     if part:
                         self.parts[i] = part[0], part[1] + self.pens[i], part[2]
-        for i in (i for i, c in enumerate(marked) if c == LONE_I):
-            field, x, y, advance, _ = outline(fonts, face, "I")
-            old, left, _ = self.parts[i]
-            wider = field.shape[1] - old.shape[1]
-            self.parts[i] = field, left, y
-            self.parts[i + 1 :] = [(f, at + wider, down) for f, at, down in self.parts[i + 1 :]]
-            pen += wider
+        if has_lone:
+            for i in (i for i, c in enumerate(marked) if c == LONE_I):
+                field, x, y, advance, _ = outline(fonts, face, "I")
+                old, left, _ = self.parts[i]
+                wider = field.shape[1] - old.shape[1]
+                self.parts[i] = field, left, y
+                self.parts[i + 1 :] = [(f, at + wider, down) for f, at, down in self.parts[i + 1 :]]
+                pen += wider
+            # Match original shaped_parts list mutation so subsequent Word(fonts, face, text) rebuilds from it.
+            _WORD_CACHE.pop((fonts, face, id(fonts.faces[face]), text), None)
         self.advance = pen
         self.left = min(x for _, x, _ in self.parts) + PAD
         self.right = max(x + f.shape[1] for f, x, _ in self.parts) - PAD
         self.top = min(y for _, _, y in self.parts) + PAD
         self.bottom = max(y + len(f) for f, _, y in self.parts) - PAD
         self._gbox = [None]
-        _WORD_CACHE[key] = (self.parts, self.pens, self.advance, self.left, self.right, self.top, self.bottom, self._gbox)
-        if len(_WORD_CACHE) > _WORD_CACHE_LIMIT:
-            _WORD_CACHE.popitem(last=False)
+        if not has_lone:
+            _WORD_CACHE[key] = (self.parts, self.pens, self.advance, self.left, self.right, self.top, self.bottom, self._gbox)
+            if len(_WORD_CACHE) > _WORD_CACHE_LIMIT:
+                _WORD_CACHE.popitem(last=False)
 
     def prepared(self):
         """The same letters for the compiled drawing."""
