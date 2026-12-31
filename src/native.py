@@ -81,28 +81,20 @@ def library():
     lib.compose_tile.restype = None
     lib.cosine_f32.argtypes = [p, p, z]
     lib.cosine_f32.restype = d
-    lib.cosine_f32_norm.argtypes = [p, p, z, d]
+    lib.cosine_f32_norm.argtypes = [p, p, z, ctypes.c_float]
     lib.cosine_f32_norm.restype = d
-    lib.blur_cosine_u8.argtypes = [p, i, i, d, p, d]
-    lib.blur_cosine_u8.restype = d
-    lib.scan_score_u8.argtypes = [p, i, i, p, i, p, d, p]
-    lib.scan_score_u8.restype = d
-    lib.fit_box.argtypes = [p, i, i, p, i, i, d, d, p]
-    lib.fit_box.restype = None
+    lib.cosine_masked_f32.argtypes = [p, i, p, i, p, i, i]
+    lib.cosine_masked_f32.restype = d
+    lib.dilate9_bbox_f32.argtypes = [p, i, i, p, p]
+    lib.dilate9_bbox_f32.restype = i
+    lib.layout_resize_ascii.argtypes = [p] * 10 + [ctypes.c_char_p, i, i, i, d, d, i, i, p]
+    lib.layout_resize_ascii.restype = i
     lib.shrink4_u8.argtypes = [p, i, p, i, i, i]
     lib.shrink4_u8.restype = None
     lib.resize_area_u8_pub.argtypes = [p, i, i, p, i, i]
     lib.resize_area_u8_pub.restype = i
     lib.shortlist_ascii.argtypes = [p] * 10 + [ctypes.c_char_p, i, i, i, d, d, i, i, i, d, p, d]
     lib.shortlist_ascii.restype = d
-    lib.score_tile_box.argtypes = [p, i, i, i, i, i, i, i, i, d, p, d]
-    lib.score_tile_box.restype = d
-    lib.agreement_f32.argtypes = [p, p, i, i, d]
-    lib.agreement_f32.restype = d
-    lib.solve_word.argtypes = [p] * 5 + [i] * 5 + [p] * 3 + [i] + [p] * 4 + [d, i, p]
-    lib.solve_word.restype = None
-    lib.align_cluster_shift.argtypes = [p, i, i, i, i, d, p, i, i, i, i, p, p]
-    lib.align_cluster_shift.restype = i
     lib.render_glyphs_u8.argtypes = [p] * 7 + [i] * 5 + [p, i]
     lib.render_glyphs_u8.restype = i
     return lib
@@ -165,16 +157,6 @@ class Look:
         library().word_look(*self.head, p.ctypes.data, self.near.ctypes.data, self.want.ctypes.data, len(f),
                             f.ctypes.data, steps.ctypes.data, f_scale, g.ctypes.data, G.ctypes.data)
         return g, G
-
-    def solve(self, start, low, high, scale, f_scale, most, steps):
-        """Run bounded_fit.solve for this word entirely in C."""
-        x = np.array(start, dtype="f8", copy=True)
-        lo, hi = plain(low, "f8"), plain(high, "f8")
-        sc, st = plain(scale, "f8"), plain(steps, "f8")
-        library().solve_word(*self.head, self.near.ctypes.data, self.want.ctypes.data, len(self.want),
-                             x.ctypes.data, lo.ctypes.data, hi.ctypes.data, sc.ctypes.data,
-                             float(f_scale), int(most), st.ctypes.data)
-        return x
 
 
 def draw_field(field, matrix, shape, scale, border, gain, add):
@@ -415,38 +397,79 @@ def compose_tile(chunks, tile_w, tile_h, mode=0):
 
 
 def shortlist_ascii(table_ptrs, text_bytes, bw, bh, lo, hi, dst_w, dst_h, fixed5, sigma, ref, ref_norm):
-    """Fused ASCII layout + aspect check + resize + blur + cosine in C."""
+    """Fused ASCII layout + aspect check + resize + exact blur + exact cosine in C."""
     lib = library()
     if not lib:
         return -2.0
     rc = plain(ref, "f4")
-    return lib.shortlist_ascii(*table_ptrs, text_bytes, len(text_bytes),
-                               int(bw), int(bh), float(lo), float(hi),
-                               int(dst_w), int(dst_h), int(fixed5), float(sigma),
-                               rc.__array_interface__["data"][0], float(ref_norm))
-
-
-def score_tile_box(tile, x, y, w, h, sigma, target, target_norm):
-    """Fused INTER_AREA resize + placement + GaussianBlur + cosine in C."""
-    lib = library()
-    if not lib:
+    if fixed5:
+        return lib.shortlist_ascii(*table_ptrs, text_bytes, len(text_bytes),
+                                   int(bw), int(bh), float(lo), float(hi),
+                                   int(dst_w), int(dst_h), 1, float(sigma),
+                                   rc.__array_interface__["data"][0], float(ref_norm))
+    stamp = np.empty((dst_h, dst_w), "u1")
+    st = lib.layout_resize_ascii(*table_ptrs, text_bytes, len(text_bytes),
+                                 int(bw), int(bh), float(lo), float(hi),
+                                 int(dst_w), int(dst_h), stamp.__array_interface__["data"][0])
+    if st == 0:
+        return -1.0
+    if st < 0:
         return -2.0
-    tc = tile if (tile.dtype == np.uint8 and tile.flags.c_contiguous) else np.ascontiguousarray(tile, dtype="u1")
-    trg = target if (target.dtype == np.float32 and target.flags.c_contiguous) else np.ascontiguousarray(target, dtype="f4")
-    return lib.score_tile_box(tc.__array_interface__["data"][0], tc.shape[0], tc.shape[1],
-                              int(x), int(y), int(w), int(h), trg.shape[0], trg.shape[1],
-                              float(sigma), trg.__array_interface__["data"][0], float(target_norm))
+    blurred = cv2.GaussianBlur(stamp.astype("f4"), (0, 0), float(sigma))
+    return lib.cosine_f32_norm(blurred.__array_interface__["data"][0],
+                               rc.__array_interface__["data"][0], blurred.size, float(ref_norm))
+
+
+def resize_area_u8(src, dst_w, dst_h):
+    """Exact OpenCV cv2.resize(src, (dst_w, dst_h), INTER_AREA) for uint8 downsampling."""
+    lib = library()
+    if lib and src.dtype == np.uint8 and src.shape[1] >= dst_w and src.shape[0] >= dst_h:
+        sc = src if src.flags.c_contiguous else np.ascontiguousarray(src, dtype="u1")
+        out = np.empty((dst_h, dst_w), "u1")
+        if lib.resize_area_u8_pub(sc.__array_interface__["data"][0], sc.shape[0], sc.shape[1],
+                                  out.__array_interface__["data"][0], dst_h, dst_w):
+            return out
+    return cv2.resize(src, (dst_w, dst_h), interpolation=cv2.INTER_AREA)
+
+
+def score_tile_box(tile, x, y, w, h, sigma, target, target_norm, tmp=None):
+    """Exact INTER_AREA resize + placement + cv2.GaussianBlur + exact cosine."""
+    if tmp is None:
+        tmp = np.zeros(target.shape, "u1")
+    tmp[y : y + h, x : x + w] = resize_area_u8(tile, w, h)
+    return blur_cosine_u8(tmp, sigma, target, target_norm)
+
+
+_DIL9_BBOX = np.empty(4, "i4")
 
 
 def agreement_f32(cover, target, sigma):
-    """Exact block_type.agreement(cover, target, sigma) in C over tight dilated ink bbox."""
+    """Bit-identical block_type.agreement(cover, target, sigma) via tight 8-aligned OpenCV blur + exact C cosine."""
     lib = library()
-    if not lib:
+    if not lib or cover.dtype != np.float32 or target.dtype != np.float32:
         return None
-    cc = cover if (cover.dtype == np.float32 and cover.flags.c_contiguous) else np.ascontiguousarray(cover, dtype="f4")
-    tc = target if (target.dtype == np.float32 and target.flags.c_contiguous) else np.ascontiguousarray(target, dtype="f4")
-    return lib.agreement_f32(cc.__array_interface__["data"][0], tc.__array_interface__["data"][0],
-                             cc.shape[0], cc.shape[1], float(sigma))
+    cc = cover if cover.flags.c_contiguous else np.ascontiguousarray(cover, dtype="f4")
+    tc = target if target.flags.c_contiguous else np.ascontiguousarray(target, dtype="f4")
+    h, w = cc.shape
+    mask_buf = np.empty((h, w), "u1")
+    if not lib.dilate9_bbox_f32(cc.__array_interface__["data"][0], h, w,
+                                _DIL9_BBOX.ctypes.data, mask_buf.__array_interface__["data"][0]):
+        return 0.0
+    dy0, dy1, dx0, dx1 = int(_DIL9_BBOX[0]), int(_DIL9_BBOX[1]), int(_DIL9_BBOX[2]), int(_DIL9_BBOX[3])
+    sig = max(0.3, float(sigma))
+    reach = (int(round(sig * 8 + 1)) | 1) // 2
+    by0 = max(0, dy0 - reach)
+    by1 = min(h, dy1 + reach)
+    bx0 = max(0, (dx0 - reach) & ~7)
+    bx1 = min(w, dx1 + reach + 8)
+    sub = cv2.GaussianBlur(cc[by0:by1, bx0:bx1], (0, 0), sig)
+    sub_view = sub[dy0 - by0 : dy1 - by0, dx0 - bx0 : dx1 - bx0]
+    trg_view = tc[dy0:dy1, dx0:dx1]
+    return lib.cosine_masked_f32(
+        sub_view.__array_interface__["data"][0], sub_view.strides[0] // 4,
+        trg_view.__array_interface__["data"][0], trg_view.strides[0] // 4,
+        mask_buf.__array_interface__["data"][0], dy1 - dy0, dx1 - dx0,
+    )
 
 
 def thin_along_u8(depth, dy, dx, wt, starts, min_out=0):
@@ -477,66 +500,33 @@ def dilate_ellipse_f32_masked(src, mask, radius):
     return out
 
 
-def align_cluster_shift(patch, sw, sh, sigma3, large, roi_y, roi_x, search):
-    """Fused resize + pad + GaussianBlur + TM_CCORR + penalty argmax for align_clusters."""
-    lib = library()
-    if not lib:
-        return None
-    pc = patch if (patch.dtype == np.uint8 and patch.flags.c_contiguous) else np.ascontiguousarray(patch, dtype="u1")
-    lc = large if (large.dtype == np.float32 and large.flags.c_contiguous) else np.ascontiguousarray(large, dtype="f4")
-    px, py = ctypes.c_int(), ctypes.c_int()
-    ok = lib.align_cluster_shift(pc.__array_interface__["data"][0], pc.shape[0], pc.shape[1],
-                                 int(sw), int(sh), float(sigma3), lc.__array_interface__["data"][0], lc.shape[1],
-                                 int(roi_y), int(roi_x), int(search), ctypes.byref(px), ctypes.byref(py))
-    return (px.value, py.value) if ok else None
-
-
 def cosine_f32(a, b, bb=None):
-    """Cosine similarity of two float32 arrays of equal size."""
+    """Bit-identical vector_type.cosine(a, b) for float32 arrays (NumPy pairwise sum + float32 division)."""
     lib = library()
-    if not lib:
-        denom = max(1.0, float(np.sqrt(np.sum(a * a) * (np.sum(b * b) if bb is None else bb))))
+    if not lib or a.dtype != np.float32 or b.dtype != np.float32:
+        denom = max(1.0, float(np.sqrt(np.sum(a * a) * (np.sum(b * b) if bb is None else np.float32(bb)))))
         return float(np.sum(a * b) / denom)
-    ac, bc = plain(a, "f4"), plain(b, "f4")
+    ac = a if a.flags.c_contiguous else np.ascontiguousarray(a, dtype="f4")
+    bc = b if b.flags.c_contiguous else np.ascontiguousarray(b, dtype="f4")
     if bb is None:
-        return lib.cosine_f32(ac.ctypes.data, bc.ctypes.data, ac.size)
-    return lib.cosine_f32_norm(ac.ctypes.data, bc.ctypes.data, ac.size, float(bb))
+        return lib.cosine_f32(ac.__array_interface__["data"][0], bc.__array_interface__["data"][0], ac.size)
+    return lib.cosine_f32_norm(ac.__array_interface__["data"][0], bc.__array_interface__["data"][0], ac.size, float(bb))
 
 
 def blur_cosine_u8(mask, sigma, target, target_norm):
-    """cosine(GaussianBlur(mask.astype(f32), (0, 0), sigma), target)."""
-    lib = library()
-    if not lib:
-        return cosine_f32(cv2.GaussianBlur(mask.astype("f4"), (0, 0), sigma), target, target_norm)
-    mc, tc = plain(mask, "u1"), plain(target, "f4")
-    return lib.blur_cosine_u8(mc.ctypes.data, mc.shape[0], mc.shape[1], float(sigma),
-                              tc.ctypes.data, float(target_norm))
+    """Bit-identical cosine(cv2.GaussianBlur(mask.astype(f32), (0, 0), sigma), target)."""
+    return cosine_f32(cv2.GaussianBlur(mask.astype("f4"), (0, 0), sigma), target, target_norm)
 
 
 def scan_score_u8(mask, sigmas, target, target_norm):
-    """max((blur_cosine_u8(mask, s, target, target_norm), s) for s in sigmas)."""
-    lib = library()
-    if not lib:
-        pixels = mask.astype("f4")
-        return max((cosine_f32(cv2.GaussianBlur(pixels, (0, 0), s), target, target_norm), s) for s in sigmas)
-    mc, tc = plain(mask, "u1"), plain(target, "f4")
-    sa = np.ascontiguousarray(sigmas, dtype="f8")
-    best_s = ctypes.c_double()
-    score = lib.scan_score_u8(mc.ctypes.data, mc.shape[0], mc.shape[1], sa.ctypes.data, len(sa),
-                              tc.ctypes.data, float(target_norm), ctypes.byref(best_s))
-    return score, best_s.value
+    """Bit-identical max((blur_cosine_u8(mask, s, target, target_norm), s) for s in sigmas)."""
+    pixels = mask.astype("f4")
+    return max((cosine_f32(cv2.GaussianBlur(pixels, (0, 0), s), target, target_norm), s) for s in sigmas)
 
 
 def fit_box(tile, target, sigma, target_norm, params):
-    """Run vector_type._fit box coordinate descent in C, returning updated float32 params."""
-    lib = library()
-    if not lib:
-        return None
-    tc, trg = plain(tile, "u1"), plain(target, "f4")
-    p = np.array(params, dtype="f4", copy=True)
-    lib.fit_box(tc.ctypes.data, tc.shape[0], tc.shape[1], trg.ctypes.data, trg.shape[0], trg.shape[1],
-                float(sigma), float(target_norm), p.ctypes.data)
-    return p
+    """Disabled: cv2.GaussianBlur float32 differs by 1 ULP from C blur, so use exact OpenCV path."""
+    return None
 
 
 def shrink4_u8(canvas, out):

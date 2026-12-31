@@ -818,24 +818,18 @@ def align_clusters(layout, text, params, ref, sigma):
             and yy + sh + border <= len(large)
             and xx + sw + border <= large.shape[1]
         ):
-            found = native.align_cluster_shift(
-                patch, sw, sh, sigma * 3, large, yy - border, xx - border, search
+            q = native.resize_area_u8(patch, sw, sh)
+            q = cv2.GaussianBlur(np.pad(q.astype("f"), 3), (0, 0), sigma * 3)
+            roi = large[yy - border : yy + sh + border, xx - border : xx + sw + border]
+            corr = cv2.matchTemplate(roi, q, cv2.TM_CCORR)
+            penalties = np.arange(-search, search + 1) ** 2
+            corr -= (
+                corr.max()
+                * 0.035
+                * (penalties[:, None] + penalties[None, :])
+                / max(1, search**2)
             )
-            if found is not None:
-                px, py = found
-            else:
-                q = cv2.resize(patch, (sw, sh), interpolation=cv2.INTER_AREA)
-                q = cv2.GaussianBlur(np.pad(q.astype("f"), 3), (0, 0), sigma * 3)
-                roi = large[yy - border : yy + sh + border, xx - border : xx + sw + border]
-                corr = cv2.matchTemplate(roi, q, cv2.TM_CCORR)
-                penalties = np.arange(-search, search + 1) ** 2
-                corr -= (
-                    corr.max()
-                    * 0.035
-                    * (penalties[:, None] + penalties[None, :])
-                    / max(1, search**2)
-                )
-                _, _, _, (px, py) = cv2.minMaxLoc(corr)
+            _, _, _, (px, py) = cv2.minMaxLoc(corr)
             dx, dy = (
                 float((xx + px - search) / 3 - x - u * sx),
                 float((yy + py - search) / 3 - y - v * sy),
@@ -1118,11 +1112,7 @@ class Typesetter:
                     if layout is None:
                         continue
                     tile = layout[0]
-                    score = native.score_tile_box(tile, x, y, w, h, sigma, target, target_norm)
-                    if score < -1.5:
-                        stamp = cv2.resize(tile, (w, h), interpolation=cv2.INTER_AREA)
-                        tmp[y : y + h, x : x + w] = stamp
-                        score = native.blur_cosine_u8(tmp, sigma, target, target_norm)
+                    score = native.score_tile_box(tile, x, y, w, h, sigma, target, target_norm, tmp)
                     if not best or score > best[0]:
                         best = (score, face, space, tracking, layout, typed, dots)
             if not self.search and best and best[0] > 0.963:
@@ -1143,7 +1133,7 @@ class Typesetter:
                     [[sx, 0, p[0] + 0.5 * sx - 0.5], [0, sy, p[1] + 0.5 * sy - 0.5]]
                 )
                 a = cv2.warpAffine(layout[0], mat, ref.shape[::-1])
-                return cosine(cv2.GaussianBlur(a.astype("f"), (0, 0), sigma), target)
+                return native.cosine_f32(cv2.GaussianBlur(a.astype("f"), (0, 0), sigma), target, target_norm)
 
             def estimate(p):
                 return likeness(p.tobytes())  # Every axis asks again for the place where the last one ended.

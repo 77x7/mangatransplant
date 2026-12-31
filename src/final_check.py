@@ -48,12 +48,12 @@ def art(ours, ref, source, seen=None):
     extra = changed & (gap > STRONG) & (gap > was + 15)
     if not changed.any():
         return spots(lost, -gap, 40, "lost ink")
-    # Restrict wide blurs (sigma=7 and detail sigma=9+2) to the padded bbox of changed pixels.
+    # Restrict wide blurs (sigma=7 and detail sigma=9+2) to the 8-aligned padded bbox of changed pixels.
     ys, xs = np.nonzero(changed)
     H, W = ours.shape
     pad = 50
     y0, y1 = max(0, int(ys.min()) - pad), min(H, int(ys.max()) + pad + 1)
-    x0, x1 = max(0, int(xs.min()) - pad), min(W, int(xs.max()) + pad + 1)
+    x0, x1 = max(0, (int(xs.min()) - pad) & ~7), min(W, int(xs.max()) + pad + 9)
     sl = np.s_[y0:y1, x0:x1]
     ch_sl = changed[sl]
     # Screentone is too faint for single strokes. Compare its mean over a wider area.

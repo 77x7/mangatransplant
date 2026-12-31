@@ -349,7 +349,11 @@ def refine(word, target, start, sigma, room, scale=2, rounds=2):
 
         if native.library():
             look = native.Look(word.prepared(), target.shape, scale, window, near, want, PAD)
-            p = look.solve(p, low, high, STEPS * 8, 0.2, 10 if scale > 1 else 5, STEPS)
+            p = bounded_fit.solve(
+                look.error, p, None, low, high, scale=STEPS * 8, f_scale=0.2,
+                most=10 if scale > 1 else 5,
+                slopes=lambda q, f, look=look: look.slopes(q, f, STEPS, 0.2),
+            )
             continue
 
         last = [None, None]
