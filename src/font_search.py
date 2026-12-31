@@ -1,6 +1,5 @@
 """Rank local faces by the shape of the actual English line before fitting outlines."""
 
-from functools import lru_cache
 import json
 from pathlib import Path
 import re
@@ -69,7 +68,7 @@ class FontSearch:
             font = engine.fonts
             # Keep short glyphs hot without retaining hundreds of full-line
             # bitmaps per face during a chapter.
-            font.glyph = lru_cache(maxsize=512)(font._glyph)
+            font.keep(512)
             # Lowercase slots in many comics fonts are alternate capitals.
             # Only genuine lowercase faces may interpret mixed-case narration.
             letters = "aehmnorst"
@@ -79,6 +78,13 @@ class FontSearch:
             if mixed:
                 engine.try_forms = False
             self.faces.append((engine, mixed))
+
+    def warm(self):
+        """Draw the usual letters of every face now, so that processes split off later share them."""
+        for engine, mixed in self.faces:
+            for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ .,'!?-" + ("abcdefghijklmnopqrstuvwxyz" if mixed or engine.try_forms else ""):
+                if ch in engine.fonts.chars[0]:
+                    engine.fonts.glyph(0, ch)
 
     @staticmethod
     def transcript(text, normalized):

@@ -15,12 +15,13 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageFont
+from PIL import Image, ImageFont, __version__ as PILLOW
 
 FACES = ("Roman", "Italic", "Bold Italic")
 SIZE = 96
 LINE_WORKERS = int(os.environ.get("MT_LINE_WORKERS", 4))  # For a page with very many lines.
 LINE_MEMORY = 4.5  # GB which must be free for them.
+FACTS = Path(os.environ.get("MT_FONT_FACTS", Path.home() / f".cache/mangatransplant/font-facts/1-{PILLOW}"))
 _fitted = None  # What fits_ahead() found for the page in work.
 
 
@@ -190,19 +191,61 @@ def three_faces(archive):
     return families.pop(), styles, [found[s] for s in styles]
 
 
+def facts(data):
+    """What a font file says about itself, remembered on the disk. Reading its tables takes longer than drawing with it."""
+    place = FACTS / f"{hashlib.sha256(data).hexdigest()}.json"
+    try:
+        return json.loads(place.read_text())
+    except (OSError, ValueError):
+        pass
+    from fontTools.ttLib import TTFont
+
+    whole = with_capitals(data)
+    with TTFont(BytesIO(data)) as font:
+        found = dict(family=font["name"].getBestFamilyName(), style=font["name"].getBestSubFamilyName(), complete=whole is data)
+    with TTFont(BytesIO(whole)) as font:
+        chars = []
+        for k in sorted(font.getBestCmap()):
+            if chars and chars[-1][1] == k - 1:
+                chars[-1][1] = k
+            else:
+                chars.append([k, k])
+        found.update(chars=chars, plain=not any(k in font for k in ("GSUB", "GPOS", "kern", "morx", "kerx")))
+    keep_facts(data, found)
+    return found
+
+
+def keep_facts(data, found):
+    try:
+        FACTS.mkdir(parents=True, exist_ok=True)
+        place = FACTS / f"{hashlib.sha256(data).hexdigest()}.json"
+        part = place.with_suffix(f".{os.getpid()}.part")
+        part.write_text(json.dumps(found))
+        part.replace(place)
+    except OSError:
+        pass
+
+
 class Fonts:
     def __init__(self, path, ascender=None):
         from fontTools.ttLib import TTFont
 
         path = Path(path)
+        self.known = {}
         self.alternates = path.suffix.lower() not in {".ttf", ".otf"}
         if not self.alternates:
             if path.stat().st_size > 4_000_000:
                 raise ValueError("Oversized font")
             raw = [path.read_bytes()]
-            with TTFont(BytesIO(raw[0])) as font:
-                self.family = font["name"].getBestFamilyName()
-                self.styles = (font["name"].getBestSubFamilyName(),)
+            self.file = raw[0]
+            if not ascender:
+                self.known = facts(raw[0])
+            if self.known:
+                self.family, self.styles = self.known["family"], (self.known["style"],)
+            else:
+                with TTFont(BytesIO(raw[0])) as font:
+                    self.family = font["name"].getBestFamilyName()
+                    self.styles = (font["name"].getBestSubFamilyName(),)
         else:
             with zipfile.ZipFile(path) as z:
                 raw = []
@@ -225,20 +268,38 @@ class Fonts:
                         raise ValueError("Oversized font")
                     raw.append(z.read(info))
         self.face_hashes = [hashlib.sha256(data).hexdigest() for data in raw]
-        raw = [with_capitals(data) for data in raw]
+        if not self.known.get("complete"):
+            raw = [with_capitals(data) for data in raw]
         if ascender:
             raw = [raise_ascenders(data, ascender) for data in raw]
         self.digest = hashlib.sha256(b"".join(raw)).hexdigest()
         self.faces = [ImageFont.truetype(BytesIO(data), SIZE) for data in raw]
         self.chars = []
         self.plain = []
-        for data in raw:
+        if self.known:
+            self.chars.append({chr(k) for first, last in self.known["chars"] for k in range(first, last + 1)})
+            self.plain.append(self.known["plain"])
+        for data in raw if not self.known else ():
             with TTFont(BytesIO(data)) as font:
                 self.chars.append(set(map(chr, font.getBestCmap())))
                 self.plain.append(
                     not any(k in font for k in ("GSUB", "GPOS", "kern", "morx", "kerx"))
                 )
-        self.glyph = lru_cache(maxsize=4096)(self._glyph)
+        self.keep(4096)
+
+    def remembered(self, key, find):
+        """A fact about the only face of this file which its letters have to be drawn for."""
+        if not self.known:
+            return find()
+        if key not in self.known:
+            self.known[key] = find()
+            keep_facts(self.file, self.known)
+        return self.known[key]
+
+    def keep(self, words):
+        """Remember every letter which was drawn, and so many of the words. Words would push the letters out."""
+        letter, word = lru_cache(maxsize=None)(self._glyph), lru_cache(maxsize=words)(self._glyph)
+        self.glyph = lambda face, text: letter(face, text) if len(text) == 1 else word(face, text)
 
     def _glyph(self, face, ch):
         f = self.faces[face]

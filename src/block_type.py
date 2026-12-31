@@ -92,6 +92,12 @@ def contextual(fonts, face, before, ch, after):
     return None
 
 
+def remembered(fonts, key, look):
+    """What look() finds in these fonts, from the disk if it was looked at before."""
+    keep = getattr(fonts, "remembered", None)
+    return keep(key, look) if keep else look()
+
+
 LONE_I = "\ue049"  # An I in the form which the font only gives a lone one, with its bars, inside a word.
 
 
@@ -336,9 +342,12 @@ def plain_i(fonts, face):
     """Whether the i slot holds a capital without serifs, not a dotted letter."""
     if not {"i", "I"} <= fonts.chars[face]:
         return False
-    a, b = fonts.glyph(face, "i")[0], fonts.glyph(face, "I")[0]
-    parts = cv2.connectedComponents((a >= 128).astype("uint8"))[0] - 1
-    return parts == 1 and 0.82 < len(a) / max(1, len(b)) < 1.22
+
+    def look():
+        a, b = fonts.glyph(face, "i")[0], fonts.glyph(face, "I")[0]
+        parts = cv2.connectedComponents((a >= 128).astype("uint8"))[0] - 1
+        return bool(parts == 1 and 0.82 < len(a) / max(1, len(b)) < 1.22)
+    return remembered(fonts, "plain i", look)
 
 
 @lru_cache(maxsize=1024)
@@ -347,10 +356,12 @@ def second_capitals(fonts, face):
 
     True small letters stand at .83 of the capitals or lower, in 184 faces, second capitals at .96.
     """
-    both = [c for c in "ACEMNORSUVWXZ" if {c, c.lower()} <= fonts.chars[face]]
-    rise = [cv2.boundingRect(fonts.glyph(face, c.lower())[0])[3] / max(1, cv2.boundingRect(fonts.glyph(face, c)[0])[3])
-            for c in both]
-    return not rise or float(np.median(rise)) > 0.9
+    def look():
+        both = [c for c in "ACEMNORSUVWXZ" if {c, c.lower()} <= fonts.chars[face]]
+        rise = [cv2.boundingRect(fonts.glyph(face, c.lower())[0])[3] / max(1, cv2.boundingRect(fonts.glyph(face, c)[0])[3])
+                for c in both]
+        return bool(not rise or float(np.median(rise)) > 0.9)
+    return remembered(fonts, "second capitals", look)
 
 
 INNER_I = re.compile(r"(?<=[A-Za-z])I|I(?=[A-Za-z])")

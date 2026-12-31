@@ -2671,6 +2671,7 @@ def main(argv=None):
             if a.resume and done(number).exists():
                 reports.append(json.loads(done(number).read_text()))
                 continue
+            begun = time.process_time()
             image, report = (None, {}) if number in titles else retype_page(
                 typesetter, data, english, words, sources, rows, donors, a.keep_sfx,
                 effects.get(number - 1, ()), readers.get(number - 1, ()))
@@ -2687,11 +2688,13 @@ def main(argv=None):
                 part.write_text(json.dumps(reports[-1], ensure_ascii=False))
                 os.replace(part, done(number))
             print(f"page {number}: {report.get('typeset', 0)}/{report.get('lines', 0)}",
-                  report.get("skipped", ""), "rebuilt", report.get("rebuilt", 0), flush=True)
+                  report.get("skipped", ""), "rebuilt", report.get("rebuilt", 0), f"{time.process_time() - begun:.0f} s", flush=True)
             tidy()
         return reports
 
     if a.workers > 1:
+        if typesetter.search:
+            typesetter.search.warm()
         # The check reads every finished page. Its text can be fetched meanwhile.
         numbers = range(1, len(sources) + len(english) + 1) if growing else [number for number, *_ in pages]
         made = {out / f"{number - 1:03}.png": out / f"{number - 1:03}.json" for number in numbers}
