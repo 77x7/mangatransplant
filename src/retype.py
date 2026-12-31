@@ -1187,7 +1187,25 @@ def caption_gone(page, source, rows):
             part = ink[:, a : a + wide]
             if part.sum() > 0.02 * wide * (v - y) and gone[:, a : a + wide][part].mean() < 0.25:
                 return False
-    return bool(marks)
+    return bool(marks) and not lines_stop(page, source, marks)
+
+
+def lines_stop(page, source, marks):
+    """Whether these words were only painted white although lines of the drawing run into them."""
+    words = np.zeros(source.shape, bool)
+    for r in marks:
+        x, y, u, v = (round(max(0, k)) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+        words[y:v, x:u] = True
+    ink = page < 128
+    if not words.any() or ink[words].mean() > 0.01:
+        return False
+    h = round(max(r["h"] for r in marks))
+    # The whole place between and around the letters, not only the pixels which changed.
+    new = (cv2.absdiff(page, source) > 60) & qa.grow(words, h)
+    new = cv2.morphologyEx(new.astype("uint8"), cv2.MORPH_CLOSE, np.ones((h | 1, h | 1), "uint8")) > 0
+    inner = ink & (cv2.erode(new.astype("uint8"), np.ones((9, 9), "uint8"), borderValue=1) > 0)
+    n, labels = cv2.connectedComponents((ink & qa.grow(new, 3) & ~new).astype("uint8"))
+    return sum(not (qa.grow(labels == k, 12) & inner).any() for k in range(1, n)) >= 3
 
 
 def foreign_plate(shape, rows):
