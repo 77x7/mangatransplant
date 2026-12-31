@@ -1852,6 +1852,27 @@ def without_stray(out, before, stray, most=60, share=0.15):
     return np.where(stray, before, out), count
 
 
+def without_failed(out, before, near, records, reach=6):
+    """Give up only the type which left its place, and not all that was done for the page.
+
+    Returns the page, the records in which those lines count as not set, and how many they are.
+    """
+    changed = out != before
+    n, labels = cv2.connectedComponents(qa.grow(changed, reach).astype("uint8"))
+    failed = np.zeros(n, bool)
+    failed[np.unique(labels[changed & ~near])] = True
+    failed[0] = False
+    failed = failed[labels]
+    rows, count = [], 0
+    for r in records:
+        x, y, u, v = (max(0, int(k)) for k in r["box"])
+        set_here = changed[y:v, x:u]
+        if r.get("accepted") and set_here.any() and (failed[y:v, x:u] & set_here).sum() > 0.3 * set_here.sum():
+            r, count = dict(r, accepted=False, reason="left its place"), count + 1
+        rows.append(r)
+    return np.where(failed, before, out), rows, count
+
+
 def on_black(ref, line):
     """Whether a line is white lettering on solid black. A white keyline does not count."""
     text, (x, y, u, v), poly, height = line
@@ -2138,6 +2159,8 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     out = crisp(out, ref, lines, out != before, sources[own] if sources and same else None)
     if sources and same and not keep_sfx:
         made = smooth_glow(out, ref, titles)
+        if titles:  # The final check has to know where greys are meant to be.
+            report["titles"] = [[int(k) for k in box] for box in titles]
         before, out = np.where(made != out, made, before), made
     if sources and same:
         import page_audit
@@ -2203,6 +2226,8 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     near = type_area(page.shape, lines)
     changed = out != before
     out, report["put_back"] = without_stray(out, before, changed & ~near)
+    if ((out != before) & ~near).any():
+        out, records, report["given_up"] = without_failed(out, before, near, records)
     changed = out != before
     total = out != given
     report.update(

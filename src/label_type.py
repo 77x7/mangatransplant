@@ -474,6 +474,13 @@ def with_glow_of(page, ref, strips=None):
         return page
     level = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 3)
     same = np.abs(level(page) - level(ref)) < 40  # Where the page has other art the scan says nothing.
+    # A screen of dots beside the glow is print. The scan has only a flat grey for it.
+    print_ = page.astype("f")
+    dots = np.sqrt(np.maximum(0, cv2.blur(print_ ** 2, (7, 7)) - cv2.blur(print_, (7, 7)) ** 2)) > 12
+    scan = np.clip(ref, 0, 255).astype("f")
+    plain = np.sqrt(np.maximum(0, cv2.blur(scan ** 2, (7, 7)) - cv2.blur(scan, (7, 7)) ** 2)) < 12
+    plain &= (level(ref) > 40) & (level(ref) < 225)
+    same &= ~(cv2.dilate((dots & plain).astype("uint8"), np.ones((5, 5), "uint8")) > 0)
     near = cv2.dilate(strips.astype("uint8"), np.ones((13, 13), "uint8")) > 0
     share = cv2.GaussianBlur((near & same).astype("f"), (0, 0), 1.5)
     return np.rint(page * (1 - share) + ref * share).clip(0, 255).astype(page.dtype)

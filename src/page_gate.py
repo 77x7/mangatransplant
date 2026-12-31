@@ -69,9 +69,15 @@ def kept_effect(finding, ours, source, page, english, known, placed=()):
     return False
 
 
-def printed_shades(ours, ref, source):
-    """Where English prints a logo in smooth greys and our page shows the very same."""
+def printed_shades(ours, ref, source, titles=()):
+    """Where English prints a logo in smooth greys and our page shows the very same.
+
+    titles are the boxes in which the title of the series was read. On a busy drawing its shades alone are hard to find.
+    """
     logo = title_logo.shaded(ref, source)
+    for x, y, u, v in titles:
+        m = round(0.25 * (v - y))
+        logo[max(0, y - m) : v + m, max(0, x - m) : u + m] = True
     if not logo.any():
         return logo
     soft = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 3)
@@ -318,7 +324,7 @@ def judged(job):
     found += check.broken(ours, ref.astype("uint8"), records + kept, read, english, source)
     strip = qa.grow(retype.foreign_plate(ours.shape, job["source_read"]), 70)  # Taken away on purpose.
     found += spoiled(ours, base, ref.astype("uint8"), seen & ~strip, english,
-                     shades=printed_shades(ours, ref.astype("uint8"), source))
+                     shades=printed_shades(ours, ref.astype("uint8"), source, job["retype"].get("titles") or ()))
     found += check.torn(ours, ref.astype("uint8"), source, seen,
                         [b for t, b in english if check.words(t)])
     odd = check.spelling(records, job["known"])
