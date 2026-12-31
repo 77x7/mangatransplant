@@ -77,6 +77,8 @@ def library():
     lib.interp_256.restype = None
     lib.label_max_u8.argtypes = [p, p, z, p]
     lib.label_max_u8.restype = None
+    lib.label_counts_u8.argtypes = [p, p, z, i, i, p]
+    lib.label_counts_u8.restype = None
     lib.compose_tile.argtypes = [p, p, p, p, p, i, i, i, i, p]
     lib.compose_tile.restype = None
     lib.cosine_f32.argtypes = [p, p, z]
@@ -341,6 +343,21 @@ def label_max_u8(labels, image, n):
     return peak
 
 
+def label_counts_u8(labels, mask, n, *, invert=False):
+    """Exact per-label count matching np.bincount(labels[~mask if invert else mask], minlength=n)."""
+    lib = library()
+    if not lib or labels.dtype != np.int32:
+        m = ~mask if invert else mask
+        return np.bincount(labels[m], minlength=n)
+    lc = labels if labels.flags.c_contiguous else np.ascontiguousarray(labels, dtype="i4")
+    mc = mask.view("u1") if mask.dtype == np.bool_ else mask
+    mc = mc if mc.flags.c_contiguous else np.ascontiguousarray(mc, dtype="u1")
+    out = np.empty(n, "i8")
+    lib.label_counts_u8(lc.__array_interface__["data"][0], mc.__array_interface__["data"][0],
+                        lc.size, int(n), 1 if invert else 0, out.__array_interface__["data"][0])
+    return out
+
+
 _CT_CAP = 64
 _CT_PTRS = (ctypes.c_uint64 * _CT_CAP)()
 _CT_WS = (ctypes.c_int32 * _CT_CAP)()
@@ -441,19 +458,23 @@ def score_tile_box(tile, x, y, w, h, sigma, target, target_norm, tmp=None):
 
 
 _DIL9_BBOX = np.empty(4, "i4")
+_DIL9_MASK = np.empty(0, "u1")
 
 
 def agreement_f32(cover, target, sigma):
     """Bit-identical block_type.agreement(cover, target, sigma) via tight 8-aligned OpenCV blur + exact C cosine."""
+    global _DIL9_MASK
     lib = library()
     if not lib or cover.dtype != np.float32 or target.dtype != np.float32:
         return None
     cc = cover if cover.flags.c_contiguous else np.ascontiguousarray(cover, dtype="f4")
     tc = target if target.flags.c_contiguous else np.ascontiguousarray(target, dtype="f4")
     h, w = cc.shape
-    mask_buf = np.empty((h, w), "u1")
+    need = h * w
+    if _DIL9_MASK.size < need:
+        _DIL9_MASK = np.empty(need, "u1")
     if not lib.dilate9_bbox_f32(cc.__array_interface__["data"][0], h, w,
-                                _DIL9_BBOX.ctypes.data, mask_buf.__array_interface__["data"][0]):
+                                _DIL9_BBOX.ctypes.data, _DIL9_MASK.__array_interface__["data"][0]):
         return 0.0
     dy0, dy1, dx0, dx1 = int(_DIL9_BBOX[0]), int(_DIL9_BBOX[1]), int(_DIL9_BBOX[2]), int(_DIL9_BBOX[3])
     sig = max(0.3, float(sigma))
@@ -468,7 +489,7 @@ def agreement_f32(cover, target, sigma):
     return lib.cosine_masked_f32(
         sub_view.__array_interface__["data"][0], sub_view.strides[0] // 4,
         trg_view.__array_interface__["data"][0], trg_view.strides[0] // 4,
-        mask_buf.__array_interface__["data"][0], dy1 - dy0, dx1 - dx0,
+        _DIL9_MASK.__array_interface__["data"][0], dy1 - dy0, dx1 - dx0,
     )
 
 

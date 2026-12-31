@@ -285,7 +285,7 @@ def judged(job, need_enlarged=True):
             # As hard as the model draws it, a mended spot would stand out more than most faults.
             tone = [cv2.GaussianBlur(i.astype("f"), (0, 0), 3) for i in (source, ref)]
             shared = (np.abs(tone[0] - tone[1]) < 22) & wide
-            hard, enlarged = enlarged, retype.like_print(enlarged, source, shared, ref_clip)
+            hard, enlarged = enlarged, retype.like_print(enlarged, source, shared, ref_clip, source_soft3=tone[0])
             if enlarged is not hard:
                 enlarged = sharp_words(enlarged, hard, ref, [b for _, b in english])
     if area is not None:

@@ -43,9 +43,9 @@ def matched(print_, source, shared):
     return out, best[1]
 
 
-def plain_screen(guide):
+def plain_screen(guide, *, guide_soft3=None):
     """Even screentone. Print from beside it keeps the dots in step, which a resampled page cannot."""
-    level = cv2.GaussianBlur(guide.astype("f"), (0, 0), 3)
+    level = cv2.GaussianBlur(guide.astype("f"), (0, 0), 3) if guide_soft3 is None else guide_soft3
     mean = cv2.blur(level, (25, 25))
     spread = np.sqrt(np.maximum(0, cv2.blur(level * level, (25, 25)) - mean * mean))
     return (spread < 7) & (mean > 25) & (mean < 243)
@@ -248,7 +248,8 @@ def as_print(print_, valid, source):
     return out.astype(print_.dtype), valid & ~(cv2.dilate(lost, np.ones((9, 9), "uint8")) > 0)
 
 
-def fill(source, guide, image, hole, letters, donors, worst=26.0, least=60, lines=None, last=None):
+def fill(source, guide, image, hole, letters, donors, worst=26.0, least=60, lines=None, last=None, *,
+         guide_soft3=None):
     """Put the drawing of other editions into the hole. Returns the image and what is filled.
 
     lines marks thin drawn lines. One edition has to show such a line as a whole.
@@ -270,7 +271,8 @@ def fill(source, guide, image, hole, letters, donors, worst=26.0, least=60, line
         off /= cv2.blur(both, (91, 91)) + 1e-3
         ready.append((found[1], found[0], bare & (off < 1.5 * worst)))
     out, filled = image.copy(), np.zeros(hole.shape, bool)
-    wanted = hole & ~plain_screen(guide)
+    plain_scr = plain_screen(guide, guide_soft3=guide_soft3)
+    wanted = hole & ~plain_scr
     if lines is not None:
         count, strokes, sizes, _ = cv2.connectedComponentsWithStats((lines & ~hole).astype("uint8"))
     ready.sort(key=lambda r: r[0])
@@ -292,14 +294,24 @@ def fill(source, guide, image, hole, letters, donors, worst=26.0, least=60, line
         filled |= part
     if filled.any():
         # Crumbs of the old fill between good print show as specks.
-        old = qa.grow(cv2.absdiff(image, source) > 24, 3) & ~qa.grow(letters, 2) & ~filled & ~plain_screen(guide)
+        old = qa.grow(cv2.absdiff(image, source) > 24, 3) & ~qa.grow(letters, 2) & ~filled & ~plain_scr
         old &= cv2.dilate(filled.astype("uint8"), np.ones((25, 25), "uint8")) > 0
-        soft = lambda a: cv2.GaussianBlur(a.astype("f"), (0, 0), 1.2)
-        off = lambda a: cv2.blur(np.abs(soft(a) - soft(guide)), (5, 5))
-        for _, print_, bare in ready:
-            # Bare art keeps away from every small difference. Here it only has to be no worse.
-            valid = cv2.morphologyEx(bare.astype("uint8"), cv2.MORPH_CLOSE, np.ones((21, 21), "uint8")) > 0
-            part = old & valid & ~filled & (off(print_) <= off(out) + 2)
-            out[part] = print_[part]
-            filled |= part
+        if old.any():
+            soft = lambda a: cv2.GaussianBlur(a.astype("f"), (0, 0), 1.2)
+            soft_guide = soft(guide)
+            off = lambda a: cv2.blur(np.abs(soft(a) - soft_guide), (5, 5))
+            off_out = None
+            for _, print_, bare in ready:
+                # Bare art keeps away from every small difference. Here it only has to be no worse.
+                valid = cv2.morphologyEx(bare.astype("uint8"), cv2.MORPH_CLOSE, np.ones((21, 21), "uint8")) > 0
+                cand = old & valid & ~filled
+                if not cand.any():
+                    continue
+                if off_out is None:
+                    off_out = off(out)
+                part = cand & (off(print_) <= off_out + 2)
+                if part.any():
+                    out[part] = print_[part]
+                    filled |= part
+                    off_out = None
     return out, filled

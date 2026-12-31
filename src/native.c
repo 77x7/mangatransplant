@@ -1792,3 +1792,26 @@ int render_glyphs_u8(const uint64_t *ptrs, const int *sws, const int *shs,
     shrink4_u8(canvas, cw, out, out_stride, cw / 4, ch / 4);
     return 1;
 }
+
+/* Exact per-label count of pixels where mask != 0 (or mask == 0 if invert != 0).
+   Replaces np.bincount(labels[mask], minlength=n) without allocating the boolean-indexed copy. */
+void label_counts_u8(const int32_t *restrict labels, const uint8_t *restrict mask,
+                     size_t size, int n, int invert, int64_t *restrict out)
+{
+    memset(out, 0, sizeof(int64_t) * (size_t)n);
+    if (!invert) {
+        for (size_t i = 0; i < size; i++) {
+            if (mask[i]) {
+                int32_t l = labels[i];
+                if ((uint32_t)l < (uint32_t)n) out[l]++;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < size; i++) {
+            if (!mask[i]) {
+                int32_t l = labels[i];
+                if ((uint32_t)l < (uint32_t)n) out[l]++;
+            }
+        }
+    }
+}

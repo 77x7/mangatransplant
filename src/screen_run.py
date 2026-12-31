@@ -37,11 +37,14 @@ def shifts(print_, clean, far=FAR):
     ms[1:, 1:] = sm[-1:0:-1, -1:0:-1]
     agree = back(fa * np.conj(fa)) / np.sqrt(np.maximum(1, sm * ms))
     agree = np.where(count > 1200, agree, 0)
-    # Shifts to all sides, with none in the middle.
-    whole = np.fft.fftshift(agree)
-    cy, cx = (n // 2 for n in agree.shape)
+    # Extract the centred [-far..far] wrap-around window directly without copying all of agree via fftshift.
+    ah, aw = agree.shape
+    cy, cx = ah // 2, aw // 2
     y0, x0 = max(0, cy - far), max(0, cx - far)
-    near = whole[y0 : cy + far + 1, x0 : cx + far + 1].astype("f")
+    y1, x1 = min(ah, cy + far + 1), min(aw, cx + far + 1)
+    rows = np.arange(y0 - cy, y1 - cy) % ah
+    cols = np.arange(x0 - cx, x1 - cx) % aw
+    near = agree[np.ix_(rows, cols)].astype("f")
     peak = (near >= cv2.dilate(near, np.ones((3, 3), "uint8"))) & (near > ALIKE)
     ys, xs = np.nonzero(peak)
     found = [(int(y) + y0 - cy, int(x) + x0 - cx, float(near[y, x])) for y, x in zip(ys, xs)]
@@ -58,37 +61,49 @@ def even(guide, size=11, most=10.0):
     return np.sqrt(np.maximum(0, cv2.blur(level * level, (size, size)) - mean * mean)) < most
 
 
-def own_tone(source, aim, letters):
+def own_tone(source, aim, letters, *, source_soft=None, letters_g4=None):
     """(how much lighter the print is around each place than the scan says, where it shows the same art without words)."""
-    gap = soft(source, 2.5) - aim
-    words = qa.grow(np.abs(gap) > 45, 9) | qa.grow(letters, 4)
+    gap = (soft(source, 2.5) if source_soft is None else source_soft) - aim
+    words = qa.grow(np.abs(gap) > 45, 9) | (qa.grow(letters, 4) if letters_g4 is None else letters_g4)
     weight = (~words).astype("f")
     share = cv2.blur(weight, (71, 71))
     offset = np.where(share > 0.08, cv2.blur(gap * weight, (71, 71)) / (share + 1e-4), 0)
     return offset, ~words & (np.abs(gap - offset) < 14)
 
 
-def toned(enlarged, source, guide, letters, tones):
+def toned(enlarged, source, guide, letters, tones, *, source_soft=None, letters_g4=None, guide_soft=None):
     """The enlarged scan as light as the print around each place. One edition can print a dark tile lighter."""
-    aim = native.interp_256(soft(guide, 2.5), tones)
-    offset, _ = own_tone(source, aim, letters)
+    aim = native.interp_256(soft(guide, 2.5) if guide_soft is None else guide_soft, tones)
+    offset, _ = own_tone(source, aim, letters, source_soft=source_soft, letters_g4=letters_g4)
     offset = np.where((np.abs(offset) > 6) & (aim > 25) & (aim < 235), np.clip(offset, -40, 40), 0)
     offset = soft(offset, 6)
     share = np.clip((255 - aim - offset) / np.maximum(8, 255 - aim), 0.5, 1.4)
     return np.clip(255 - (255 - enlarged.astype("f")) * share, 0, 255).astype("uint8")
 
 
-def fill(source, guide, page, hole, letters, tones):
+def prepare_fill(source, guide, letters, tones, *, source_soft=None, letters_g4=None):
+    """Precompute shared page-level screen fields across repeated fill() calls on the same guide."""
+    aim = native.interp_256(soft(guide, 2.5), tones)
+    offset, same = own_tone(source, aim, letters, source_soft=source_soft, letters_g4=letters_g4)
+    aim = aim + offset
+    calm = even(guide)
+    return aim, same, calm
+
+
+def fill(source, guide, page, hole, letters, tones, *, prepared=None, source_soft=None, letters_g4=None):
     """(page with what could be continued of the hole, what that is).
 
     guide is the scan without thin lines, letters the English lettering, and tones the grey of the print for every
     grey of the scan.
     """
     out, done = page.copy(), np.zeros(hole.shape, bool)
-    aim = native.interp_256(soft(guide, 2.5), tones)
-    offset, same = own_tone(source, aim, letters)
-    aim = aim + offset
-    calm = even(guide)
+    if not hole.any():
+        return out, done
+    if prepared is None:
+        aim, same, calm = prepare_fill(source, guide, letters, tones,
+                                       source_soft=source_soft, letters_g4=letters_g4)
+    else:
+        aim, same, calm = prepared
     want = hole & calm & ~letters & (aim > 28) & (aim < 246)
     n, labels, stats, _ = cv2.connectedComponentsWithStats(qa.grow(want, 6).astype("uint8"))
     k3 = np.ones((3, 3), "uint8")

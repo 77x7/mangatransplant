@@ -442,8 +442,18 @@ def like_print(enlarged, source, bare, guide=None, *, source_soft3=None):
     level = soft(enlarged, 3)
     aim = native.interp_256(level, print_tones(enlarged, source, bare, guide_soft=level, source_soft=source_soft3))
     ink = (255 - enlarged.astype("f")) * np.clip((255 - aim) / np.maximum(4, 255 - level), 0, 1.3)
-    looks = [255 - (ink if not sigma else soft(ink, sigma)) for sigma in (0, 0.5, 0.65, 0.8, 0.95, 1.1)]
-    best = min(looks, key=lambda image: abs(harder(image) - 1))
+    # Pick the best blur sigma on an 8-aligned padded crop around screen, then run full-page blur once.
+    H, W = source.shape
+    pad_s = 16  # >= pad(6) + reach(sigma=1.1 -> 5)
+    by0, by1 = max(0, sy - pad_s), min(H, sy + sh + pad_s)
+    bx0, bx1 = max(0, (sx - pad_s) & ~7), min(W, sx + sw + pad_s + 8)
+    ink_sub = ink[by0:by1, bx0:bx1]
+    rel = np.s_[sbox[0].start - by0 : sbox[0].stop - by0, sbox[1].start - bx0 : sbox[1].stop - bx0]
+    def harder_sigma(sigma):
+        sub_img = 255 - (ink_sub if not sigma else soft(ink_sub, sigma))
+        return float(np.median(spread(sub_img[rel])[sc_sub] / dots_sub))
+    best_sigma = min((0, 0.5, 0.65, 0.8, 0.95, 1.1), key=lambda s: abs(harder_sigma(s) - 1))
+    best = 255 - (ink if not best_sigma else soft(ink, best_sigma))
     if guide is not None:
         # Fine light strokes on black are a drawing. Blurred like dots they would smudge, and hard they glitter.
         even = np.clip((soft(guide, 20) - 55) / 30, 0, 1)
@@ -498,39 +508,59 @@ def clean_outlines(page, ref, source, lines, covered, keep=None):
     out = np.where(joined[parts] & ~fixed, 255, page).astype("uint8")
     # Fine dark lines beside a letter which neither the scan nor the foreign print has.
     rim, want = qa.grow(letter, 16) & ~fixed, soft(ref, 1.2)
+    if not rim.any():
+        return out
     n, labels, stats, _ = cv2.connectedComponentsWithStats((ref < 180).astype("uint8"))
     round_ = (stats[:, 4] >= 6) & (np.maximum(stats[:, 2], stats[:, 3]) <= 11) & (stats[:, 4] > 0.5 * stats[:, 2] * stats[:, 3])
     round_[0] = False
-    shown = qa.grow((round_ & (np.bincount(labels[boxes], minlength=n) > 0.7 * stats[:, 4]))[labels], 1)
+    shown = qa.grow((round_ & (native.label_counts_u8(labels, boxes, n) > 0.7 * stats[:, 4]))[labels], 1)
     # A white fleck would show on a grey drawing as much as the crumb did.
     grey = cv2.blur(((ref > 40) & (ref < 225)).astype("f"), (9, 9)) > 0.8
     clear = np.where(grey, ref, 255)
+    # Restrict the 3-pass crumb cleanup blur and CC to the 8-aligned padded bbox of rim.
+    rx, ry, rw, rh = cv2.boundingRect(rim.astype("uint8"))
+    H, W = out.shape
+    pad = 12
+    by0, by1 = max(0, ry - pad), min(H, ry + rh + pad)
+    bx0, bx1 = max(0, (rx - pad) & ~7), min(W, rx + rw + pad + 8)
+    rbox = np.s_[by0:by1, bx0:bx1]
+    rim_r, want_r, print_r, shown_r, clear_r = rim[rbox], want[rbox], print_[rbox], shown[rbox], clear[rbox]
+    out_r = out[rbox].copy()
+    drop_r = None
     for dark in (150, 170, 120):
-        drop = want - soft(out, 1.2)
-        count, parts, sizes, _ = cv2.connectedComponentsWithStats(((out < dark) & rim).astype("uint8"))
+        if drop_r is None:
+            drop_r = want_r - soft(out_r, 1.2)
+        count, parts, sizes, _ = cv2.connectedComponentsWithStats(((out_r < dark) & rim_r).astype("uint8"))
+        if count <= 1:
+            continue
         area = np.maximum(1, sizes[:, 4])
         crumb = ((np.maximum(sizes[:, 2], sizes[:, 3]) >= 4) & (area < 200)
-                 & (np.bincount(parts.ravel(), drop.ravel(), minlength=count) / area > 26)
-                 & (np.bincount(parts[print_], minlength=count) / area < 0.5)
+                 & (np.bincount(parts.ravel(), drop_r.ravel(), minlength=count) / area > 26)
+                 & (native.label_counts_u8(parts, print_r, count) / area < 0.5)
                  # The last dot of an ellipsis is as small as a crumb, but the scan has it as well.
-                 & (np.bincount(parts[shown], minlength=count) / area < 0.5))
+                 & (native.label_counts_u8(parts, shown_r, count) / area < 0.5))
         crumb[0] = False
-        out = np.where(qa.grow(crumb[parts], 1) & rim & (out < want), clear, out).astype("uint8")
+        if crumb.any():
+            chg = qa.grow(crumb[parts], 1) & rim_r & (out_r < want_r)
+            if chg.any():
+                out_r = np.where(chg, clear_r, out_r).astype("uint8")
+                drop_r = None
+    out[rbox] = out_r
     return out
 
 
-def rims(hole, ref, letters):
+def rims(hole, ref, letters, *, ref_soft3=None):
     """The last pixels of the white rim around removed letters, where it stood on an even screen.
 
     They differ too little from a light screen to be found, but in a row they draw the letter again.
     """
-    tone = cv2.GaussianBlur(ref.astype("f"), (0, 0), 3)
+    tone = cv2.GaussianBlur(ref.astype("f"), (0, 0), 3) if ref_soft3 is None else ref_soft3
     solid = cv2.morphologyEx(hole.astype("uint8"), cv2.MORPH_OPEN, np.ones((7, 7), "uint8")) > 0
     drawn = qa.grow(np.abs(cv2.GaussianBlur(ref.astype("f"), (0, 0), 1) - tone) > 22, 1)
     return qa.grow(solid, 3) & ~hole & ~letters & ~drawn & (tone > 60) & (tone < 252)
 
 
-def undotted(source, ref, letters):
+def undotted(source, ref, letters, *, ref_soft3=None):
     """Paper of a white rim around foreign letters on a light screen, which differs too little from the scan to be told by tone.
 
     Around it the same screen has dots everywhere, so a patch without any was put there.
@@ -538,7 +568,7 @@ def undotted(source, ref, letters):
     five = np.ones((5, 5), "uint8")
     low, high = cv2.erode(source, five), cv2.dilate(source, five)
     blank = (low > 232) & (high.astype("int16") - low < 14)
-    tone = cv2.GaussianBlur(ref.astype("f"), (0, 0), 3)
+    tone = cv2.GaussianBlur(ref.astype("f"), (0, 0), 3) if ref_soft3 is None else ref_soft3
     screen = (tone > 150) & (tone < 252)
     ink = cv2.dilate((source < 60).astype("uint8"), np.ones((41, 41), "uint8")) > 0  # Words are near, or it is just paper.
     clean = (screen & ~letters & ~ink).astype("f")
@@ -621,13 +651,14 @@ def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarge
     bare = print_quilt.bare_art(source, ref, letters) & ~blank
     # Print which shows what English shows is better than any repair of it. The old fill
     # around foreign lettering often covered a little of it.
-    bald = undotted(source, ref, letters) & seen
+    ref_s3 = cv2.GaussianBlur(ref.astype("f"), (0, 0), 3)
+    bald = undotted(source, ref, letters, ref_soft3=ref_s3) & seen
     intact = untouched(source, ref, page, bare, letters) & seen & ~blank & ~bald
     intact |= shifted_edges(source, ref, np.where(intact, source, page), letters)
     page = np.where(intact, source, page)
     hole |= empty_tone(page, ref) & seen & ~letters
     hole, drawn = split_slivers(page, ref, hole & ~intact, drawn & ~intact)
-    hole |= (rims(hole | drawn, ref, letters) & seen) | bald & ~drawn
+    hole |= (rims(hole | drawn, ref, letters, ref_soft3=ref_s3) & seen) | bald & ~drawn
     cleared = print_quilt.clear_plain(source, ref, page, letters)
     page = clear_margin(source, np.where(seen, cleared, page), seen, ref)
     if not (hole | drawn).any():
@@ -637,23 +668,32 @@ def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarge
     plain, ink, own = print_quilt.thin_lines(ref, hole | drawn)
     own &= hole | drawn
     hole, drawn = hole & ~own, drawn & ~own
+    src_s25 = letters_g4 = screen_prep = None
     if enlarged is not None:
         src_s3 = cv2.GaussianBlur(source.astype("f"), (0, 0), 3)
         big = like_print(enlarged[0], source, bare & enlarged[1], ref, source_soft3=src_s3)
         if big is not enlarged[0]:
             big = with_glow(big, ref, logos)
-        tones = print_tones(ref, source, bare & enlarged[1], source_soft=src_s3)
-        enlarged = screen_run.toned(big, source, ref, letters, tones), enlarged[1]
+        tones = print_tones(ref, source, bare & enlarged[1], guide_soft=ref_s3, source_soft=src_s3)
+        src_s25 = cv2.GaussianBlur(source.astype("f"), (0, 0), 2.5)
+        letters_g4 = qa.grow(letters, 4)
+        enlarged = screen_run.toned(big, source, ref, letters, tones,
+                                    source_soft=src_s25, letters_g4=letters_g4), enlarged[1]
     if donors is not None or enlarged is not None:
         # What another edition shows needs no rebuilding. Even drawn lines come from print.
         page, given = other_editions.fill(
             source, ref, page, hole, letters, donors(source, max(pairs)[1]) if donors else (), lines=drawn,
-            last=enlarged)
+            last=enlarged, guide_soft3=ref_s3)
         if enlarged is not None:
             # Dots in step with those around are better than any the model draws.
             drawn_big = given & (page == enlarged[0]) & (page != source)
-            page, _ = screen_run.fill(source, plain, page, cv2.morphologyEx(
-                drawn_big.astype("uint8"), cv2.MORPH_CLOSE, np.ones((5, 5), "uint8")) > 0, letters, tones)
+            fill_mask = cv2.morphologyEx(
+                drawn_big.astype("uint8"), cv2.MORPH_CLOSE, np.ones((5, 5), "uint8")) > 0
+            if fill_mask.any():
+                screen_prep = screen_run.prepare_fill(source, plain, letters, tones,
+                                                      source_soft=src_s25, letters_g4=letters_g4)
+                page, _ = screen_run.fill(source, plain, page, fill_mask, letters, tones,
+                                          prepared=screen_prep)
         hole, drawn = hole & ~given, drawn & ~given
         if not (hole | drawn | own).any():
             return page, dict(rebuilt=size, donated=1.0, real_print=1.0, lent=given)
@@ -663,8 +703,11 @@ def rebuild_art(page, ref, sources, lines, seen, series="", donors=None, enlarge
     # Without print the bare tone of the scan would show, a flat patch in a screen of dots. The page can
     # have its dots there already, and even the line.
     if enlarged is not None:
-        out, run = screen_run.fill(source, plain, out.astype("uint8"), (hole | drawn) & ~real, letters, tones)
-        real = real | run
+        rem = (hole | drawn) & ~real
+        if rem.any():
+            out, run = screen_run.fill(source, plain, out.astype("uint8"), rem, letters, tones,
+                                       prepared=screen_prep, source_soft=src_s25, letters_g4=letters_g4)
+            real = real | run
     bare_tone = own & ~real
     out = np.where(bare_tone & shows(page, plain), page, out)
     out = np.where(own, np.rint(out * (1 - ink)), out)
@@ -949,7 +992,8 @@ def redrawn_effects_all(ref, source, pages, labels=(), dialogue=()):
         thick = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
         # Without thin lines, or a stroke which touches one would belong to the drawing.
         n, labels_, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(thick.astype("uint8"), np.ones((5, 5), "uint8")) & dark)
-        count = lambda mask: np.bincount(labels_[mask], minlength=n)
+        count = lambda mask, _l=labels_, _n=n: native.label_counts_u8(_l, mask, _n)
+        count_inv = lambda mask, _l=labels_, _n=n: native.label_counts_u8(_l, mask, _n, invert=True)
         size = stats[:, 4]
         strokes = (count(thick) > 60) & (size > 100) & (size < 0.004 * ref.size) & (
             count(spoken) < 0.5 * size)
@@ -968,7 +1012,7 @@ def redrawn_effects_all(ref, source, pages, labels=(), dialogue=()):
         shared = None
         s_light = s > 200
         for page, removed, changed, result in zip(pages, removed_list, changed_list, results):
-            open_ = count(~removed)
+            open_ = count_inv(removed)
             # Whatever part of it the source shows decides, however small.
             seen = open_ > np.maximum(0.05 * size, 30)
             gone = strokes & seen & (count(~removed & s_light) > 0.8 * open_)
@@ -990,14 +1034,15 @@ def redrawn_effects_all(ref, source, pages, labels=(), dialogue=()):
         # On black the strokes are thin and fuzzy at this size. The drawing shows there in both
         # editions, so a mark beside a name which the source leaves black is lettering.
         n, marks, stats, _ = cv2.connectedComponentsWithStats((ref > 90).astype("uint8"))
-        count = lambda mask: np.bincount(marks[mask], minlength=n)
+        count = lambda mask, _l=marks, _n=n: native.label_counts_u8(_l, mask, _n)
+        count_inv = lambda mask, _l=marks, _n=n: native.label_counts_u8(_l, mask, _n, invert=True)
         size = stats[:, 4]
         free = (size > 20) & (size < 0.001 * ref.size) & (count(named) > 0.9 * size) & (count(spoken) < 0.1 * size)
         free[0] = False
         if free.any():
             src_bright = cv2.dilate(source, np.ones((5, 5), "uint8")) > 90
             for removed, result in zip(removed_list, results):
-                open_ = count(~removed)
+                open_ = count_inv(removed)
                 shown = count(~removed & src_bright)
                 gone = free & (open_ > 0.5 * size) & (shown < 0.1 * open_)
                 if gone.any():

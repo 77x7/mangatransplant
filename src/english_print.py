@@ -54,16 +54,29 @@ def _missing_paths(paths):
 
 
 def start_prepare(paths):
-    """Launch a single background process to enlarge all missing pages, returning Popen or None."""
+    """Launch a single background process to enlarge all missing pages, returning Popen or None.
+
+    Waits briefly for the child to acquire the cache lock before returning so forked workers
+    calling await_pages() never race ahead and spawn a second enlarger process.
+    """
     if weights() is None:
         return None
     _, missing = _missing_paths(paths)
     if not missing:
         return None
-    return subprocess.Popen(
+    r_fd, w_fd = os.pipe()
+    env = dict(os.environ, MT_ENLARGE_READY_FD=str(w_fd))
+    proc = subprocess.Popen(
         [sys.executable, "-B", str(Path(__file__).resolve()), *map(str, missing)],
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        env=env, pass_fds=(w_fd,),
     )
+    os.close(w_fd)
+    try:
+        os.read(r_fd, 1)
+    finally:
+        os.close(r_fd)
+    return proc
 
 
 def prepare(paths):
@@ -170,6 +183,13 @@ def main(paths):
     # Acquire the lock before importing torch so waiting workers never spawn duplicate processes.
     with open(CACHE / "lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        ready_fd = os.environ.get("MT_ENLARGE_READY_FD")
+        if ready_fd is not None:
+            try:
+                os.write(int(ready_fd), b"1")
+                os.close(int(ready_fd))
+            except OSError:
+                pass
         import torch
         _enable_blocking_cuda_sync(torch)
         import transplant
