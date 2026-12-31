@@ -15,27 +15,46 @@ import numpy as np
 import visual_qa as qa
 
 TOLERANCE = 30
-_span = {}  # The last whole page seen by excess().
+_span = {}  # The last few whole pages seen by excess().
+_soft = {}  # The last few whole pages blurred at sigma=1.8.
 
 
 def soft(a, sigma=1.8):
     return cv2.GaussianBlur(np.asarray(a, "f"), (0, 0), sigma)
 
 
+def _whole_key(a):
+    return a.shape, a.dtype.str, hashlib.sha1(np.ascontiguousarray(a)).digest()
+
+
+def _soft_cached(a):
+    if a.size <= 500_000:
+        return soft(a)
+    key = _whole_key(a)
+    if key in _soft:
+        return _soft[key]
+    out = soft(a)
+    if len(_soft) >= 4:
+        _soft.pop(next(iter(_soft)))
+    _soft[key] = out
+    return out
+
+
 def excess(art, guide):
     """How much darker (positive) or lighter (negative) art is than English within 3 pixels."""
     # One page is compared many times. Patches are small, and differ.
     whole = guide.size > 500_000
-    key = whole and (guide.shape, guide.dtype.str, hashlib.sha1(np.ascontiguousarray(guide)).digest())
+    key = whole and _whole_key(guide)
     if whole and key in _span:
         low, high = _span[key]
     else:
-        g, kernel = soft(guide), np.ones((7, 7), "uint8")
+        g, kernel = _soft_cached(guide), np.ones((7, 7), "uint8")
         low, high = cv2.erode(g, kernel), cv2.dilate(g, kernel)
         if whole:
-            _span.clear()
+            if len(_span) >= 4:
+                _span.pop(next(iter(_span)))
             _span[key] = low, high
-    a = soft(art)
+    a = _soft_cached(art)
     return np.maximum(0, low - a) - np.maximum(0, a - high)
 
 

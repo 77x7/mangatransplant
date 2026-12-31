@@ -7,6 +7,7 @@ final_check.blocking() accepts: 0 is flawless, 100 unusable.
 
 import argparse
 import functools
+import gc
 import json
 import re
 import sys
@@ -225,7 +226,7 @@ def left_foreign(ours, source, ref, rows, english):
 
 
 def judge_page(job):
-    return judged(job)[0]
+    return judged(job, need_enlarged=False)[0]
 
 
 def sharp_words(soft, hard, ref, boxes):
@@ -240,7 +241,7 @@ def sharp_words(soft, hard, ref, boxes):
     return np.rint(soft * (1 - share) + hard * share).astype("uint8")
 
 
-def judged(job):
+def judged(job, need_enlarged=True):
     """The findings of one page, and the images and lines needed to mend it."""
     k, files = job["page"], job["files"]
     ours, base, source = (cv2.imread(str(files[n]), 0) for n in ("ours", "base", "source"))
@@ -255,14 +256,9 @@ def judged(job):
     ref, warp, agreement = retype.register(base, guide)
     if ref is None or agreement < 0.8:
         return whole("not aligned", f"{agreement:.2f}"), None
+    ref_u8 = ref.astype("uint8")
+    ref_clip = np.clip(ref, 0, 255).astype("uint8")
     printed_source, printed_base = source, base
-    enlarged = english_print.laid([p for p, _ in pages], warp, ours.shape)
-    if enlarged is not None:
-        # As hard as the model draws it, a mended spot would stand out more than most faults.
-        tone = [cv2.GaussianBlur(i.astype("f"), (0, 0), 3) for i in (source, ref)]
-        shared = (np.abs(tone[0] - tone[1]) < 22) & (cv2.warpAffine(np.full(guide.shape, 255, "uint8"), warp, ours.shape[::-1],
-                                                                    flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0)
-        hard, enlarged = enlarged, retype.like_print(enlarged, source, shared, np.clip(ref, 0, 255).astype("uint8"))
     height, width = ours.shape
     seen = cv2.warpAffine(np.full(guide.shape, 255, "uint8"), warp, (width, height),
                           flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
@@ -275,10 +271,19 @@ def judged(job):
             if item := qa.line_box(rect, 1.0, ours.shape):
                 english.append((row["text"], [int(v) for v in item[0]]))
         offset += page.shape[1]
-    if enlarged is not None and enlarged is not hard:
-        enlarged = sharp_words(enlarged, hard, ref, [b for _, b in english])
-    if (area := cv2.imread(str(job["mended"]), 0) if Path(job.get("mended") or "-").is_file() else None) is not None:
-        base, source = (mending.expected(i, ref.astype("uint8") if enlarged is None else enlarged, area > 0) for i in (base, source))
+    area = cv2.imread(str(job["mended"]), 0) if Path(job.get("mended") or "-").is_file() else None
+    enlarged = None
+    if need_enlarged or area is not None:
+        enlarged = english_print.laid([p for p, _ in pages], warp, ours.shape)
+        if enlarged is not None:
+            # As hard as the model draws it, a mended spot would stand out more than most faults.
+            tone = [cv2.GaussianBlur(i.astype("f"), (0, 0), 3) for i in (source, ref)]
+            shared = (np.abs(tone[0] - tone[1]) < 22) & wide
+            hard, enlarged = enlarged, retype.like_print(enlarged, source, shared, ref_clip)
+            if enlarged is not hard:
+                enlarged = sharp_words(enlarged, hard, ref, [b for _, b in english])
+    if area is not None:
+        base, source = (mending.expected(i, ref_u8 if enlarged is None else enlarged, area > 0) for i in (base, source))
     if job["retype"].get("badge"):
         # The second pass took the badge of the foreign edition away. The page is compared with what was under it.
         laid = english_print.laid([p for p, _ in pages], warp, ours.shape)
@@ -292,18 +297,17 @@ def judged(job):
     lines = [(t, b, None, b[3] - b[1] - 8) for t, b in english]
     pieces = [english[i] for i in closing.plate_lines(ours.shape, lines)]
     plate = lambda text, box: (text, box) in pieces or transplant.END_PLATE.search(text) and box[1] > 0.85 * height
-    seen &= ~closing.strip_of(np.clip(ref, 0, 255).astype("uint8"), lines, 14)
+    seen &= ~closing.strip_of(ref_clip, lines, 14)
     for text, (x, y, u, v) in english:
         if plate(text, (x, y, u, v)):
             seen[max(0, y - 45) :, max(0, x - 70) : u + 70] = False
     # Japanese effects which the foreign edition redrew are missing on our page on purpose.
     names = retype.effect_labels(english, job["report"].get("suppressed_labels"))
     # The same word can also be one which the first pass lettered in English. That has to be there.
-    placed, where = retype.placed_names(ref.astype("uint8"), source, base, names)
+    placed, where = retype.placed_names(ref_u8, source, base, names)
     # The lettering pass went by the same look. What the first pass shows is no missing effect.
     others = [b for _, b in english if not any(b is k for _, k in names)]
-    missing = np.logical_and(*(retype.redrawn_effects(ref.astype("uint8"), source, image, [b for _, b in names], others)
-                               for image in (ours, base)))
+    missing = np.logical_and(*retype.redrawn_effects_all(ref_u8, source, (ours, base), [b for _, b in names], others))
     seen &= ~missing | where
     read = [(r["text"], [int(r["x"]), int(r["y"]), int(r["x"] + r["w"]), int(r["y"] + r["h"])]) for r in job["read"]]
     records = job["retype"].get("records", [])
@@ -311,39 +315,39 @@ def judged(job):
     found += check.confirmed(check.text(read, [e for e in english if not plate(*e)], job["known"]), ours, ref)
     boxes = [b for _, b in read] + [b for _, b in english]
     told = [f["box"] for f in found if f["kind"] == "foreign text"]
-    found += [f for f in left_foreign(ours, source, ref.astype("uint8"), job["source_read"], english)
+    found += [f for f in left_foreign(ours, source, ref_u8, job["source_read"], english)
               if not any(min(f["box"][2], b[2]) > max(f["box"][0], b[0]) and
                          min(f["box"][3], b[3]) > max(f["box"][1], b[1]) for b in told)]
     found += left_beyond(ours, source, wide, job["source_read"])
-    cut = retype.cut_words(ours, source, ref.astype("uint8"), wide, job["source_read"]) & (ours < 160)
+    cut = retype.cut_words(ours, source, ref_u8, wide, job["source_read"]) & (ours < 160)
     if cut.sum() > 60:
         ys, xs = np.nonzero(cut)
         found.append(dict(kind="foreign text", box=[int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1],
                           text="cut at the edge", strength=int(cut.sum())))
-    found += mixed_art.found(ours, source, ref.astype("uint8"), seen, boxes + [
+    found += mixed_art.found(ours, source, ref_u8, seen, boxes + [
         (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]) for r in job["source_read"]])
-    found += check.lines(ours, ref, records) + check.marks(ours, ref.astype("uint8"), records)
+    found += check.lines(ours, ref, records) + check.marks(ours, ref_u8, records)
     # Lines which kept the print of the first pass are read letter by letter as well.
     # What was found not to stand there, as a kept effect says it, is no print to read.
     absent = set(job["retype"].get("absent") or ())
     kept = check.kept_lines([e for e in english if not plate(*e) and e[0] not in absent
                              and not any(e[1] == k for _, k in names)],
                             records, job["known"])
-    found += check.broken(ours, ref.astype("uint8"), records + kept, read, english, source)
+    found += check.broken(ours, ref_u8, records + kept, read, english, source)
     strip = qa.grow(retype.foreign_plate(ours.shape, job["source_read"]), 70)  # Taken away on purpose.
-    found += spoiled(ours, base, ref.astype("uint8"), seen & ~strip, english,
-                     shades=printed_shades(ours, ref.astype("uint8"), source, job["retype"].get("titles") or ()), source=source)
+    found += spoiled(ours, base, ref_u8, seen & ~strip, english,
+                     shades=printed_shades(ours, ref_u8, source, job["retype"].get("titles") or ()), source=source)
     found += [dict(kind="wrong shade", box=box, area=size, strength=round(off, 1))
-              for box, size, off in retype.wrong_shade(ours, printed_source, ref.astype("uint8"), seen & ~strip)]
-    found += check.torn(ours, ref.astype("uint8"), source, seen,
+              for box, size, off in retype.wrong_shade(ours, printed_source, ref_u8, seen & ~strip)]
+    found += check.torn(ours, ref_u8, source, seen,
                         [b for t, b in english if check.words(t)])
     odd = check.spelling(records, job["known"])
     slips = [f["box"] for f in odd if letter_check.slip(f["text"].split(" in ")[0], job["known"])]
     found += odd + letter_check.wrong(ours, ref, records, slips)
-    found += small_print(ours, ref.astype("uint8"), job["report"])
+    found += small_print(ours, ref_u8, job["report"])
     editions = functools.cache(lambda: transplant.Donors(job["donors"]).for_page(source, job["report"]["source"])
                                if job["donors"] else [])
-    found += lost_print(ours, base, source, ref.astype("uint8"), english, editions if job["donors"] else None,
+    found += lost_print(ours, base, source, ref_u8, english, editions if job["donors"] else None,
                         job["report"].get("reason") != check.WITHHELD)
     for sl, piece, text in retype.letter_tips(ours, base, records):
         ys, xs = np.nonzero(piece)
@@ -351,7 +355,7 @@ def judged(job):
         found.append(dict(kind="letter tip", box=[x, y, x + int(np.ptp(xs)) + 1, y + int(np.ptp(ys)) + 1],
                           text=text, strength=int(piece.sum())))
     if job["retype"].get("english_pictures"):
-        found = [f for f in found if not taken_over(f, ours, base, ref.astype("uint8"))]
+        found = [f for f in found if not taken_over(f, ours, base, ref_u8)]
     if job["retype"].get("skipped"):
         found += whole("page left out", job["retype"]["skipped"])
     rows = [(t, b, None, b[3] - b[1] - 8) for t, b in english]
@@ -374,20 +378,20 @@ def judged(job):
              and not kept_effect(f, ours, source, job["report"], english, job["known"],
                                     [b for _, b in placed])]
     if any(f["kind"] in ("lost ink", "cut line", "smudged") for f in found):
-        effects = retype.kept_effects(ref.astype("uint8"), source, ours)
+        effects = retype.kept_effects(ref_u8, source, ours)
         # What an effect left of an English letter beside it was taken away on purpose.
-        rest, count = retype.without_torn_letters(base, source, ref.astype("uint8"), qa.grow(effects, 14))
+        rest, count = retype.without_torn_letters(base, source, ref_u8, qa.grow(effects, 14))
         gone = rest != base if count else np.zeros(base.shape, bool)
         found = [f for f in found if not beside_effect(f, effects)
                  and not (f["kind"] in ("lost ink", "cut line") and beside_effect(f, gone, 0.35))]
-    found += leftover + check.erased_lines(ours, ref.astype("uint8"), source, seen & ~retype.near_words(
+    found += leftover + check.erased_lines(ours, ref_u8, source, seen & ~retype.near_words(
         ours.shape, job["source_read"], wide=True) & ~retype.closing_corner(ours.shape, rows))
     if job["donors"] and any(f["kind"] in ("lost ink", "cut line", "smudged") for f in found):
         prints = [(d[0], d[1] > 0) for d in editions()]
         found = [f for f in found if not printed(f, ours, prints)]
     # A repair copies from English, which shows its closing strip there, with a frame wider than its words.
     usable = seen & ~retype.closing_corner(ours.shape, rows)
-    return [dict(f, page=k + 1) for f in found], (ours, printed_source, ref.astype("uint8"), usable, records, enlarged)
+    return [dict(f, page=k + 1) for f in found], (ours, printed_source, ref_u8, usable, records, enlarged)
 
 
 def helps(before, after):
@@ -462,7 +466,9 @@ def judge(english, source, base, finished, workers=3, donors=(), mend=True):
                          files=dict(ours=ours[k], base=base / ours[k].name, source=src), read=mine.get(ours[k], []),
                          source_read=foreign.get(src, []), report=p, retype=typeset[k + 1], known=known, script=script,
                          mended=mending.record(finished, ours[k].name), donors=[str(d) for d in donors]))
-    with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as pool:
+    cv2.setNumThreads(1)
+    gc.freeze()
+    with ProcessPoolExecutor(workers, mp_context=get_context("fork")) as pool:
         found = list(pool.map(judge_page, jobs))
         bad = [n for n, page in enumerate(found) if mend and check.score(page) >= check.BAD_PAGE]
         for n, left in zip(bad, pool.map(mend_page, [jobs[n] for n in bad])):

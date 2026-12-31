@@ -367,11 +367,11 @@ def shows(page, guide):
 def print_tones(guide, source, bare):
     """How grey the print is for every grey of the scan, learnt where both show the same art."""
     a, b = (cv2.GaussianBlur(image.astype("f"), (0, 0), 3)[bare] for image in (guide, source))
-    steps, found = np.arange(4, 256, 8), []
-    for k in steps:
-        near = np.abs(a - k) < 6
-        found.append(float(np.median(b[near])) if near.sum() > 400 else np.nan)
-    found = np.array(found)
+    steps = np.arange(4, 256, 8)
+    found = native.print_tones_medians(a, b, 400)
+    if found is None:
+        found = np.array([float(np.median(b[near])) if (near := np.abs(a - k) < 6).sum() > 400 else np.nan
+                          for k in steps])
     if np.isnan(found).all():
         return np.arange(256, dtype="f")
     known = ~np.isnan(found)
@@ -410,7 +410,7 @@ def like_print(enlarged, source, bare, guide=None):
     if harder(enlarged) < 1.25:
         return enlarged
     level = soft(enlarged, 3)
-    aim = np.interp(level, np.arange(256), print_tones(enlarged, source, bare))
+    aim = native.interp_256(level, print_tones(enlarged, source, bare))
     ink = (255 - enlarged.astype("f")) * np.clip((255 - aim) / np.maximum(4, 255 - level), 0, 1.3)
     looks = [255 - (ink if not sigma else soft(ink, sigma)) for sigma in (0, 0.5, 0.65, 0.8, 0.95, 1.1)]
     best = min(looks, key=lambda image: abs(harder(image) - 1))
@@ -741,9 +741,11 @@ def harmed(page, original, guide, lent=None):
     worse |= (spread0 > 40) & (spread < 0.7 * spread0) & (tone > tone0 - 2) & own
     # A soft copy of a crisp line follows the soft scan better, and is still worse print.
     worse |= (grey > 0.3) & (grey > 1.5 * grey0) & (fine0 > 1.3 * fine) & (tone > tone0 - 12) & own
-    worse &= ~newly_dotted(page, original, guide)
     # Soft fill of the first pass follows a soft guide well, and is still wrong.
-    out[sl] = worse & (changed[sl] > 0) & ~(cv2.dilate(before.astype("uint8"), np.ones((9, 9), "uint8")) > 0)
+    worse &= (changed[sl] > 0) & ~(cv2.dilate(before.astype("uint8"), np.ones((9, 9), "uint8")) > 0)
+    if worse.any():
+        worse &= ~newly_dotted(page, original, guide)
+    out[sl] = worse
     return out
 
 
@@ -755,6 +757,8 @@ def true_tone(guide, source, untouched, step=8, least=1500, darkest=140):
     wide, printed = (cv2.GaussianBlur(i.astype("f"), (0, 0), 4) for i in (guide, source))
     calm = cv2.morphologyEx(wide, cv2.MORPH_GRADIENT, np.ones((15, 15), "uint8")) < 14
     calm &= cv2.erode(untouched.astype("uint8"), np.ones((25, 25), "uint8")) > 0
+    if (fast := native.true_tone_apply(wide, printed, calm, step, least, darkest)) is not None:
+        return fast
     bins = (wide / step).astype(int)
     target, known = wide.copy(), np.zeros(guide.shape, bool)
     for k in range(darkest // step, 240 // step + 1):
@@ -847,6 +851,8 @@ def without_harm(page, original, guide, lent=None):
     lent marks real print of another edition, in which scraps of the old fill would show as specks.
     """
     worse = harmed(page, original, guide, lent)
+    if not worse.any():
+        return page
     changed = (cv2.absdiff(page, original) > 40).astype("uint8")
     n, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(changed, np.ones((3, 3), "uint8")))
     small = np.bincount(labels[worse], minlength=n) > 0.4 * stats[:, 4]
@@ -879,15 +885,10 @@ def mended_marks(page, guide, source, others, seen, lines):
     return out
 
 
-def redrawn_effects(ref, source, page, labels=(), dialogue=()):
-    """Japanese effects which English shows and the foreign edition replaced by its own drawing.
-
-    labels are the boxes of the small English names beside them. Where foreign dialogue was
-    removed the source cannot tell, so what stands around it or such a name decides.
-    dialogue are the boxes of all other English lines.
-    """
-    removed = removed_text(page, source)
-    changed = cv2.absdiff(page, source) > 60
+def redrawn_effects_all(ref, source, pages, labels=(), dialogue=()):
+    """redrawn_effects() for several versions of the same page, sharing the work on ref and source."""
+    removed_list = [removed_text(page, source) for page in pages]
+    changed_list = [cv2.absdiff(page, source) > 60 for page in pages]
     named = np.zeros(ref.shape, bool)
     for x, y, u, v in labels:
         m = round(2.5 * (v - y))
@@ -895,17 +896,19 @@ def redrawn_effects(ref, source, page, labels=(), dialogue=()):
     spoken = np.zeros(ref.shape, bool)
     for x, y, u, v in dialogue:
         spoken[max(0, y) : v, max(0, x) : u] = True
-    result = np.zeros(ref.shape, bool)
+    results = [np.zeros(ref.shape, bool) for _ in pages]
     for r, s in ((ref, source), (255 - ref, 255 - source)):  # They can be white on black as well.
         dark = (r < 110).astype("uint8")
         thick = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
         # Without thin lines, or a stroke which touches one would belong to the drawing.
         n, labels_, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(thick.astype("uint8"), np.ones((5, 5), "uint8")) & dark)
         count = lambda mask: np.bincount(labels_[mask], minlength=n)
-        size, open_ = stats[:, 4], count(~removed)
+        size = stats[:, 4]
         strokes = (count(thick) > 60) & (size > 100) & (size < 0.004 * ref.size) & (
             count(spoken) < 0.5 * size)
         strokes[0] = False
+        if not strokes.any():
+            continue
         others = qa.grow(strokes[labels_], 3)
         for k in np.flatnonzero(strokes):  # Lettering stands free on paper or on black. Art does not.
             x, y, w, h = stats[k][:4]
@@ -913,34 +916,58 @@ def redrawn_effects(ref, source, page, labels=(), dialogue=()):
             piece = labels_[sl] == k
             ring = qa.grow(piece, 7) & ~qa.grow(piece, 3) & ~others[sl]
             strokes[k] = ring.sum() < 30 or (r[sl][ring] > 190).mean() > 0.75
-        # Whatever part of it the source shows decides, however small.
-        seen = open_ > np.maximum(0.05 * size, 30)
-        gone = strokes & seen & (count(~removed & (s > 200)) > 0.8 * open_)
-        near = named | (qa.grow(gone[labels_], 40) if gone.any() else False)
-        # What both editions print at the same place is the drawing, whatever was removed around it.
-        shared = count(cv2.dilate((s < 110).astype("uint8"), np.ones((3, 3), "uint8")) > 0) > 0.8 * size
-        gone |= strokes & ~seen & ~shared & (count(near) > 0.5 * size)
-        if r is not ref:
-            # The hole in a letter of the logo looks like this too. The first pass took it from
-            # the English page as a whole, which it never does with an effect.
-            shown = count((255 - page < 110) & changed) > 0.2 * size
-            gone &= ~(shown & (count(cv2.dilate((page > 145).astype("uint8"), np.ones((3, 3), "uint8")) > 0) > 0.95 * size))
-        if gone.any():
-            result |= qa.grow(gone[labels_], 6)
-    # On black the strokes are thin and fuzzy at this size. The drawing shows there in both
-    # editions, so a mark beside a name which the source leaves black is lettering.
-    n, marks, stats, _ = cv2.connectedComponentsWithStats((ref > 90).astype("uint8"))
-    count = lambda mask: np.bincount(marks[mask], minlength=n)
-    size, open_ = stats[:, 4], count(~removed)
-    free = (size > 20) & (size < 0.001 * ref.size) & (count(named) > 0.9 * size) & (count(spoken) < 0.1 * size)
-    free[0] = False
-    shown = count(~removed & (cv2.dilate(source, np.ones((5, 5), "uint8")) > 90))
-    gone = free & (open_ > 0.5 * size) & (shown < 0.1 * open_)
-    if gone.any():
-        beside = qa.grow(gone[marks], 20)
-        gone |= free & (open_ < 0.2 * size) & (count(beside) > 0.5 * size)
-        result |= qa.grow(gone[marks], 4)
-    return result
+        if not strokes.any():
+            continue
+        shared = None
+        s_light = s > 200
+        for page, removed, changed, result in zip(pages, removed_list, changed_list, results):
+            open_ = count(~removed)
+            # Whatever part of it the source shows decides, however small.
+            seen = open_ > np.maximum(0.05 * size, 30)
+            gone = strokes & seen & (count(~removed & s_light) > 0.8 * open_)
+            if (strokes & ~seen).any():
+                near = named | (qa.grow(gone[labels_], 40) if gone.any() else False)
+                if shared is None:
+                    # What both editions print at the same place is the drawing, whatever was removed around it.
+                    shared = count(cv2.dilate((s < 110).astype("uint8"), np.ones((3, 3), "uint8")) > 0) > 0.8 * size
+                gone |= strokes & ~seen & ~shared & (count(near) > 0.5 * size)
+            if r is not ref and gone.any():
+                # The hole in a letter of the logo looks like this too. The first pass took it from
+                # the English page as a whole, which it never does with an effect.
+                shown = count((255 - page < 110) & changed) > 0.2 * size
+                if (gone & shown).any():
+                    gone &= ~(shown & (count(cv2.dilate((page > 145).astype("uint8"), np.ones((3, 3), "uint8")) > 0) > 0.95 * size))
+            if gone.any():
+                result |= qa.grow(gone[labels_], 6)
+    if labels:
+        # On black the strokes are thin and fuzzy at this size. The drawing shows there in both
+        # editions, so a mark beside a name which the source leaves black is lettering.
+        n, marks, stats, _ = cv2.connectedComponentsWithStats((ref > 90).astype("uint8"))
+        count = lambda mask: np.bincount(marks[mask], minlength=n)
+        size = stats[:, 4]
+        free = (size > 20) & (size < 0.001 * ref.size) & (count(named) > 0.9 * size) & (count(spoken) < 0.1 * size)
+        free[0] = False
+        if free.any():
+            src_bright = cv2.dilate(source, np.ones((5, 5), "uint8")) > 90
+            for removed, result in zip(removed_list, results):
+                open_ = count(~removed)
+                shown = count(~removed & src_bright)
+                gone = free & (open_ > 0.5 * size) & (shown < 0.1 * open_)
+                if gone.any():
+                    beside = qa.grow(gone[marks], 20)
+                    gone |= free & (open_ < 0.2 * size) & (count(beside) > 0.5 * size)
+                    result |= qa.grow(gone[marks], 4)
+    return results
+
+
+def redrawn_effects(ref, source, page, labels=(), dialogue=()):
+    """Japanese effects which English shows and the foreign edition replaced by its own drawing.
+
+    labels are the boxes of the small English names beside them. Where foreign dialogue was
+    removed the source cannot tell, so what stands around it or such a name decides.
+    dialogue are the boxes of all other English lines.
+    """
+    return redrawn_effects_all(ref, source, (page,), labels, dialogue)[0]
 
 
 def kept_effects(ref, source, page):

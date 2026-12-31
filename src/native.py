@@ -58,6 +58,17 @@ def library():
     lib.best_move.restype = i
     lib.ecc_sums.argtypes = [p, i, i, p, i, i, p, i, p]
     lib.ecc_sums.restype = None
+    z = ctypes.c_size_t
+    lib.letter_fit.argtypes = [p, p, p, p, i, i, i, i, i, i, p]
+    lib.letter_fit.restype = None
+    lib.print_tones_medians.argtypes = [p, p, z, i, p]
+    lib.print_tones_medians.restype = None
+    lib.true_tone_apply.argtypes = [p, p, p, z, i, i, i, p, p]
+    lib.true_tone_apply.restype = None
+    lib.interp_256.argtypes = [p, z, p, p]
+    lib.interp_256.restype = None
+    lib.label_max_u8.argtypes = [p, p, z, p]
+    lib.label_max_u8.restype = None
     return lib
 
 
@@ -218,3 +229,64 @@ def align(want, other, warp, motion, criteria, mask=None, size=5):
         else:
             matrix += np.append(step, 0).reshape(3, 3).T
     return float(score), matrix[: len(warp)].astype("f4")
+
+
+def letter_fit(letter, print_, own, other, x, y):
+    """Best half-pixel-shifted gap of one letter against the print, matching letter_check.fit."""
+    lib = library()
+    if not lib:
+        return None
+    letter, print_, own, other = (plain(a, "f4") for a in (letter, print_, own, other))
+    h, w = letter.shape
+    ph, pw = print_.shape
+    out = np.empty((h, w), "f4")
+    lib.letter_fit(letter.ctypes.data, print_.ctypes.data, own.ctypes.data, other.ctypes.data,
+                   h, w, ph, pw, int(x), int(y), out.ctypes.data)
+    return out
+
+
+def print_tones_medians(a, b, min_count=400):
+    """Binned medians for retype.print_tones, or None if native code is off."""
+    lib = library()
+    if not lib:
+        return None
+    a, b = plain(a, "f4"), plain(b, "f4")
+    out = np.empty(32, "f8")
+    lib.print_tones_medians(a.ctypes.data, b.ctypes.data, a.size, int(min_count), out.ctypes.data)
+    return out
+
+
+def true_tone_apply(wide, printed, calm, step, least, darkest):
+    """Single-pass binned tone shift for retype.true_tone, or None if native code is off."""
+    lib = library()
+    if not lib or (240 // step - darkest // step + 1) > 256:
+        return None
+    wide, printed, calm = plain(wide, "f4"), plain(printed, "f4"), plain(calm, "u1")
+    target = np.empty(wide.shape, "f4")
+    known = np.empty(wide.shape, "u1")
+    lib.true_tone_apply(wide.ctypes.data, printed.ctypes.data, calm.ctypes.data, wide.size,
+                        int(step), int(least), int(darkest), target.ctypes.data, known.ctypes.data)
+    return target, known.view(bool)
+
+
+def interp_256(x, fp):
+    """Linear interpolation for xp = 0..255 without binary search."""
+    lib = library()
+    if not lib or len(fp) != 256:
+        return np.interp(x, np.arange(256), fp)
+    x_c, fp_c = plain(x, "f4"), plain(fp, "f8")
+    out = np.empty(x.shape, "f8")
+    lib.interp_256(x_c.ctypes.data, x_c.size, fp_c.ctypes.data, out.ctypes.data)
+    return out
+
+
+def label_max_u8(labels, image, n):
+    """Per-label maximum of a uint8 image, replacing np.maximum.at."""
+    peak = np.zeros(n, "f4")
+    lib = library()
+    if not lib:
+        np.maximum.at(peak, labels.ravel(), image.ravel())
+        return peak
+    labels_c, image_c = plain(labels, "i4"), plain(image, "u1")
+    lib.label_max_u8(labels_c.ctypes.data, image_c.ctypes.data, labels_c.size, peak.ctypes.data)
+    return peak

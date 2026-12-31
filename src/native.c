@@ -559,3 +559,224 @@ void word_look(const float *const *fields, const int *widths, const int *heights
     free(J);
     free(canvas);
 }
+
+/* Exact half-pixel bilinear sample of a (ah x aw) at (x0 + half_x*0.5, y0 + half_y*0.5), border replicated,
+   for the 9 subpixel moves of letter_check.fit. Writes the lowest-energy gap into out. */
+__attribute__((optimize("no-fast-math")))
+void letter_fit(const float *restrict letter, const float *restrict print_, const float *restrict own,
+                const float *restrict other, int h, int w, int ph, int pw, int x0, int y0, float *restrict out)
+{
+    double best = INFINITY;
+    float *cur = malloc(sizeof(float) * (size_t)h * w);
+    if (!cur) return;
+    for (int hdy = -1; hdy <= 1; hdy++) {
+        for (int hdx = -1; hdx <= 1; hdx++) {
+            int ix = hdx < 0 ? x0 - 1 : x0;
+            int iy = hdy < 0 ? y0 - 1 : y0;
+            int fx = hdx != 0, fy = hdy != 0;
+            float sum = 0.0f;
+            for (int r = 0; r < h; r++) {
+                int r0 = iy + r; if (r0 < 0) r0 = 0; else if (r0 >= ph) r0 = ph - 1;
+                int r1 = iy + r + 1; if (r1 < 0) r1 = 0; else if (r1 >= ph) r1 = ph - 1;
+                const float *pr0 = print_ + (size_t)r0 * pw, *pr1 = print_ + (size_t)r1 * pw;
+                const float *or0 = other + (size_t)r0 * pw, *or1 = other + (size_t)r1 * pw;
+                const float *lt = letter + (size_t)r * w, *ow = own + (size_t)r * w;
+                float *dst = cur + (size_t)r * w;
+                for (int c = 0; c < w; c++) {
+                    int c0 = ix + c; if (c0 < 0) c0 = 0; else if (c0 >= pw) c0 = pw - 1;
+                    int c1 = ix + c + 1; if (c1 < 0) c1 = 0; else if (c1 >= pw) c1 = pw - 1;
+                    float pv, ov;
+                    if (!fx && !fy) {
+                        pv = pr0[c0]; ov = or0[c0];
+                    } else if (!fy) {
+                        pv = 0.5f * (pr0[c0] + pr0[c1]);
+                        ov = 0.5f * (or0[c0] + or0[c1]);
+                    } else if (!fx) {
+                        pv = 0.5f * (pr0[c0] + pr1[c0]);
+                        ov = 0.5f * (or0[c0] + or1[c0]);
+                    } else {
+                        pv = 0.25f * (pr0[c0] + pr0[c1] + pr1[c0] + pr1[c1]);
+                        ov = 0.25f * (or0[c0] + or0[c1] + or1[c0] + or1[c1]);
+                    }
+                    float g = (lt[c] - pv) * ow[c] * (1.0f - ov);
+                    dst[c] = g;
+                    sum += g * g;
+                }
+            }
+            if ((double)sum < best) {
+                best = (double)sum;
+                memcpy(out, cur, sizeof(float) * (size_t)h * w);
+            }
+        }
+    }
+    free(cur);
+}
+
+/* Floyd-Rivest / Hoare quickselect on float array a[0..n-1] so a[k] is the k-th smallest element. */
+static float qselect_f(float *a, size_t n, size_t k)
+{
+    size_t l = 0, r = n - 1;
+    while (l < r) {
+        size_t m = l + ((r - l) >> 1);
+        float t;
+        if (a[m] < a[l]) { t = a[m]; a[m] = a[l]; a[l] = t; }
+        if (a[r] < a[l]) { t = a[r]; a[r] = a[l]; a[l] = t; }
+        if (a[r] < a[m]) { t = a[r]; a[r] = a[m]; a[m] = t; }
+        float pivot = a[m];
+        size_t i = l, j = r;
+        while (i <= j) {
+            while (a[i] < pivot) i++;
+            while (a[j] > pivot) j--;
+            if (i <= j) {
+                t = a[i]; a[i] = a[j]; a[j] = t;
+                i++;
+                if (j == 0) break;
+                j--;
+            }
+        }
+        if (k <= j) r = j;
+        else if (k >= i) l = i;
+        else break;
+    }
+    return a[k];
+}
+
+static float median_f32(float *a, size_t n)
+{
+    size_t mid = n >> 1;
+    if (n & 1) return qselect_f(a, n, mid);
+    float v0 = qselect_f(a, n, mid - 1);
+    float v1 = a[mid];
+    for (size_t i = mid + 1; i < n; i++)
+        if (a[i] < v1) v1 = a[i];
+    return 0.5f * (v0 + v1);
+}
+
+static double percentile_f(float *a, size_t n, double p)
+{
+    double pos = p * (double)(n - 1);
+    size_t lo = (size_t)floor(pos), hi = (size_t)ceil(pos);
+    float v0 = qselect_f(a, n, lo);
+    if (hi == lo) return (double)v0;
+    float v1 = a[hi];
+    for (size_t i = lo + 1; i < n; i++)
+        if (a[i] < v1) v1 = a[i];
+    return (double)v0 + (pos - (double)lo) * ((double)v1 - (double)v0);
+}
+
+/* Medians of b for each k in 4, 12, ..., 252 where |a - k| < 6 and count > min_count, else NaN.
+   a and b are masked to bare pixels (length n). Each a[i] falls into at most 2 bins. */
+void print_tones_medians(const float *restrict a, const float *restrict b, size_t n, int min_count, double *restrict out)
+{
+    size_t counts[32] = {0};
+    for (size_t i = 0; i < n; i++) {
+        float v = a[i];
+        int j = (int)floorf((v - 4.0f) * 0.125f);
+        if (j >= 0 && j < 32 && fabsf(v - (4.0f + 8.0f * j)) < 6.0f) counts[j]++;
+        if (j + 1 >= 0 && j + 1 < 32 && fabsf(v - (4.0f + 8.0f * (j + 1))) < 6.0f) counts[j + 1]++;
+    }
+    size_t offsets[33];
+    offsets[0] = 0;
+    for (int j = 0; j < 32; j++) offsets[j + 1] = offsets[j] + counts[j];
+    float *buf = malloc(sizeof(float) * (offsets[32] ? offsets[32] : 1));
+    if (!buf) return;
+    size_t pos[32];
+    memcpy(pos, offsets, sizeof(pos));
+    for (size_t i = 0; i < n; i++) {
+        float v = a[i], bv = b[i];
+        int j = (int)floorf((v - 4.0f) * 0.125f);
+        if (j >= 0 && j < 32 && fabsf(v - (4.0f + 8.0f * j)) < 6.0f) buf[pos[j]++] = bv;
+        if (j + 1 >= 0 && j + 1 < 32 && fabsf(v - (4.0f + 8.0f * (j + 1))) < 6.0f) buf[pos[j + 1]++] = bv;
+    }
+    for (int j = 0; j < 32; j++) {
+        if (counts[j] > (size_t)min_count)
+            out[j] = (double)median_f32(buf + offsets[j], counts[j]);
+        else
+            out[j] = NAN;
+    }
+    free(buf);
+}
+
+/* Single-pass binned median and IQR for retype.true_tone. Writes target and known (uint8 bool). */
+void true_tone_apply(const float *restrict wide, const float *restrict printed, const uint8_t *restrict calm,
+                     size_t n, int step, int least, int darkest, float *restrict target, uint8_t *restrict known)
+{
+    int k0 = darkest / step, k1 = 240 / step;
+    int nb = k1 - k0 + 1;
+    if (nb <= 0 || nb > 256) return;
+    size_t counts[256] = {0};
+    float inv = 1.0f / (float)step;
+    for (size_t i = 0; i < n; i++) {
+        if (!calm[i]) continue;
+        int k = (int)(wide[i] * inv);
+        if (k >= k0 && k <= k1) counts[k - k0]++;
+    }
+    size_t offsets[257];
+    offsets[0] = 0;
+    for (int j = 0; j < nb; j++) offsets[j + 1] = offsets[j] + counts[j];
+    float *buf = malloc(sizeof(float) * (offsets[nb] ? offsets[nb] : 1));
+    if (!buf) return;
+    size_t pos[256];
+    memcpy(pos, offsets, sizeof(size_t) * (size_t)nb);
+    for (size_t i = 0; i < n; i++) {
+        if (!calm[i]) continue;
+        int k = (int)(wide[i] * inv);
+        if (k >= k0 && k <= k1) buf[pos[k - k0]++] = printed[i] - wide[i];
+    }
+    float shift[256];
+    uint8_t ok[256];
+    for (int j = 0; j < nb; j++) {
+        if (counts[j] < (size_t)least) {
+            shift[j] = 0.0f; ok[j] = 0;
+            continue;
+        }
+        float *arr = buf + offsets[j];
+        double q75 = percentile_f(arr, counts[j], 0.75);
+        double q25 = percentile_f(arr, counts[j], 0.25);
+        if (q75 - q25 > 9.0) {
+            shift[j] = 0.0f; ok[j] = 0;
+        } else {
+            shift[j] = median_f32(arr, counts[j]);
+            ok[j] = 1;
+        }
+    }
+    free(buf);
+    for (size_t i = 0; i < n; i++) {
+        float w = wide[i];
+        int k = (int)(w * inv);
+        if (k >= k0 && k <= k1 && ok[k - k0]) {
+            target[i] = w + shift[k - k0];
+            known[i] = 1;
+        } else {
+            target[i] = w;
+            known[i] = 0;
+        }
+    }
+}
+
+/* Linear interpolation into a 256-entry table indexed by 0..255, matching np.interp(x, np.arange(256), fp). */
+void interp_256(const float *restrict x, size_t n, const double *restrict fp, double *restrict out)
+{
+    for (size_t i = 0; i < n; i++) {
+        double v = (double)x[i];
+        if (v <= 0.0) {
+            out[i] = fp[0];
+        } else if (v >= 255.0) {
+            out[i] = fp[255];
+        } else {
+            int k = (int)v;
+            double f = v - (double)k;
+            out[i] = fp[k] + f * (fp[k + 1] - fp[k]);
+        }
+    }
+}
+
+/* Per-label maximum of a uint8 image, replacing np.maximum.at(peak, labels.ravel(), image.ravel()). */
+void label_max_u8(const int32_t *restrict labels, const uint8_t *restrict image, size_t n, float *restrict peak)
+{
+    for (size_t i = 0; i < n; i++) {
+        int32_t k = labels[i];
+        float v = (float)image[i];
+        if (v > peak[k]) peak[k] = v;
+    }
+}

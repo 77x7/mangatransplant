@@ -7,6 +7,7 @@ shift and no dot is out of place at the edge of the hole. The shifts are measure
 import cv2
 import numpy as np
 
+import native
 import visual_qa as qa
 
 FAR = 176  # Pixels. A shift can be measured well so far, and holes of a line of text are not wider.
@@ -62,7 +63,7 @@ def own_tone(source, aim, letters):
 
 def toned(enlarged, source, guide, letters, tones):
     """The enlarged scan as light as the print around each place. One edition can print a dark tile lighter."""
-    aim = np.interp(soft(guide, 2.5), np.arange(256), tones)
+    aim = native.interp_256(soft(guide, 2.5), tones)
     offset, _ = own_tone(source, aim, letters)
     offset = np.where((np.abs(offset) > 6) & (aim > 25) & (aim < 235), np.clip(offset, -40, 40), 0)
     offset = soft(offset, 6)
@@ -77,7 +78,7 @@ def fill(source, guide, page, hole, letters, tones):
     grey of the scan.
     """
     out, done = page.copy(), np.zeros(hole.shape, bool)
-    aim = np.interp(soft(guide, 2.5), np.arange(256), tones)
+    aim = native.interp_256(soft(guide, 2.5), tones)
     offset, same = own_tone(source, aim, letters)
     aim = aim + offset
     calm = even(guide)

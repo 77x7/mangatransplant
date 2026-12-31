@@ -21,6 +21,8 @@ TONE = 14
 
 
 def spots(mask, strength, least, kind):
+    if int(np.count_nonzero(mask)) < least:
+        return []
     n, labels, stats, _ = cv2.connectedComponentsWithStats(
         cv2.dilate(mask.astype("uint8"), np.ones((9, 9), "uint8")))
     found = []
@@ -51,7 +53,9 @@ def art(ours, ref, source, seen=None):
     pale = changed & flat & (a - g > TONE) & (a > 246) & (a - g > s - g + 8)
     # Print is always crisper than the soft English scan. Where it is not, it was smeared.
     own, full = detail(ours), detail(ref)
-    blurred = changed & (full > 18) & (own < 0.75 * full) & ((own < 0.75 * detail(source)) | (source > 250))
+    blurred = changed & (full > 18) & (own < 0.75 * full)
+    if blurred.any():
+        blurred &= (own < 0.75 * detail(source)) | (source > 250)
     # What excess() forgives, because there is paper within 3 pixels: a cut in a line as thin as a panel border.
     cut = page_audit.excess(ref, ours)
     thin = changed & (cut > CUT) & (ours > 200) & ~lost

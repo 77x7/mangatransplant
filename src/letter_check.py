@@ -3,6 +3,8 @@
 import cv2
 import numpy as np
 
+import native
+
 ALIKE = 0.3, 0.45  # Two prints of one letter differ less than this, or at least by its form.
 OTHER_FONT = 0.215  # 827 good lines of two series stay under 0.205, an italic for a bold reaches 0.245.
 SMALL_FONT = 0.26  # Small print is soft, which alone makes 0.24.
@@ -19,6 +21,8 @@ def fit(letter, print_, own, other, reach):
     """The largest local disagreement of one letter with the print, at its best place."""
     found = cv2.matchTemplate(print_, letter, cv2.TM_SQDIFF, mask=own)
     _, _, (x, y), _ = cv2.minMaxLoc(found)
+    if (gap := native.letter_fit(letter, print_, own, other, x, y)) is not None:
+        return gap
     h, w = letter.shape
     best = None
     shift = lambda a, x, y: cv2.warpAffine(a, np.float32([[1, 0, -x], [0, 1, -y]]), (w, h),
