@@ -2491,7 +2491,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
 def chapter_pages(a):
     """(number, name, encoded bytes) of the pages to do, their removed effects, and the English pages on them."""
     folder = Path(a.chapter)
-    report = folder / ("ahead.json" if a.ahead else "verification.json")
+    report = folder / (a.ahead or "verification.json")
     rows = json.loads(report.read_text()) if report.is_file() else []
     if a.ahead:
         pages = []
@@ -2524,6 +2524,26 @@ def collect(out, reports):
     (out / "retype.json").write_text(json.dumps(reports, indent=1, ensure_ascii=False))
 
 
+def look_for_voices(a, out, reports, done, argv):
+    """Look for lines in a font this series did not have before. The pages with them are done once more."""
+    if not a.resume or a.voices_later or os.environ.get("MT_VOICES_KNOWN"):
+        return
+    look = subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("new_voices.py")), a.english, str(out),
+                           a.font_inventory, "--series", a.series, "--workers", str(max(1, a.workers))],
+                          capture_output=True, text=True, check=False)
+    found = json.loads(look.stdout.strip().splitlines()[-1]) if look.returncode == 0 and look.stdout.strip() else []
+    if look.returncode:
+        print("no look for new voices:", (look.stderr.strip().splitlines() or ["?"])[-1][:200], flush=True)
+    if found:
+        print("new voices:", ", ".join(found), flush=True)
+        for r in reports:
+            if any(not k["accepted"] for k in r.get("records", [])):
+                done(r["page"]).unlink(missing_ok=True)
+        again = [str(k) for k in (sys.argv[1:] if argv is None else argv)]
+        subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), *again], check=True,
+                       env=dict(os.environ, MT_VOICES_KNOWN="1"))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("english")
@@ -2541,8 +2561,9 @@ def main(argv=None):
     ap.add_argument("--pages", type=int, nargs="*", help="only these page numbers, from 1")
     ap.add_argument("--resume", action="store_true", help="continue an interrupted run in the same folder")
     ap.add_argument("--workers", type=int, default=1, help="pages done at once, with --resume (about 1.5 GB of memory each)")
-    ap.add_argument("--ahead", action="store_true",
-                    help="only the pages in the chapter's ahead.json, whose first pass is still being checked")
+    ap.add_argument("--ahead", nargs="?", const="ahead.json", metavar="FILE",
+                    help="only the pages which this file of the chapter names, while others are still being checked or made")
+    ap.add_argument("--voices-later", action="store_true", help="the caller looks for new fonts itself, with new_voices.py")
     a = ap.parse_args(argv)
     if (a.workers > 1 or a.ahead) and not a.resume:
         ap.error("--workers and --ahead need --resume")
@@ -2559,7 +2580,9 @@ def main(argv=None):
                 done(n).unlink()  # It was made from another page.
         if all(done(n).exists() for n in digests):
             if not a.ahead:
-                collect(out, [json.loads(done(n).read_text()) for n in digests])
+                reports = [json.loads(done(n).read_text()) for n in digests]
+                collect(out, reports)
+                look_for_voices(a, out, reports, done, argv)
             return
     import vector_type
 
@@ -2630,22 +2653,7 @@ def main(argv=None):
     if a.ahead:
         return
     collect(out, reports)
-    if a.resume and not os.environ.get("MT_VOICES_KNOWN"):
-        # Lines in a font this series did not have before. The pages with them are done once more.
-        look = subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("new_voices.py")), a.english, str(out),
-                               a.font_inventory, "--series", a.series, "--workers", str(max(1, a.workers))],
-                              capture_output=True, text=True, check=False)
-        found = json.loads(look.stdout.strip().splitlines()[-1]) if look.returncode == 0 and look.stdout.strip() else []
-        if look.returncode:
-            print("no look for new voices:", (look.stderr.strip().splitlines() or ["?"])[-1][:200], flush=True)
-        if found:
-            print("new voices:", ", ".join(found), flush=True)
-            for r in reports:
-                if any(not k["accepted"] for k in r.get("records", [])):
-                    done(r["page"]).unlink(missing_ok=True)
-            again = [str(k) for k in (sys.argv[1:] if argv is None else argv)]
-            subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), *again], check=True,
-                           env=dict(os.environ, MT_VOICES_KNOWN="1"))
+    look_for_voices(a, out, reports, done, argv)
 
 
 if __name__ == "__main__":
