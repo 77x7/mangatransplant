@@ -309,13 +309,17 @@ def end_matter(source, badge, rows, lines):
     Words where English has a line of its own belong to the story, and so do the lines above and below
     them. lines are the boxes of the English ones. Returns the area and its rows.
     """
+    import transplant
+
     height = len(badge)
     at = np.nonzero(badge.any(axis=1))[0]
     top, bottom = int(at.min()), int(at.max())
     boxes = [(r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]) for r in rows]
     size = lambda b: (b[2] - b[0]) * (b[3] - b[1])
     shared = lambda a, b: max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
-    teaser = {i for i, a in enumerate(boxes) if a[1] > 0.8 * height and outlined(source, a)}
+    teaser = {i for i, a in enumerate(boxes) if a[1] > 0.8 * height and (
+        # Closing words are never part of the story, nor are the pieces of an effect across them.
+        outlined(source, a) or rows[i].get("piece") or transplant.SRC_END.search(rows[i]["text"]))}
     told = {i for i, a in enumerate(boxes) if i not in teaser and any(
         shared(a, b) > 0.3 * min(size(a), size(b)) for b in lines)}
     fresh = set(told)

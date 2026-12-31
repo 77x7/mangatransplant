@@ -7892,7 +7892,21 @@ def whole_end_lines(gray, rows):
                 if a < left and left - reach < b or b > right and a < right + reach:
                     left, right = min(left, a), max(right, b)
         out.append(dict(r, x=left, w=right - left))
-    return out
+    # Other text cannot stand on these letters. A far taller line across them is a slanted effect of small letters,
+    # and a margin as wide as its box is high would reach into the drawing beside it.
+    ends = [r for r in out if SRC_END.search(r["text"]) and r["y"] >= 0.82 * len(gray) and abs(r.get("r", 0) or 0) <= 0.1]
+    across = lambda a, b, k, size: min(a[k] + a[size], b[k] + b[size]) - max(a[k], b[k])
+    cut = []
+    for r in out:
+        size = next((e["h"] for e in ends if r is not e and r["h"] > 2 * e["h"] and across(r, e, "x", "w") > 2 * e["h"]
+                     and across(r, e, "y", "h") > 0.5 * e["h"]), None)
+        if size is None:
+            cut.append(r)
+            continue
+        wide, down = (max(1, round(r[k] / size)) for k in "wh")
+        cut += [dict(r, x=r["x"] + i * r["w"] / wide, y=r["y"] + j * r["h"] / down, w=r["w"] / wide, h=r["h"] / down, r=0, piece=True)
+                for j in range(down) for i in range(wide)]
+    return cut
 
 
 END_PLATE = re.compile(r"to be continue|next chapter|continued|final chapter|^\W*the end\W*$", re.I)

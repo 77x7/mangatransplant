@@ -1804,16 +1804,44 @@ def before_the_end(source, rows, lines, ref, seen, enlarged, page):
         r[1] for k, r in enumerate(lines) if k not in plate and not inside(r[1])])
     if only_words:
         # The print between the letters is whole, and the fewer pixels are drawn anew the better.
-        letters = closing.lettering(source, marks, np.ones(source.shape, bool))
-        if marks:
-            letters = closing.whole_letters(source, letters, max(r["h"] for r in marks))
+        plain = [r for r in marks if not r.get("piece")]
+        letters = closing.lettering(source, plain, np.ones(source.shape, bool))
+        if plain:
+            letters = closing.whole_letters(source, letters, max(r["h"] for r in plain))
         boxes = np.zeros(source.shape, bool)
-        for r in marks:
+        for r in plain:
             x, y, u, v = (round(max(0, k)) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
             boxes[y:v, x:u] = True
         if (letters & boxes).sum() > 0.6 * boxes.sum():
             hidden = letters
     shown = (cv2.erode(seen.astype("uint8"), np.ones((5, 5), "uint8"), borderValue=1) > 0) & ~strip
+    pieces = [r for r in marks if r.get("piece")]
+    if pieces:
+        # These lie on the drawing beside the foreign effect as well. Where English shows the same, the print is whole.
+        soft = [cv2.GaussianBlur(np.clip(k, 0, 255).astype("f"), (0, 0), 2) for k in (source, ref)]
+        area = np.zeros(source.shape, bool)
+        for r in pieces:
+            x, y, u, v = (round(max(0, k)) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
+            area[y:v, x:u] = True
+        area = qa.grow(area, 10)
+        other = area & shown & qa.grow(np.abs(soft[0] - soft[1]) > 28, 5)
+        # A letter of the effect can go on below the English strip.
+        ink = (source < 128) & area
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype("uint8"))
+        there = np.bincount(labels[shown & ink], minlength=n)
+        gone = np.bincount(labels[other & ink], minlength=n) > 0.7 * np.maximum(there, 1)
+        gone &= np.maximum(stats[:, 2], stats[:, 3]) < 4 * max(r["h"] for r in pieces)  # Outlined letters can hang together.
+        gone[0] = False
+        # Its last signs can lie wholly under the strip, right behind letters which are gone.
+        unseen = (there == 0) & (np.maximum(stats[:, 2], stats[:, 3]) < max(r["h"] for r in pieces))
+        unseen[0] = False
+        for _ in range(8):
+            near = np.zeros(n, bool)
+            near[labels[qa.grow(gone[labels], 12) & ink]] = True
+            if not (near & unseen & ~gone).any():
+                break
+            gone |= near & unseen
+        hidden = hidden | other | qa.grow(gone[labels], 5)
     clean = without_end_matter(source, ref if enlarged is None else enlarged, ref, hidden, shown,
                                near_words(source.shape, rows, wide=True) | type_area(source.shape, lines))
     # A dim speck alone on black is a rest of the words or of the English plate.
