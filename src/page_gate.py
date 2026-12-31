@@ -288,7 +288,11 @@ def judged(job):
                 printed_source, job["source_read"], told, ref, wide, laid, page))), None):
             clean, rows, hidden = ended
             source, base, job = np.where(hidden, clean, source), np.where(hidden, clean, base), dict(job, source_read=rows)
-    plate = lambda text, box: transplant.END_PLATE.search(text) and box[1] > 0.85 * height
+    # The closing words can be read twice, once whole and once only the first of them.
+    lines = [(t, b, None, b[3] - b[1] - 8) for t, b in english]
+    pieces = [english[i] for i in closing.plate_lines(ours.shape, lines)]
+    plate = lambda text, box: (text, box) in pieces or transplant.END_PLATE.search(text) and box[1] > 0.85 * height
+    seen &= ~closing.strip_of(np.clip(ref, 0, 255).astype("uint8"), lines, 14)
     for text, (x, y, u, v) in english:
         if plate(text, (x, y, u, v)):
             seen[max(0, y - 45) :, max(0, x - 70) : u + 70] = False
