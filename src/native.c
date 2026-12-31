@@ -101,6 +101,52 @@ static inline __attribute__((always_inline)) float misfit(const float *restrict 
     return sum;
 }
 
+/* Sums over everything above and to the left, one row and column more than the image has. */
+static double *summed(const float *restrict im, int stride, int width, int height)
+{
+    /* Kept for the next search. Asking for so much memory every time takes as long as filling it. */
+    static __thread double *all = NULL;
+    static __thread size_t room = 0;
+    size_t need = (size_t)(width + 1) * (height + 1);
+    if (need > room) {
+        free(all);
+        all = malloc(sizeof(double) * need);
+        room = all ? need : 0;
+    }
+    if (!all)
+        return NULL;
+    memset(all, 0, sizeof(double) * (width + 1));
+    for (int y = 0; y < height; y++) {
+        const float *restrict p = im + (size_t)y * stride;
+        const double *restrict up = all + (size_t)y * (width + 1);
+        double *restrict o = all + (size_t)(y + 1) * (width + 1), sum = 0;
+        o[0] = 0;
+        for (int x = 0; x < width; x++) {
+            sum += p[x];
+            o[x + 1] = up[x + 1] + sum;
+        }
+    }
+    return all;
+}
+
+/* For a row of places the least which the first image alone can cost there. The squared difference of a part is never
+   smaller than that of its mean, and the four quarters of the patch are looked at. */
+static void at_least(const double *restrict all, int width, int size, const double *restrict quarter, double share,
+                     int y, int cols, float *restrict least)
+{
+    int h = size / 2;
+    const double *restrict a = all + (size_t)y * (width + 1), *restrict b = a + (size_t)h * (width + 1),
+                 *restrict c = b + (size_t)h * (width + 1);
+    for (int x = 0; x < cols; x++) {
+        double p = b[x + h] - b[x] - a[x + h] + a[x] - quarter[0];
+        double q = b[x + size] - b[x + h] - a[x + size] + a[x + h] - quarter[1];
+        double r = c[x + h] - c[x] - b[x + h] + b[x] - quarter[2];
+        double s = c[x + size] - c[x + h] - b[x + size] + b[x + h] - quarter[3];
+        /* A little less, because the real sum is rounded. */
+        least[x] = (float)((p * p + q * q + r * r + s * s) * share * 0.9995 - 0.01);
+    }
+}
+
 /* The place in two images where two patches fit best together, by weighted squared difference.
    allowed marks the corners which may be used. first gets the cost of the first image alone. */
 static inline __attribute__((always_inline)) double search(const float *restrict im1, const float *restrict t1, const float *restrict w1,
@@ -117,19 +163,33 @@ static inline __attribute__((always_inline)) double search(const float *restrict
     for (int gap = 8; gap; gap /= 2)
         for (int j = gap == 8 ? 0 : gap; j < size; j += gap == 8 ? 8 : 2 * gap)
             order[n++] = j;
+    /* Most places can be dropped by their mean alone, if every pixel of the first patch counts the same. */
+    double *all = NULL, quarter[4] = {0}, share = 0;
+    float *least = NULL;
+    int width = cols + size - 1, height = rows + size - 1, same = size % 2 == 0 && w1[0] > 0;
+    for (int k = 1; k < size * size && same; k++)
+        same = w1[k] == w1[0];
+    if (same && (least = malloc(sizeof(float) * cols)) && (all = summed(im1, stride, width, height))) {
+        for (int j = 0; j < size; j++)
+            for (int i = 0; i < size; i++)
+                quarter[2 * (j >= size / 2) + (i >= size / 2)] += t1[j * size + i];
+        share = w1[0] / (size / 2 * (size / 2));
+    }
     /* A coarse look finds a good place early. Most others can then be dropped after a few rows. */
     for (int pass = 0; pass < 2; pass++) {
         int step = pass ? 1 : 5;
-        for (int y = 0; y < rows; y += step)
+        for (int y = 0; y < rows; y += step) {
+            if (all)
+                at_least(all, width, size, quarter, share, y, cols, least);
             for (int x = 0; x < cols; x += step) {
-                if (!allowed[(size_t)y * astride + x])
+                if (!allowed[(size_t)y * astride + x] || (all && least[x] > best))
                     continue;
                 size_t at = (size_t)y * stride + x;
                 /* Of equal places the first counts. */
                 int ties = y < where[0] || (y == where[0] && x < where[1]);
                 if (best == 0 && !ties) {
                     if (pass)
-                        return best;
+                        goto done;
                     continue;
                 }
                 float sum = misfit(im1 + at, t1, w1, im2 + at, t2, w2, stride, size, order, best, ties, &one);
@@ -140,7 +200,10 @@ static inline __attribute__((always_inline)) double search(const float *restrict
                     *first = one;
                 }
             }
+        }
     }
+done:
+    free(least);
     return best;
 }
 
