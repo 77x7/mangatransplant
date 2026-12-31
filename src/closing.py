@@ -267,6 +267,29 @@ def without_strip_of(ref, lines):
     return np.where(strip_of(ref, lines), 255, np.clip(ref, 0, 255)).astype("uint8")
 
 
+def whole_letters(source, letters, size):
+    """The mask with all of every letter which it covers in part. The first one of a slanted line reaches out of its box.
+
+    size is the height of the lines. What is larger than a letter, or lies mostly elsewhere, belongs to the drawing.
+    """
+    out = letters.copy()
+    ink = (source < 128).astype("uint8")
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
+    covered = np.bincount(labels[letters & (ink > 0)], minlength=n)
+    cut = (covered > 0.12 * stats[:, 4]) & (covered < stats[:, 4]) & (stats[:, 4] > 40)
+    cut &= np.maximum(stats[:, 2], stats[:, 3]) < 1.8 * size
+    cut[0] = False
+    for k in np.flatnonzero(cut):
+        m = max(5, round(0.25 * size))
+        x, y, w, h = (int(c) for c in stats[k][:4])
+        box = np.s_[max(0, y - m) : y + h + m, max(0, x - m) : x + w + m]
+        shape = (labels[box] == k).astype("uint8")
+        edges = cv2.findContours(shape, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
+        cv2.drawContours(shape, edges, -1, 1, cv2.FILLED)
+        out[box] |= qa.grow(shape > 0, m)
+    return out
+
+
 def outlined(source, box):
     """Whether these words are white letters in a black outline, as teasers are. Paper around dialogue is open."""
     x, y, u, v = (max(0, round(k)) for k in box)

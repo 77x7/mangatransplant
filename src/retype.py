@@ -1178,8 +1178,15 @@ def caption_gone(page, source, rows):
         here = source[y:v, x:u]
         level = np.median(here)
         ink = np.abs(here.astype("f") - level) > 90
-        if not ink.any() or (cv2.absdiff(page[y:v, x:u], here) > 60)[ink].mean() < 0.6:
+        gone = cv2.absdiff(page[y:v, x:u], here) > 60
+        if not ink.any() or gone[ink].mean() < 0.6:
             return False
+        # The English plate covers a part of the line, and only that part is gone then.
+        wide = max(8, round(1.5 * (v - y)))
+        for a in range(0, u - x, wide):
+            part = ink[:, a : a + wide]
+            if part.sum() > 0.02 * wide * (v - y) and gone[:, a : a + wide][part].mean() < 0.25:
+                return False
     return bool(marks)
 
 
@@ -1759,7 +1766,7 @@ def end_words(source, rows, page, story=()):
         words[y:v, x:u] = True
     h = round(max(r["h"] for r in marks))
     around = qa.grow(words, h) & ~qa.grow(words, round(0.5 * h))  # Beyond the outline of the letters.
-    return words if (source[around] > 200).mean() < 0.9 else None
+    return words if (source[around] > 200).mean() < 0.95 else None
 
 
 def before_the_end(source, rows, lines, ref, seen, enlarged, page):
@@ -1780,6 +1787,8 @@ def before_the_end(source, rows, lines, ref, seen, enlarged, page):
     if only_words:
         # The print between the letters is whole, and the fewer pixels are drawn anew the better.
         letters = closing.lettering(source, marks, np.ones(source.shape, bool))
+        if marks:
+            letters = closing.whole_letters(source, letters, max(r["h"] for r in marks))
         boxes = np.zeros(source.shape, bool)
         for r in marks:
             x, y, u, v = (round(max(0, k)) for k in (r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]))
