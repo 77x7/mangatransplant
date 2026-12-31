@@ -807,8 +807,8 @@ def harmed(page, original, guide, lent=None):
     def look(image):
         """Its distance from English in lines and in tone, how much its dots differ, its share of grey, and its detail."""
         a = image.astype("f")
-        line = cv2.blur(np.maximum(0, np.abs(soft(image, 1.2) - fine_guide) - 12), (25, 25))
-        tone = cv2.blur(np.abs(soft(image, 4) - wide_guide), (15, 15))
+        line = cv2.blur(np.maximum(0, np.abs(cv2.GaussianBlur(a, (0, 0), 1.2) - fine_guide) - 12), (25, 25))
+        tone = cv2.blur(np.abs(cv2.GaussianBlur(a, (0, 0), 4) - wide_guide), (15, 15))
         spread = np.sqrt(np.maximum(0, cv2.blur(a * a, (9, 9)) - cv2.blur(a, (9, 9)) ** 2))
         grey = cv2.blur(((image > 40) & (image < 225)).astype("f"), (15, 15))
         fine = cv2.blur(cv2.absdiff(image, cv2.GaussianBlur(image, (0, 0), 1.2)).astype("f"), (15, 15))

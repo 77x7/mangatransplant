@@ -1125,38 +1125,12 @@ class Typesetter:
             tile0 = layout[0]
             th0, tw0 = tile0.shape
             H_ref, W_ref = ref.shape
-            reach = (int(round(max(0.3, float(sigma)) * 8 + 1)) | 1) // 2
-            use_sub = native.library() is not None
 
             @functools.cache
             def likeness(p):
                 p = np.frombuffer(p, "f")
                 sx, sy = float(p[2]) / tw0, float(p[3]) / th0
-                tx = float(p[0]) + 0.5 * sx - 0.5
-                ty = float(p[1]) + 0.5 * sy - 0.5
-                if use_sub:
-                    # Warp & blur only on the 8-aligned 2*reach-padded bbox of the warped tile; outside is 0.
-                    ix0 = int(np.floor(float(p[0]) - 2.0))
-                    ix1 = int(np.ceil(float(p[0] + p[2]) + 2.0))
-                    iy0 = int(np.floor(float(p[1]) - 2.0))
-                    iy1 = int(np.ceil(float(p[1] + p[3]) + 2.0))
-                    px0 = max(0, (ix0 - 2 * reach) & ~7)
-                    px1 = min(W_ref, ix1 + 2 * reach + 8)
-                    py0 = max(0, iy0 - 2 * reach)
-                    py1 = min(H_ref, iy1 + 2 * reach)
-                    if px1 > px0 and py1 > py0 and (py1 - py0) * (px1 - px0) < H_ref * W_ref:
-                        mat = np.float32([[sx, 0, tx - px0], [0, sy, ty - py0]])
-                        sub = cv2.warpAffine(tile0, mat, (px1 - px0, py1 - py0))
-                        sub = cv2.GaussianBlur(sub.astype("f"), (0, 0), sigma)
-                        by0, by1 = max(0, iy0 - reach), min(H_ref, iy1 + reach)
-                        bx0, bx1 = max(0, ix0 - reach), min(W_ref, ix1 + reach)
-                        if by1 > by0 and bx1 > bx0:
-                            return native.cosine_sub_f32(
-                                sub[by0 - py0 : by1 - py0, bx0 - px0 : bx1 - px0],
-                                target, by0, by1, bx0, bx1, target_norm,
-                            )
-                        return 0.0
-                mat = np.float32([[sx, 0, tx], [0, sy, ty]])
+                mat = np.float32([[sx, 0, float(p[0]) + 0.5 * sx - 0.5], [0, sy, float(p[1]) + 0.5 * sy - 0.5]])
                 a = cv2.warpAffine(tile0, mat, (W_ref, H_ref))
                 return native.cosine_f32(cv2.GaussianBlur(a.astype("f"), (0, 0), sigma), target, target_norm)
 

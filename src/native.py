@@ -162,7 +162,8 @@ class Look:
 
     def error(self, p):
         global _LAST_LOOK
-        p, f = plain(p, "f8"), np.empty(len(self.want), "f4")
+        p = p if (isinstance(p, np.ndarray) and p.dtype == np.float64 and p.flags.c_contiguous) else plain(p, "f8")
+        f = np.empty(len(self.want), "f4")
         library().word_look_ex(*self.head, p.ctypes.data, self.near.ctypes.data, self.want.ctypes.data, len(f),
                                f.ctypes.data, None, 0, None, None, 0)
         _LAST_LOOK = (self, (float(p[0]), float(p[1]), float(p[2]), float(p[3]),
@@ -172,7 +173,10 @@ class Look:
     def slopes(self, p, f, steps, f_scale):
         """What bounded_fit.solve needs at p, where the error is f: the gradient and the squared Jacobian."""
         global _LAST_LOOK
-        p, f, steps, g, G = plain(p, "f8"), plain(f, "f4"), plain(steps, "f8"), np.empty(8), np.empty((8, 8))
+        p = p if (isinstance(p, np.ndarray) and p.dtype == np.float64 and p.flags.c_contiguous) else plain(p, "f8")
+        f = f if (isinstance(f, np.ndarray) and f.dtype == np.float32 and f.flags.c_contiguous) else plain(f, "f4")
+        steps = steps if (isinstance(steps, np.ndarray) and steps.dtype == np.float64 and steps.flags.c_contiguous) else plain(steps, "f8")
+        g, G = np.empty(8), np.empty((8, 8))
         reuse = 1 if (_LAST_LOOK[0] is self and _LAST_LOOK[1] == (
             float(p[0]), float(p[1]), float(p[2]), float(p[3]),
             float(p[4]), float(p[5]), float(p[6]))) else 0
@@ -184,15 +188,19 @@ class Look:
 
 def draw_field(field, matrix, shape, scale, border, gain, add):
     """Ink of an outline given by its distances, moved by matrix onto a raster scale times finer."""
+    global _DRAW_CANVAS
     if not library():
         size = shape[1] * scale, shape[0] * scale
         ink = cv2.warpAffine(field, matrix, size, borderValue=border) * gain + add
         return cv2.resize(np.clip(ink, 0, 1), shape[::-1], interpolation=cv2.INTER_AREA)
-    field, matrix = plain(field, "f4"), plain(matrix, "f8")
+    field = field if (isinstance(field, np.ndarray) and field.dtype == np.float32 and field.flags.c_contiguous) else plain(field, "f4")
+    matrix = plain(matrix, "f8")
     out = np.empty(shape, "f4")
-    canvas = np.empty(out.size * scale * scale, "f4")
+    need = out.size * scale * scale
+    if _DRAW_CANVAS.size < need:
+        _DRAW_CANVAS = np.empty(need, "f4")
     library().draw_field(field.ctypes.data, field.shape[1], field.shape[0], matrix.ctypes.data, border, gain, add,
-                         *shape, scale, canvas.ctypes.data, out.ctypes.data)
+                         *shape, scale, _DRAW_CANVAS.ctypes.data, out.ctypes.data)
     return out
 
 
@@ -402,6 +410,9 @@ def screen_freq_best(pos, residual, fy, fx, step):
                                     float(fy), float(fx), float(step)))
 
 
+_CC_STATS = np.empty((4096, 5), "i4")
+
+
 def cc_stats_u8(img, thresh=1, *, invert=False, connectivity=8):
     """Exact cv2.connectedComponentsWithStats on (img < thresh if invert else img >= thresh), skipping centroids."""
     lib = library()
@@ -412,14 +423,20 @@ def cc_stats_u8(img, thresh=1, *, invert=False, connectivity=8):
         h, w = ic.shape
         if h > 0 and w > 0:
             labels = np.empty((h, w), "i4")
-            max_l = min(h * w + 2, max(256, (h * w) // 4 + 16))
+            inv = 1 if invert else 0
+            conn = int(connectivity)
+            n = lib.cc_stats_u8(ic.__array_interface__["data"][0], h, w, int(thresh), inv, conn,
+                                labels.__array_interface__["data"][0],
+                                _CC_STATS.__array_interface__["data"][0], len(_CC_STATS))
+            if n >= 0:
+                return n, labels, _CC_STATS[:n].copy()
+            max_l = min(h * w + 2, max(len(_CC_STATS) * 2, (h * w) // 4 + 16))
             stats = np.empty((max_l, 5), "i4")
-            n = lib.cc_stats_u8(ic.__array_interface__["data"][0], h, w, int(thresh),
-                                1 if invert else 0, int(connectivity),
+            n = lib.cc_stats_u8(ic.__array_interface__["data"][0], h, w, int(thresh), inv, conn,
                                 labels.__array_interface__["data"][0],
                                 stats.__array_interface__["data"][0], max_l)
             if n >= 0:
-                return n, labels, stats[:n]
+                return n, labels, stats[:n].copy()
     m = (img < thresh) if invert else (img >= thresh)
     n, labels, stats, _ = cv2.connectedComponentsWithStats(m.astype("uint8"), connectivity=connectivity)
     return n, labels, stats

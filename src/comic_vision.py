@@ -178,7 +178,8 @@ def restore_art(source, english, image, donors, patches, letters, fit, protected
         if not target.any():
             continue
         ref = blur(g)
-        sample = (np.abs(blur(s)-ref) < 22) & (s == o) & ~avoid[sl]
+        blur_s = blur(s)
+        sample = (np.abs(blur_s-ref) < 22) & (s == o) & ~avoid[sl]
         if preblend:
             sample &= ~target
         candidates = []
@@ -192,7 +193,7 @@ def restore_art(source, english, image, donors, patches, letters, fit, protected
             art, corr = matched
             # Calibrate the paper white separately. The tone fit on ink and
             # midtones can leave a grey rectangle on the exposed margin.
-            paper = (blur(s) >= 250) & shared & (s >= 250) & (art > 225)
+            paper = (blur_s >= 250) & shared & (s >= 250) & (art > 225)
             if paper.sum() >= 500 and np.mean(np.abs(art[shared]-s[shared])) > 1:
                 white = np.median(art[paper])
                 art = np.minimum(255, art * (np.median(s[paper])/white))

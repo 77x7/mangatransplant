@@ -13,6 +13,10 @@ from scan_contours import isolate
 from vector_type import check_fit, cosine, normalize, partial_word
 
 
+_FIT_STEPS = np.array([0.09, 0.09, 0.13, 0.13, 0.14, 0.05, 0.06])
+_FIT_EYE = np.diag(_FIT_STEPS)
+
+
 def fit(tile, target, box):
     a, b, w, h = box
     rw, rh = tile.shape[::-1]
@@ -28,28 +32,39 @@ def fit(tile, target, box):
     field = cv2.distanceTransform(binary, 2, 5) - cv2.distanceTransform(
         1 - binary, 2, 5
     )
+    target_f32 = target.astype("f")
+    target_f = target_f32 / 255
+    last = [None, None, None]
 
     def err(p):
-        return (
-            cv2.GaussianBlur(stamp(p), (9, 9), p[-1]) - target.astype("f") / 255
-        ).ravel()
+        st = stamp(p)
+        res = (cv2.GaussianBlur(st, (9, 9), p[-1]) - target_f).ravel()
+        last[0], last[1], last[2] = p.tobytes(), st, res
+        return res
 
     def jac(p):
-        base = err(p)
-        steps = np.array([0.09, 0.09, 0.13, 0.13, 0.14, 0.05, 0.06])
-        return np.stack(
-            [(err(p + v) - base) / d for v, d in zip(np.diag(steps), steps)], 1
-        )
+        # Reuse the stamp and residual computed by err(p) right before jac(p),
+        # and reuse the stamp for the sigma step (p[:6] unchanged).
+        if last[0] == p.tobytes():
+            st0, base = last[1], last[2]
+        else:
+            st0 = stamp(p)
+            base = (cv2.GaussianBlur(st0, (9, 9), p[-1]) - target_f).ravel()
+        cols = [(err(p + _FIT_EYE[k]) - base) / _FIT_STEPS[k] for k in range(6)]
+        res6 = (cv2.GaussianBlur(st0, (9, 9), p[-1] + _FIT_STEPS[6]) - target_f).ravel()
+        cols.append((res6 - base) / _FIT_STEPS[6])
+        return np.stack(cols, 1)
 
     start = np.array([a, b, w, h, 0.0, 0.0, 1.0])
     bounds = np.array([2.0, 1.5, min(w * 0.23, 3), 1.8, h * 0.27, 0.6, 0.55])
     p = bounded_fit.solve(err, start, jac, start - bounds, start + bounds, scale=1.0, f_scale=0.15, most=12)
     out = stamp(p, 6)
-    return cosine(cv2.GaussianBlur(out, (9, 9), p[-1]), target.astype("f")), out, p
+    return cosine(cv2.GaussianBlur(out, (9, 9), p[-1]), target_f32), out, p
 
 
 def align(a, target):
     a = a.astype("f")
+    target_f = target.astype("f") / 255
     yy, xx = np.indices(a.shape).astype("f")
     dx = np.zeros_like(a)
     dy = dx.copy()
@@ -61,7 +76,7 @@ def align(a, target):
         def avg(t):
             return cv2.GaussianBlur(t, (11, 11), 1.65)
 
-        delta = target.astype("f") / 255 - b
+        delta = target_f - b
         c, d, e = avg(u * u) + 0.006, avg(v * v) + 0.006, avg(u * v)
         du, dv = avg(u * delta), avg(v * delta)
         det = c * d - e * e

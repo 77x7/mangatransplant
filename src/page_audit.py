@@ -27,10 +27,11 @@ def _whole_key(a):
     return a.shape, a.dtype.str, hashlib.sha1(np.ascontiguousarray(a)).digest()
 
 
-def _soft_cached(a):
+def _soft_cached(a, *, key=None):
     if a.size <= 500_000:
         return soft(a)
-    key = _whole_key(a)
+    if key is None:
+        key = _whole_key(a)
     if key in _soft:
         return _soft[key]
     out = soft(a)
@@ -44,11 +45,11 @@ def excess(art, guide):
     """How much darker (positive) or lighter (negative) art is than English within 3 pixels."""
     # One page is compared many times. Patches are small, and differ.
     whole = guide.size > 500_000
-    key = whole and _whole_key(guide)
+    key = _whole_key(guide) if whole else None
     if whole and key in _span:
         low, high = _span[key]
     else:
-        g, kernel = _soft_cached(guide), np.ones((7, 7), "uint8")
+        g, kernel = _soft_cached(guide, key=key), np.ones((7, 7), "uint8")
         low, high = cv2.erode(g, kernel), cv2.dilate(g, kernel)
         if whole:
             if len(_span) >= 4:

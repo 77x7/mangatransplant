@@ -84,9 +84,12 @@ class FontSearch:
     def warm(self):
         """Draw the usual letters of every face now, so that processes split off later share them."""
         for engine, mixed in self.faces:
-            for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ .,'!?-" + ("abcdefghijklmnopqrstuvwxyz" if mixed or engine.try_forms else ""):
-                if ch in engine.fonts.chars[0]:
-                    engine.fonts.glyph(0, ch)
+            chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ .,'!?-0123456789\"()/:;~" + (
+                "abcdefghijklmnopqrstuvwxyz" if mixed or engine.try_forms else ""
+            )
+            present = "".join(ch for ch in chars if ch in engine.fonts.chars[0])
+            if present:
+                engine.fonts._ensure_ascii_table(0, present)
 
     @staticmethod
     def transcript(text, normalized):

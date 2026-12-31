@@ -212,10 +212,10 @@ def restore(source, guide, image, allowed, lines, source_safe, references, fit, 
         zone = letters[sl]
         clean = source_safe[sl]
         gs = blur(g, 2.2)
+        flat = blur(s, 2.2)
         # Bring the soft scan to the tone of the sharp print, on art both share.
         same = clean & ~zone & ~free
         if same.sum() > 1500 and gs[same].std() > 4:
-            flat = blur(s, 2.2)
             slope, level = np.polyfit(gs[same], flat[same], 1)
             if 0.7 < slope < 1.4:
                 gs = (slope * gs + level).clip(0, 255)
@@ -228,7 +228,7 @@ def restore(source, guide, image, allowed, lines, source_safe, references, fit, 
             d = raw[sl].astype("f")
             usable = safe[sl] & valid[sl]
             shared = usable & clean & ~free & ~zone
-            shared &= abs(blur(d, 2.2) - blur(s, 2.2)) < 26
+            shared &= abs(blur(d, 2.2) - flat) < 26
             if shared.sum() < 1500 or min(d[shared].std(), s[shared].std()) < 4:
                 continue
             moved = register(d, s, shared)
@@ -243,8 +243,10 @@ def restore(source, guide, image, allowed, lines, source_safe, references, fit, 
             options.append((index, art, safe_here, valid[sl], 25 * (1 - matched[1])))
         cost = np.full((len(options) + 1, *g.shape), 60.0, "f")
         weight = mean(truth.astype("f"), 13) + 1e-3
+        offs = []
         for i, (_, art, safe, valid, penalty) in enumerate(options):
-            off = abs(blur(art, 2.2) - gs)
+            off = abs(flat - gs) if i == 0 else abs(blur(art, 2.2) - gs)
+            offs.append(off)
             # Near a letter the scan holds keyline, not art. Judge from its other side.
             local = mean(off * truth, 13) / weight
             # The text detector blocks whole captions. Where the English page shows
@@ -262,17 +264,16 @@ def restore(source, guide, image, allowed, lines, source_safe, references, fit, 
         take = free & ~kept
         # A flat grey patch is a failed repair. Any registered print of the same
         # drawing is better there, even one too soft to pass the detail test.
-        flat = np.sqrt(np.maximum(0, mean(o * o, 5) - mean(o, 5) ** 2)) < 13
-        flat &= (o > 55) & (o < 215)
+        flat_o = np.sqrt(np.maximum(0, mean(o * o, 5) - mean(o, 5) ** 2)) < 13
+        flat_o &= (o > 55) & (o < 215)
         lively = np.sqrt(np.maximum(0, mean(g * g, 9) - mean(g, 9) ** 2)) > 9
-        smudge = cv2.morphologyEx((flat & lively & free & kept).astype("uint8"),
+        smudge = cv2.morphologyEx((flat_o & lively & free & kept).astype("uint8"),
                                   cv2.MORPH_OPEN, np.ones((3, 3), "uint8"))
         smudge = qa.grow(smudge > 0, 3) & free & kept
         if smudge.any():
             spare = np.stack([
-                np.where(valid & (abs(blur(art, 2.2) - gs) < 48),
-                         mean(abs(blur(art, 2.2) - gs), 9) + penalty, 1e3)
-                for _, art, _, valid, penalty in options
+                np.where(valid & (offs[i] < 48), mean(offs[i], 9) + penalty, 1e3)
+                for i, (_, _, _, valid, penalty) in enumerate(options)
             ])
             found = smudge & (spare.min(0) < 60)
             choice = np.where(found, spare.argmin(0), choice)
@@ -294,13 +295,14 @@ def restore(source, guide, image, allowed, lines, source_safe, references, fit, 
                 np.where(valid, mean(disagreement(art, g) * truth, 13) + 0.1 * penalty, 1e3)
                 for _, art, _, valid, penalty in options
             ])
+            mean_excess = mean(excess, 13)
             # One edition per spot keeps strokes continuous.
             _, spots = cv2.connectedComponents(qa.grow(wrong, 2).astype("uint8"))
             for k in np.unique(spots[wrong]):
                 spot = wrong & (spots == k)
                 scores = [float(q[spot].mean()) for q in rivals]
                 i = int(np.argmin(scores))
-                if scores[i] < 0.5 * float(mean(excess, 13)[spot].mean()):
+                if scores[i] < 0.5 * float(mean_excess[spot].mean()):
                     result[spot] = options[i][1][spot]
                     choice[spot] = i
                     take |= spot
