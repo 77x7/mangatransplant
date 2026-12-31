@@ -1,6 +1,7 @@
 """Several pages of one chapter at once, in processes which share what was loaded before the split."""
 import contextlib
 import ctypes
+import gc
 import fcntl
 import multiprocessing
 from multiprocessing import connection
@@ -40,6 +41,7 @@ def share_pages(work, workers, out, services=None, ahead=None, claims=None):
     """
     cv2.setNumThreads(1)  # Threads would not outlive the split, and cost more than they give on lines of text.
     context = multiprocessing.get_context("fork")
+    gc.freeze()  # The collector need not look through what stays loaded, which would also copy it into every process.
     lines = [context.Pipe() for _ in range(workers)] if services else []
 
     def begin(claims, own):

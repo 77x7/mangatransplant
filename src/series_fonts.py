@@ -161,7 +161,8 @@ def note(*words):
 
 def table(paths, indices, how, workers):
     context = multiprocessing.get_context("fork")
-    with ProcessPoolExecutor(workers, mp_context=context) as pool:
+    # What is loaded already stays. Looking through all of it again after every font took half of the time.
+    with ProcessPoolExecutor(workers, mp_context=context, initializer=gc.freeze) as pool:
         if len(paths) >= 8 * workers:
             return dict(pool.map(fits, [(p, indices, how) for p in paths], chunksize=4))
         # Few fonts and many lines: the lines are shared out.
