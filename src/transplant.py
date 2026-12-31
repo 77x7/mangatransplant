@@ -7824,7 +7824,9 @@ END_PLATE = re.compile(r"to be continue|next chapter|continued|final chapter|^\W
 SAME_LANGUAGE_END_PLATE = re.compile(END_PLATE.pattern + r"|^\W*one\s+piece\W*$", re.I)
 # the source edition's own end line ("À suivre !"), which the English plate used to cover;
 # "fim" (Portuguese "the end") whole-word only: end_plate still requires a dark plate behind it
-SRC_END = re.compile(r"suivre|continuar|continua|fortsetzung|ติดตาม|bersambung|продолжение|còn tiếp|\bfim\b", re.I)
+# Some print the number of the chapter and "the end" instead, such as "Perburuan ke-103 - Selesai".
+SRC_END = re.compile(r"suivre|continuar|continua|fortsetzung|ติดตาม|bersambung|продолжение|còn tiếp|\bfim\b"
+                     r"|\d\W{0,4}(?:selesai|fine?|ende?|конец)\b", re.I)
 # Any edition's end word where it prints its own end plate ("FIN", "FIM", "À suivre.", the English
 # forms): never pasted from a donor (owner: end plates vanish completely).
 PLATE_END = re.compile(r"\bfin\b|" + SRC_END.pattern + "|" + END_PLATE.pattern, re.I)
