@@ -79,6 +79,10 @@ def library():
     lib.label_max_u8.restype = None
     lib.label_counts_u8.argtypes = [p, p, z, i, i, p]
     lib.label_counts_u8.restype = None
+    lib.row_line_best.argtypes = [p, p, i, d, d, d, p, p]
+    lib.row_line_best.restype = i
+    lib.screen_freq_best.argtypes = [p, p, i, d, d, d]
+    lib.screen_freq_best.restype = i
     lib.compose_tile.argtypes = [p, p, p, p, p, i, i, i, i, p]
     lib.compose_tile.restype = None
     lib.cosine_f32.argtypes = [p, p, z]
@@ -356,6 +360,29 @@ def label_counts_u8(labels, mask, n, *, invert=False):
     lib.label_counts_u8(lc.__array_interface__["data"][0], mc.__array_interface__["data"][0],
                         lc.size, int(n), 1 if invert else 0, out.__array_interface__["data"][0])
     return out
+
+
+def row_line_best(xs, ys, min_dx, max_slope, tol):
+    """Exact pair search for transplant.row_line: (count, i, j) or None."""
+    lib = library()
+    if not lib:
+        return None
+    xc, yc = plain(xs, "f8"), plain(ys, "f8")
+    oi, oj = ctypes.c_int(), ctypes.c_int()
+    cnt = lib.row_line_best(xc.ctypes.data, yc.ctypes.data, len(xc),
+                            float(min_dx), float(max_slope), float(tol),
+                            ctypes.byref(oi), ctypes.byref(oj))
+    return None if cnt < 0 else (int(cnt), int(oi.value), int(oj.value))
+
+
+def screen_freq_best(pos, residual, fy, fx, step):
+    """Exact 3x3 argmax index in [0..8] for transplant._screen_frequencies, or None."""
+    lib = library()
+    if not lib:
+        return None
+    pc, rc = plain(pos, "f8"), plain(residual, "f4")
+    return int(lib.screen_freq_best(pc.ctypes.data, rc.ctypes.data, len(rc),
+                                    float(fy), float(fx), float(step)))
 
 
 _CT_CAP = 64

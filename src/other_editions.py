@@ -168,7 +168,7 @@ def with_dots(print_, valid, source, clean):
     return out, area & ~use
 
 
-def panels_in_place(print_, valid, source, side=160, reach=36):
+def panels_in_place(print_, valid, source, side=160, reach=36, *, source_soft15=None, source_small15=None):
     """Move panels which another edition prints a little elsewhere, and drop what fits nowhere near.
 
     One edition can be cut anew for its book, so a page which fits as a whole can hold a panel
@@ -176,17 +176,25 @@ def panels_in_place(print_, valid, source, side=160, reach=36):
     """
     height, width = source.shape
     soft = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 1.5)
-    a, b = soft(source), soft(np.clip(print_, 0, 255))
+    a = soft(source) if source_soft15 is None else source_soft15
+    b = soft(print_ if print_.dtype == np.uint8 else np.clip(print_, 0, 255))
     halved = lambda image: cv2.resize(image, (width // 2, height // 2), interpolation=cv2.INTER_AREA)
-    small, near, half, far = halved(a), halved(b), side // 2, reach // 2
+    small = halved(a) if source_small15 is None else source_small15
+    near, half, far = halved(b), side // 2, reach // 2
     near = cv2.copyMakeBorder(near, *[far] * 4, cv2.BORDER_REPLICATE)
     tops, lefts = range(0, height - side + 1, half), range(0, width - side + 1, half)
     moves, moved = np.zeros((len(tops), len(lefts), 2), "f"), np.zeros((len(tops), len(lefts)), bool)
+    v_int = cv2.integral(valid.astype("uint8"))
+    v_min = 0.9 * side * side
     for i, top in enumerate(tops):
+        y = top // 2
+        v_t, v_b = v_int[top], v_int[top + side]
         for j, left in enumerate(lefts):
-            y, x = top // 2, left // 2
+            if v_b[left + side] - v_t[left + side] - v_b[left] + v_t[left] < v_min:
+                continue
+            x = left // 2
             cell = small[y : y + half, x : x + half]
-            if cell.std() < 25 or valid[top : top + side, left : left + side].mean() < 0.9:
+            if cell.std() < 25:
                 continue
             here = float(cv2.matchTemplate(near[y + far : y + far + half, x + far : x + far + half], cell,
                                            cv2.TM_CCOEFF_NORMED)[0, 0])
@@ -234,15 +242,17 @@ def panels_in_place(print_, valid, source, side=160, reach=36):
     return out, sure
 
 
-def as_print(print_, valid, source):
+def as_print(print_, valid, source, *, source_soft15=None, source_small15=None, source_flat=None, source_soft3=None):
     """An aligned edition ready to lend its art: smoothed shading becomes dots again, or is left out."""
-    print_, valid = panels_in_place(print_, valid, source)
-    grey = np.clip(print_, 0, 255).astype("uint8")
-    own, other = (float((flat_tone(i) & valid).mean()) for i in (source, grey))
+    print_, valid = panels_in_place(print_, valid, source, source_soft15=source_soft15, source_small15=source_small15)
+    grey = print_ if print_.dtype == np.uint8 else np.clip(print_, 0, 255).astype("uint8")
+    src_f = flat_tone(source) if source_flat is None else source_flat
+    own, other = float((src_f & valid).mean()), float((flat_tone(grey) & valid).mean())
     if other < 0.003 or other < 3 * own:
         return print_, valid
     soft = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 3)
-    clean = cv2.erode(((np.abs(soft(grey) - soft(source)) < 22) & valid).astype("uint8"), np.ones((9, 9), "uint8")) > 0
+    src_s3 = soft(source) if source_soft3 is None else source_soft3
+    clean = cv2.erode(((np.abs(soft(grey) - src_s3) < 22) & valid).astype("uint8"), np.ones((9, 9), "uint8")) > 0
     out, lost = with_dots(grey, valid, source, clean)
     lost = cv2.morphologyEx(lost.astype("uint8"), cv2.MORPH_OPEN, np.ones((3, 3), "uint8"))
     return out.astype(print_.dtype), valid & ~(cv2.dilate(lost, np.ones((9, 9), "uint8")) > 0)

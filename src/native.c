@@ -129,17 +129,14 @@ typedef struct {
 } MaskedBlk;
 
 static inline __attribute__((always_inline)) int reject_masked(
-    const double *restrict all1, int stride1, const double *restrict all2, int stride2,
-    int y, int x, const MaskedBlk *restrict blks, int nblks, float best)
+    const double *const *restrict ra_arr, const double *const *restrict rb_arr,
+    int x, const MaskedBlk *restrict blks, int nblks, float best)
 {
     double lim = ((double)best + 0.01) * (1.0 / 0.9995);
     double acc = 0.0;
     for (int k = 0; k < nblks; k++) {
         const MaskedBlk *b = blks + k;
-        const double *all = b->which ? all2 : all1;
-        int st = b->which ? stride2 : stride1;
-        const double *ra = all + (size_t)(y + b->r0) * st;
-        const double *rb = all + (size_t)(y + b->r1) * st;
+        const double *ra = ra_arr[k], *rb = rb_arr[k];
         int x0 = x + b->c0, x1 = x + b->c1;
         double diff = (rb[x1] - rb[x0] - ra[x1] + ra[x0]) - b->tsum;
         acc += diff * diff * b->share;
@@ -329,12 +326,19 @@ static inline __attribute__((always_inline)) double search(const float *restrict
         for (int y = 0; y < rows; y += step) {
             const uint8_t *arow = allowed + (size_t)y * astride;
             const double *r0 = NULL, *r1 = NULL, *r2 = NULL, *r3 = NULL, *r4 = NULL;
+            const double *mra[32], *mrb[32];
             if (all) {
                 r0 = all + (size_t)(y + cut[0]) * istride;
                 r1 = all + (size_t)(y + cut[1]) * istride;
                 r2 = all + (size_t)(y + cut[2]) * istride;
                 r3 = all + (size_t)(y + cut[3]) * istride;
                 r4 = all + (size_t)(y + cut[4]) * istride;
+            }
+            for (int k = 0; k < nmblks; k++) {
+                const double *ma = mblks[k].which ? pre_all2 : pre_all1;
+                int mst = mblks[k].which ? pre_stride2 : pre_stride1;
+                mra[k] = ma + (size_t)(y + mblks[k].r0) * mst;
+                mrb[k] = ma + (size_t)(y + mblks[k].r1) * mst;
             }
             int y5 = (y % 5 == 0);
             for (int x = 0; x < cols; x += step) {
@@ -346,7 +350,7 @@ static inline __attribute__((always_inline)) double search(const float *restrict
                                         q_sum, q_share, blk_sum, blk_share, best))
                     continue;
                 if (nmblks && isfinite(best) &&
-                    reject_masked(pre_all1, pre_stride1, pre_all2, pre_stride2, y, x, mblks, nmblks, best))
+                    reject_masked(mra, mrb, x, mblks, nmblks, best))
                     continue;
                 size_t at = (size_t)y * stride + x;
                 /* Of equal places the first counts. */
@@ -1814,4 +1818,86 @@ void label_counts_u8(const int32_t *restrict labels, const uint8_t *restrict mas
             }
         }
     }
+}
+
+/* Exact O(n^3) pair search for transplant.row_line in strict IEEE-754 float64 (no-fast-math).
+   Finds the first (i, j) pair with maximum inlier count matching Python's loop order and arithmetic. */
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+int row_line_best(const double *restrict xs, const double *restrict ys, int n,
+                  double min_dx, double max_slope, double tol,
+                  int *out_i, int *out_j)
+{
+    int best_cnt = -1, bi = -1, bj = -1;
+    for (int i = 0; i < n; i++) {
+        double xi = xs[i], yi = ys[i];
+        for (int j = i + 1; j < n; j++) {
+            double dx = xs[j] - xi;
+            if (fabs(dx) < min_dx) continue;
+            double a = (ys[j] - yi) / dx;
+            if (fabs(a) > max_slope) continue;
+            double b = yi - a * xi;
+            int cnt = 0;
+            for (int k = 0; k < n; k++) {
+                if (fabs(ys[k] - (a * xs[k] + b)) <= tol) cnt++;
+            }
+            if (cnt > best_cnt) {
+                best_cnt = cnt;
+                bi = i;
+                bj = j;
+            }
+        }
+    }
+    *out_i = bi;
+    *out_j = bj;
+    return best_cnt;
+}
+
+/* Exact 3x3 frequency grid search for transplant._screen_frequencies without large complex temp arrays.
+   Uses trig angle-addition: cis(2*pi*(y*(fy+dy*s) + x*(fx+dx*s))) = cis(base) * cis(dy*sy) * cis(dx*sx),
+   accumulating in strict double precision (no-fast-math). Returns argmax index in [0..8]. */
+__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
+int screen_freq_best(const double *restrict pos, const float *restrict residual, int n,
+                     double fy, double fx, double step)
+{
+    static const double TWO_PI = 6.283185307179586476925286766559;
+    double re[9] = {0}, im[9] = {0};
+    double s2p = TWO_PI * step;
+    double fy2p = TWO_PI * fy, fx2p = TWO_PI * fx;
+    for (int k = 0; k < n; k++) {
+        double y = pos[2 * k], x = pos[2 * k + 1];
+        double r = (double)residual[k];
+        double ab = fy2p * y + fx2p * x;
+        double ay = s2p * y, ax = s2p * x;
+        double cb = cos(ab), sb = sin(ab);
+        double cy = cos(ay), sy = sin(ay);
+        double cx = cos(ax), sx = sin(ax);
+        /* Base scaled by residual: r * exp(i * ab) */
+        double rcb = r * cb, rsb = r * sb;
+        /* dy = -1, 0, +1: multiply (rcb + i*rsb) by (cy - i*sy), 1, (cy + i*sy) */
+        double yr[3] = { rcb * cy + rsb * sy, rcb, rcb * cy - rsb * sy };
+        double yi[3] = { rsb * cy - rcb * sy, rsb, rsb * cy + rcb * sy };
+        for (int dy = 0; dy < 3; dy++) {
+            double br = yr[dy], bi = yi[dy];
+            int idx = dy * 3;
+            /* dx = -1: * (cx - i*sx) */
+            re[idx + 0] += br * cx + bi * sx;
+            im[idx + 0] += bi * cx - br * sx;
+            /* dx = 0 */
+            re[idx + 1] += br;
+            im[idx + 1] += bi;
+            /* dx = +1: * (cx + i*sx) */
+            re[idx + 2] += br * cx - bi * sx;
+            im[idx + 2] += bi * cx + br * sx;
+        }
+    }
+    int best = 0;
+    double best_p = -1.0;
+    for (int k = 0; k < 9; k++) {
+        double p = hypot(re[k], im[k]);
+        if (p > best_p) {
+            best_p = p;
+            best = k;
+        }
+    }
+    return best;
 }

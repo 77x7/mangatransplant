@@ -1436,11 +1436,16 @@ def _screen_frequencies(lat, pos, residual):
     """Refine FFT-bin centres against the undamaged source samples."""
     frequencies = np.linalg.inv(np.column_stack(lat))
     offsets = np.array([(dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1)])
+    use_native = native.library() is not None
     for i, f in enumerate(frequencies):
         for step in (1 / 2048, 1 / 8192, 1 / 32768):
-            trials = f + step * offsets
-            power = np.abs(residual @ np.exp(2j * np.pi * (pos @ trials.T)))
-            f = trials[power.argmax()]
+            if use_native:
+                best = native.screen_freq_best(pos, residual, f[0], f[1], step)
+                f = f + step * offsets[best]
+            else:
+                trials = f + step * offsets
+                power = np.abs(residual @ np.exp(2j * np.pi * (pos @ trials.T)))
+                f = trials[power.argmax()]
         frequencies[i] = f
     return frequencies
 
@@ -1670,18 +1675,26 @@ def row_line(marks):
         return None
     xy = np.array([(m[0], m[1]) for m in marks], np.float64)
     best = None
-    for i in range(len(xy)):
-        for j in range(i + 1, len(xy)):
-            dx = xy[j, 0] - xy[i, 0]
-            if abs(dx) < 40 * RW_STEP[0]:
-                continue
-            a = (xy[j, 1] - xy[i, 1]) / dx
-            if abs(a) > RW_SLOPE:  # a row of marks lies across the print, not down a panel edge
-                continue
-            b = xy[i, 1] - a * xy[i, 0]
-            inl = np.abs(xy[:, 1] - (a * xy[:, 0] + b)) <= RW_LINE_TOL
-            if best is None or inl.sum() > best[0]:
-                best = (int(inl.sum()), a, b, inl)
+    found = native.row_line_best(xy[:, 0], xy[:, 1], 40 * RW_STEP[0], RW_SLOPE, RW_LINE_TOL)
+    if found is not None:
+        cnt, bi, bj = found
+        a = (xy[bj, 1] - xy[bi, 1]) / (xy[bj, 0] - xy[bi, 0])
+        b = xy[bi, 1] - a * xy[bi, 0]
+        inl = np.abs(xy[:, 1] - (a * xy[:, 0] + b)) <= RW_LINE_TOL
+        best = (cnt, a, b, inl)
+    elif native.library() is None:
+        for i in range(len(xy)):
+            for j in range(i + 1, len(xy)):
+                dx = xy[j, 0] - xy[i, 0]
+                if abs(dx) < 40 * RW_STEP[0]:
+                    continue
+                a = (xy[j, 1] - xy[i, 1]) / dx
+                if abs(a) > RW_SLOPE:  # a row of marks lies across the print, not down a panel edge
+                    continue
+                b = xy[i, 1] - a * xy[i, 0]
+                inl = np.abs(xy[:, 1] - (a * xy[:, 0] + b)) <= RW_LINE_TOL
+                if best is None or inl.sum() > best[0]:
+                    best = (int(inl.sum()), a, b, inl)
     if best is None or best[0] < RW_MIN:
         return None
     sel = [marks[i] for i in np.nonzero(best[3])[0]]
@@ -1852,7 +1865,7 @@ class Donors:
         pages = [p for p in pages if p[0].size < 1.5 * usual]
         middle = len(pages) // 2
         for grey, k in pages[max(0, middle - 1):middle + 1]:
-            self.for_page(grey, k)
+            self.for_page(grey, k, only_measure=True)
         self.measured = True
 
     def _feat(self, p):
@@ -1884,11 +1897,22 @@ class Donors:
         up = np.array([[4, 0, 1.5], [0, 4, 1.5], [0, 0, 1]])  # Centres of the small pixels on the page.
         return pages[i], np.linalg.inv(up @ warp @ np.linalg.inv(up)), 10**6
 
-    def for_page(self, src_g, k):
+    def for_page(self, src_g, k, *, only_measure=False):
         import other_editions
         H, W = src_g.shape
         src_small = []
         lock, sift_src = threading.Lock(), []
+        src_shared = {}
+
+        def shared(name, fn):
+            val = src_shared.get(name)
+            if val is None:
+                with lock:
+                    val = src_shared.get(name)
+                    if val is None:
+                        val = fn()
+                        src_shared[name] = val
+            return val
 
         def src_feat():  # the source page's features, computed once and only on a cache miss
             with lock:
@@ -1945,7 +1969,8 @@ class Donors:
                 try:
                     warp = np.eye(3, dtype=np.float32)
                     # Soft editions as well: laid on at half resolution they once gave torn hatching.
-                    _, warp = native.align(cv2.GaussianBlur(src_g, (0, 0), 2).astype(np.float32),
+                    src_b2 = shared("b2", lambda: cv2.GaussianBlur(src_g, (0, 0), 2).astype(np.float32))
+                    _, warp = native.align(src_b2,
                                                    cv2.GaussianBlur(w, (0, 0), 2).astype(np.float32), warp,
                                                    cv2.MOTION_HOMOGRAPHY,
                                                    (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-7),
@@ -1962,14 +1987,23 @@ class Donors:
             # (the sharpness measure is as deterministic as the alignment: cached with it)
             q = hit.get("q") if hit is not None else None
             if q is None:
-                q = donor_quality(donor_tone(w, src_g.astype(np.float32), valid), src_g.astype(np.float32), valid)[0]
+                src_f32 = shared("f32", lambda: src_g.astype(np.float32))
+                q = donor_quality(donor_tone(w, src_f32, valid), src_f32, valid)[0]
                 cur = _align_get(key)
                 if cur is not None and not cur.get("none"):
                     cur["q"] = float(q)
                     _align_put(key, cur)
             if q > 0 and not self.measured:
                 sh.append(q)
-            return other_editions.as_print(w, valid, src_g)
+            if only_measure:
+                return None
+            src_s15 = shared("s15", lambda: cv2.GaussianBlur(src_g.astype("f"), (0, 0), 1.5))
+            src_sm15 = shared("sm15", lambda: cv2.resize(src_s15, (W // 2, H // 2), interpolation=cv2.INTER_AREA))
+            src_flt = shared("flat", lambda: other_editions.flat_tone(src_g))
+            src_s3 = shared("s3", lambda: cv2.GaussianBlur(src_g.astype("f"), (0, 0), 3))
+            return other_editions.as_print(w, valid, src_g,
+                                           source_soft15=src_s15, source_small15=src_sm15,
+                                           source_flat=src_flt, source_soft3=src_s3)
 
         # editions in parallel threads: SIFT matching and ECC release the GIL (each page's
         # features are cached per path, so threads never race on the same entry's creation result)
@@ -2404,25 +2438,33 @@ def match_caption_print(gray, source, sample):
     gray = donor_tone(gray, source, sample).astype(np.float32)
     tone = cv2.GaussianBlur(gray, (0, 0), 1)
     detail = gray - tone
-    padded = cv2.copyMakeBorder(detail, 1, 1, 1, 1, cv2.BORDER_REFLECT_101)
     y, x = np.nonzero(sample)
-    shifts = [(dy, dx) for dy in range(3) for dx in range(3)]
-    features = np.ones((len(shifts) + 2, len(y)), np.float32)
-    features[1] = tone[sample]
-    for i, (dy, dx) in enumerate(shifts, 2):
-        features[i] = padded[y + dy, x + dx]
-    features = features.T
     # The small residual filter allows for the warp's subpixel shift and lost sharpness.
     fit = ((y // 12 + x // 12) % 3) != 0
-    check = ~fit
-    if min(fit.sum(), check.sum()) < 100:
+    n_fit = int(np.count_nonzero(fit))
+    if min(n_fit, len(y) - n_fit) < 100:
         return gray, corr
-    target_samples = source[sample]
-    coefficients = least_squares(features[fit], target_samples[fit])
+    yf, xf = y[fit], x[fit]
+    padded = cv2.copyMakeBorder(detail, 1, 1, 1, 1, cv2.BORDER_REFLECT_101)
+    rows_T = np.empty((11, n_fit), np.float64)
+    rows_T[0] = 1.0
+    rows_T[1] = tone[yf, xf]
+    idx = 2
+    for dy in range(3):
+        for dx in range(3):
+            rows_T[idx] = padded[yf + dy, xf + dx]
+            idx += 1
+    wanted = source[yf, xf].astype(np.float64)
+    products = rows_T @ rows_T.T
+    if np.linalg.cond(products) < 1e10:
+        coefficients = np.linalg.solve(products, rows_T @ wanted)
+    else:
+        coefficients = np.linalg.lstsq(rows_T.T, wanted, rcond=None)[0]
     matched = (coefficients[0] + coefficients[1] * tone +
                cv2.filter2D(detail, -1, coefficients[2:].reshape(3, 3))).clip(0, 255)
-    actual = target_samples[check]
-    if np.mean((matched[sample][check] - actual) ** 2) >= np.mean((gray[sample][check] - actual) ** 2):
+    yc, xc = y[~fit], x[~fit]
+    actual = source[yc, xc]
+    if np.mean((matched[yc, xc] - actual) ** 2) >= np.mean((gray[yc, xc] - actual) ** 2):
         matched = gray
     return matched.astype(np.float32), corr
 
