@@ -1,7 +1,12 @@
 """Fit an existing English line to supplied font outlines. Never infer new dialogue."""
 
+import copy
+import functools
 import hashlib
 import json
+import multiprocessing
+import os
+import pickle
 import re
 import zipfile
 from functools import lru_cache
@@ -14,6 +19,16 @@ from PIL import Image, ImageFont
 
 FACES = ("Roman", "Italic", "Bold Italic")
 SIZE = 96
+LINE_WORKERS = int(os.environ.get("MT_LINE_WORKERS", 4))  # For a page with very many lines.
+LINE_MEMORY = 4.5  # GB which must be free for them.
+_fitted = None  # What fits_ahead() found for the page in work.
+
+
+def _free_memory():
+    try:
+        return int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) / 1e6
+    except (OSError, TypeError):
+        return 0
 
 
 def normalize(text):
@@ -595,8 +610,57 @@ class Typesetter:
             (int(p[:3].argmax()), float(np.clip(p[3] / 20, 0.018, 0.085))) for p in out
         ]
 
-    def fit(self, text, ref, box, style, blur, ink=None, *, refine_spacing=False,
-            only_face=None, alternate=None, variant=None):
+    def fit(self, text, ref, box, style, blur, ink=None, **more):
+        """The text set so that it looks like ref, as (coverage, what was found), or None. fits_ahead() may have it already."""
+        if _fitted is None:
+            return self._fit(text, ref, box, style, blur, ink, **more)
+        key = (id(self), text, ref.shape, ref.tobytes(), tuple(box), style, blur,
+               None if ink is None else ink.tobytes(), tuple(sorted(more.items())))
+        if key not in _fitted:
+            _fitted[key] = self._fit(text, ref, box, style, blur, ink, **more)
+        return copy.deepcopy(_fitted[key])  # Whoever gets it may change it.
+
+    @staticmethod
+    def forget_fits():
+        global _fitted
+        _fitted = None
+
+    def fits_ahead(self, rows):
+        """Try the fonts for many lines in several processes. apply() then goes through the lines in their order, and
+        finds the results there. rows are the arguments of FontSearch.select()."""
+        global _fitted
+        _fitted = {}
+        workers = min(LINE_WORKERS, len(rows) // 12)
+        if workers < 2 or _free_memory() < LINE_MEMORY:
+            return
+        context = multiprocessing.get_context("fork")
+        turn, lines = context.Value("i", 0), [context.Pipe(duplex=False) for _ in range(workers)]
+
+        def work(line):
+            while True:
+                with turn.get_lock():
+                    k, turn.value = turn.value, turn.value + 1
+                if k >= len(rows):
+                    break
+                self.search.select(self, *rows[k])
+            line.send_bytes(pickle.dumps(_fitted, protocol=5))
+            line.close()
+
+        running = [context.Process(target=work, args=(there,)) for _, there in lines]
+        for p in running:
+            p.start()
+        for here, there in lines:
+            there.close()
+        for here, _ in lines:
+            try:
+                _fitted.update(pickle.loads(here.recv_bytes()))
+            except EOFError:
+                pass  # That one died. What it would have found is worked out again.
+        for p in running:
+            p.join()
+
+    def _fit(self, text, ref, box, style, blur, ink=None, *, refine_spacing=False,
+             only_face=None, alternate=None, variant=None):
         x, y, w, h = box
         sigma = max(0.5, min(1.8, h * blur))
         target = ref.astype("f")
@@ -669,13 +733,18 @@ class Typesetter:
         # Fit the line geometry against the blurred English reference.
         params = np.array(box, dtype="f")
 
-        def estimate(p):
+        @functools.cache
+        def likeness(p):
+            p = np.frombuffer(p, "f")
             sx, sy = p[2] / layout[0].shape[1], p[3] / len(layout[0])
             mat = np.float32(
                 [[sx, 0, p[0] + 0.5 * sx - 0.5], [0, sy, p[1] + 0.5 * sy - 0.5]]
             )
             a = cv2.warpAffine(layout[0], mat, ref.shape[::-1])
             return cosine(cv2.GaussianBlur(a.astype("f"), (0, 0), sigma), target)
+
+        def estimate(p):
+            return likeness(p.tobytes())  # Every axis asks again for the place where the last one ended.
 
         for step in (1.0, 0.5, 0.25):
             for axis in (0, 2, 1, 3):
@@ -965,6 +1034,10 @@ class Typesetter:
 
         pending.sort(key=lambda item: (isolated_line(item), -len(item[1])))
         predictions = self.predict([item[-1] for item in pending])
+        if self.search:
+            self.fits_ahead([(text, token, target, box, style, blur, sample[0])
+                             for (text, token, sl, sample, height, target, box, _), (style, blur) in zip(pending, predictions)
+                             if not owned[sl][sample[0]].any()])
         attempted = set()
         full_words = []
         drawn = []
@@ -1065,6 +1138,7 @@ class Typesetter:
             key = (text, *row["box"])
             if row.get("reason") == "component" and key in screened:
                 retries.append((row, token, sl, sample, height, screened[key]))
+        self.forget_fits()
         if self.search:
             for row, sl, take, before in odd_fonts(self, lines, drawn):
                 image[sl][take] = before

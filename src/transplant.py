@@ -9072,16 +9072,18 @@ def clear_beyond(out, en_valid, lines, labels=()):
     return done
 
 
-def announce(out, pages):
-    """Say which pages are made, for whoever goes on with them while they are being checked.
+def announce(out, pages, whole=True):
+    """Say which pages are made, for whoever goes on with them while others are being made or checked.
 
-    A check may still change a page, so that its digest says which one is meant.
+    A check may still change a page, so that its digest says which one is meant. whole: no more will be named.
     """
     rows = [dict(page=k, sha256=hashlib.sha256((out / f"{k:03d}.png").read_bytes()).hexdigest(),
                  suppressed_labels=labels, english=english) for k, (labels, english) in sorted(pages.items())]
     part = out / "ahead.part"
     part.write_text(json.dumps(rows, ensure_ascii=False))
     os.replace(part, out / "ahead.json")
+    if whole:
+        (out / "ahead.all").touch()
 
 
 def write_page(path, image):
@@ -9109,7 +9111,14 @@ class PageStates:
             return None
         return state if stamp == self.stamp else None
 
+    def labels(self, k):
+        """The removed effects of a page, without loading all of its state."""
+        return json.loads(self.path(k).with_suffix(".json").read_text())
+
     def save(self, k, state):
+        # First, because whoever sees the state reads this as well.
+        self.path(k).with_suffix(".json").write_text(json.dumps(
+            sorted({s[-1] for s in state["values"].get("suppressed", ())}), ensure_ascii=False))
         part = self.path(k).with_suffix(".part")
         part.write_bytes(pickle.dumps((self.stamp, state)))
         os.replace(part, self.path(k))
@@ -10225,7 +10234,17 @@ def main(argv=None):
 
         sys.stdout.flush()
         made = {out / f"{k:03d}.png": states.path(k) for k in sizes}
-        with Ahead(read_ahead, made if LENS_CACHE and not a.no_lens else (), lambda p: made[p].exists()) as ahead:
+        numbers, named = {out / f"{k:03d}.png": k for k in sizes}, {}
+
+        def look_ahead(files):
+            for file in files:
+                k = numbers[file]
+                named[k] = states.labels(k), [i for i, *_ in prep[k]]
+            announce(out, named, whole=False)
+            if LENS_CACHE and not a.no_lens:
+                read_ahead(files)
+
+        with Ahead(look_ahead, made, lambda p: made[p].exists()) as ahead:
             share_pages(make_pages, min(a.workers, len(sizes)), out, {
                 "upscale": lambda *args: upscale_one(*args), "detect": lambda view: detector.page(view),
                 "inpainting": inpainting, "inpaint": inpaint, "upscale lettering": upscale_lettering}, ahead)

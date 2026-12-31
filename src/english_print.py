@@ -61,6 +61,25 @@ def prepare(paths):
         print(f"{lost} of {len(wanted)} English pages are not enlarged", flush=True)
 
 
+def await_pages(pages):
+    """Wait until these pages are enlarged, if somebody is at it, and see to it otherwise. pages: {path: its picture}."""
+    missing = lambda: [p for p, page in pages.items() if page.shape[0] <= TALLEST and not place(page).is_file()]
+    if weights() is None or not missing():
+        return
+    while missing():
+        try:
+            with open(CACHE / "lock", "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except FileNotFoundError:
+            break
+        except BlockingIOError:
+            time.sleep(0.3)
+            continue
+        break
+    if missing():
+        prepare(missing())
+
+
 def clear_old():
     """Remove what was not used for the longest time, but nothing a job may still need."""
     files = []

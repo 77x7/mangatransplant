@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -26,7 +27,7 @@ import final_check
 import label_type
 import margin_repair
 import native
-from page_workers import Ahead, share_pages, tidy, turns
+from page_workers import Ahead, claimed, share_pages, tidy, turns
 import other_editions
 import second_reader
 import screen_run
@@ -1548,6 +1549,18 @@ def letter_tips(page, before, records):
     """
     tips, known = [], set()
     n, was, stats, _ = cv2.connectedComponentsWithStats((before < 200).astype("uint8"))
+    l, t, w, h = stats[:, 0], stats[:, 1], stats[:, 2], stats[:, 3]
+
+    def letters_of(box):
+        """Which pieces are letters of the line in this box."""
+        x, y, u, v = map(int, box)
+        return ((np.minimum(u, l + w) - np.maximum(x, l) > 0.9 * w) & (np.minimum(v, t + h) - np.maximum(y, t) > 0.8 * h)
+                & (h > 0.3 * (v - y)))
+
+    owners = np.zeros(n, int)  # How many lines each piece is a letter of.
+    for r in records:
+        if r.get("accepted"):
+            owners += letters_of(r["box"])
     for r in records:
         if not r.get("accepted") or r.get("white"):
             continue
@@ -1558,14 +1571,9 @@ def letter_tips(page, before, records):
         kept = cv2.absdiff(new, old) < 9
         marks_at = [x + (i + 0.5) * (u - x) / len(r["text"]) for i, ch in enumerate(r["text"]) if ch in "'\u2019\""]
         # The other letters of the line are no drawing beside a sliver.
-        l, t, w, h = stats[:, 0], stats[:, 1], stats[:, 2], stats[:, 3]
-        letter = ((np.minimum(u, l + w) - np.maximum(x, l) > 0.9 * w) & (np.minimum(v, t + h) - np.maximum(y, t) > 0.8 * h)
-                  & (h > 0.3 * (v - y)))
+        letter = letters_of(r["box"])
+        others = owners - letter > 0
         letter[0] = False
-        others = np.zeros(n, bool)
-        for a, b, c, d in (map(int, o["box"]) for o in records if o is not r and o.get("accepted")):
-            others |= ((np.minimum(c, l + w) - np.maximum(a, l) > 0.9 * w) & (np.minimum(d, t + h) - np.maximum(b, t) > 0.8 * h)
-                       & (h > 0.3 * (d - b)))
         others[0] = False
         others &= ~letter
         most = max(1.0, (v - y) / 55) ** 2  # Large letters leave larger ends.
@@ -2488,14 +2496,19 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     return result, report
 
 
-def chapter_pages(a):
-    """(number, name, encoded bytes) of the pages to do, their removed effects, and the English pages on them."""
+def chapter_pages(a, skip=()):
+    """(number, name, encoded bytes) of the pages to do, their removed effects, and the English pages on them.
+
+    skip are the numbers of those which are known already.
+    """
     folder = Path(a.chapter)
     report = folder / (a.ahead or "verification.json")
     rows = json.loads(report.read_text()) if report.is_file() else []
     if a.ahead:
         pages = []
         for row in rows:
+            if row["page"] + 1 in skip:
+                continue
             file = folder / f"{row['page']:03}.png"
             data = file.read_bytes()
             if hashlib.sha256(data).hexdigest() == row["sha256"]:  # Or it is being changed right now.
@@ -2563,6 +2576,8 @@ def main(argv=None):
     ap.add_argument("--workers", type=int, default=1, help="pages done at once, with --resume (about 1.5 GB of memory each)")
     ap.add_argument("--ahead", nargs="?", const="ahead.json", metavar="FILE",
                     help="only the pages which this file of the chapter names, while others are still being checked or made")
+    ap.add_argument("--claims", metavar="DIR", help="with --ahead: where several of these runs agree on who does which page")
+    ap.add_argument("--joining", action="store_true", help="with --claims: another run has begun before")
     ap.add_argument("--voices-later", action="store_true", help="the caller looks for new fonts itself, with new_voices.py")
     a = ap.parse_args(argv)
     if (a.workers > 1 or a.ahead) and not a.resume:
@@ -2574,7 +2589,10 @@ def main(argv=None):
     titles = title_pages(a.chapter)
     done = lambda number: out / f"{number - 1:03}.json"
     digests = {n: digest(n, data, effects.get(n - 1, ()), a.keep_sfx) for n, _, data in pages}
-    if a.resume:
+    # The first pass may still be making pages, and names each as soon as it is done.
+    growing = a.ahead == "ahead.json" and a.workers > 1
+    all_named = lambda: (Path(a.chapter) / "ahead.all").exists()
+    if a.resume and not (growing and not all_named()):
         for n in digests:
             if done(n).exists() and json.loads(done(n).read_text()).get("input") != digests[n]:
                 done(n).unlink()  # It was made from another page.
@@ -2590,7 +2608,8 @@ def main(argv=None):
     paths = sorted(p for p in folder.iterdir() if p.suffix.lower() in IMAGES)
     english = [cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in paths]
     found = transplant.EnglishWords(paths)
-    english_print.prepare(paths)
+    if not growing:
+        english_print.prepare(paths)
     found = found.result()
     if found is None:
         sys.exit("English OCR failed")
@@ -2611,7 +2630,36 @@ def main(argv=None):
         rows = [read.get(p, []) for p in files]
     busy = {k + 1: sum(len(words[i]) for i in read if i < len(words)) for k, read in readers.items()}
 
+    def named(claims):
+        """The pages of a first pass which is not over yet, each as soon as it is made."""
+        known = {}
+        while True:
+            last = all_named()
+            fresh = chapter_pages(a, skip=known)
+            effects.update(fresh[1])
+            readers.update(fresh[2])
+            for page in fresh[0]:
+                number = page[0]
+                known[number] = page
+                busy[number] = sum(len(words[i]) for i in readers.get(number - 1, ()) if i < len(words))
+                digests[number] = digest(number, page[2], effects.get(number - 1, ()), a.keep_sfx)
+            left = sorted((n for n in known if not (Path(claims) / str(n)).exists()), key=lambda n: -busy[n])
+            if left:
+                if claimed(claims, left[0]):
+                    if done(left[0]).exists() and json.loads(done(left[0]).read_text()).get("input") != digests[left[0]]:
+                        done(left[0]).unlink()
+                    if readers.get(left[0] - 1):
+                        english_print.await_pages({paths[i]: english[i] for i in readers[left[0] - 1] if i < len(paths)})
+                    yield known[left[0]]
+            elif last:
+                return
+            else:
+                time.sleep(0.3)
+
     def own(claims):
+        if growing:
+            yield from named(claims)
+            return
         # A page full of words takes longest. Begun last, it would keep everybody waiting.
         for number in turns(claims, sorted((p[0] for p in pages), key=lambda n: -busy.get(n, 0))):
             yield next(p for p in pages if p[0] == number)
@@ -2645,10 +2693,13 @@ def main(argv=None):
 
     if a.workers > 1:
         # The check reads every finished page. Its text can be fetched meanwhile.
-        made = {out / f"{number - 1:03}.png": out / f"{number - 1:03}.json" for number, *_ in pages}
-        with Ahead(transplant.read_ahead, made if transplant.LENS_CACHE else (),
+        numbers = range(1, len(sources) + len(english) + 1) if growing else [number for number, *_ in pages]
+        made = {out / f"{number - 1:03}.png": out / f"{number - 1:03}.json" for number in numbers}
+        with Ahead(transplant.read_ahead, made if transplant.LENS_CACHE and not a.joining else (),
                    lambda p: made[p].exists() and p.exists()) as ahead:
-            share_pages(work, a.workers, out, ahead=ahead)
+            share_pages(work, a.workers, out, ahead=ahead, claims=a.claims)
+        if growing:
+            return
     reports = work()  # What a stopped worker left undone is made up here.
     if a.ahead:
         return

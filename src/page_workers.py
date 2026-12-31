@@ -1,4 +1,5 @@
 """Several pages of one chapter at once, in processes which share what was loaded before the split."""
+import contextlib
 import ctypes
 import fcntl
 import multiprocessing
@@ -29,12 +30,13 @@ def asking():
     return _desk is not None
 
 
-def share_pages(work, workers, out, services=None, ahead=None):
+def share_pages(work, workers, out, services=None, ahead=None, claims=None):
     """Run work(claims) in several processes, which take the next page nobody has begun.
 
     They are split off after everything is loaded, so that they share it. A graphics card session
     takes much memory in every process. With services, a table of functions, only this process
-    has one, and answers what the others ask. ahead is run beside them.
+    has one, and answers what the others ask. ahead is run beside them. claims is a folder in which
+    several runs agree on who takes which page.
     """
     cv2.setNumThreads(1)  # Threads would not outlive the split, and cost more than they give on lines of text.
     context = multiprocessing.get_context("fork")
@@ -50,7 +52,7 @@ def share_pages(work, workers, out, services=None, ahead=None):
             _desk = lines[own][1]
         work(claims)
 
-    with tempfile.TemporaryDirectory(prefix="claims-", dir=out) as claims:
+    with (contextlib.nullcontext(claims) if claims else tempfile.TemporaryDirectory(prefix="claims-", dir=out)) as claims:
         running = [context.Process(target=begin, args=(claims, i)) for i in range(workers)]
         try:
             for p in running:
