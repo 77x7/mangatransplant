@@ -256,6 +256,14 @@ def keep_facts(data, found, digest=None):
         pass
 
 
+def used(cache, key):
+    """Keep key of an OrderedDict longest. Another thread may have pushed it out meanwhile."""
+    try:
+        cache.move_to_end(key)
+    except KeyError:
+        pass
+
+
 class Fonts:
     def __init__(self, path, ascender=None, digest=None):
         path = Path(path)
@@ -388,7 +396,8 @@ class Fonts:
         self._ascii_tabs.clear()
 
     def _ensure_ascii_table(self, face, text):
-        """Populate and return C-side pointers for all ASCII characters in text."""
+        """Populate the C-side table of a face for all ASCII characters in text. raw_ptrs, its last part, holds
+        addresses only: keep the table itself as long as they are used. Several threads may be here at once."""
         entry = self._ascii_tabs.get(face)
         if entry is None:
             ptrs = np.zeros(128, "u8")
@@ -408,9 +417,9 @@ class Fonts:
                 gxs.ctypes.data, gys.ctypes.data, gws.ctypes.data, ghs.ctypes.data,
                 advs.ctypes.data,
             )
-            entry = (ptrs, ws, hs, xs, ys, gxs, gys, gws, ghs, advs, loaded, raw_ptrs)
-            self._ascii_tabs[face] = entry
-        ptrs, ws, hs, xs, ys, gxs, gys, gws, ghs, advs, loaded, raw_ptrs = entry
+            entry = self._ascii_tabs.setdefault(
+                face, (ptrs, ws, hs, xs, ys, gxs, gys, gws, ghs, advs, loaded, [], raw_ptrs))
+        ptrs, ws, hs, xs, ys, gxs, gys, gws, ghs, advs, loaded, held, _ = entry
         for ch in text:
             code = ord(ch)
             if not loaded[code]:
@@ -420,20 +429,21 @@ class Fonts:
                         a = np.ascontiguousarray(a, dtype="u1")
                         self._letter_cache[(face, ch)] = (a, x, y, adv)
                     gx, gy, gw, gh = self._glyph_bbox(face, ch, a)
+                    held.append(a)
                     ptrs[code] = a.__array_interface__["data"][0]
                     hs[code], ws[code] = a.shape
                     gxs[code], gys[code], gws[code], ghs[code] = gx, gy, gw, gh
                 xs[code], ys[code], advs[code] = x, y, adv
                 loaded[code] = 1
-        return raw_ptrs
+        return entry
 
     def score_layout(self, face, text, bw, bh, lo, hi, dst_w, dst_h, ref, ref_norm, *, fixed5=1, sigma=0.7):
         """Fused layout + aspect check + INTER_AREA resize + blur + cosine; None if skipped."""
         if not set(text) <= self.chars[face]:
             return None
         if text.isascii() and len(text) <= 256 and native.library():
-            raw_ptrs = self._ensure_ascii_table(face, text)
-            score = native.shortlist_ascii(raw_ptrs, text.encode("ascii"), bw, bh, lo, hi,
+            table = self._ensure_ascii_table(face, text)
+            score = native.shortlist_ascii(table[-1], text.encode("ascii"), bw, bh, lo, hi,
                                            dst_w, dst_h, fixed5, sigma, ref, ref_norm)
             if score >= 0.0:
                 return score
@@ -458,7 +468,7 @@ class Fonts:
         cache = self._word_cache
         val = cache.get(key)
         if val is not None:
-            cache.move_to_end(key)
+            used(cache, key)
             if val[3] is None:
                 val = (val[0], val[1], val[2], self.faces[face].getlength(text))
                 cache[key] = val
@@ -477,7 +487,7 @@ class Fonts:
         cache = self._word_cache
         val = cache.get(key)
         if val is not None:
-            cache.move_to_end(key)
+            used(cache, key)
             return val
         f = self.faces[face]
         mask, (x, y) = f.getmask2(text, mode="L", anchor="ls")
@@ -738,7 +748,7 @@ def _ref_prep(ref):
     key = (ref.shape, ref.tobytes())
     hit = _align_ref_cache.get(key)
     if hit is not None:
-        _align_ref_cache.move_to_end(key)
+        used(_align_ref_cache, key)
         return hit
     n, labels, stats, _ = cv2.connectedComponentsWithStats((ref > 127).astype("uint8"))
     order = np.argsort(stats[1:, 0]) + 1 if n > 1 else np.empty(0, int)
@@ -758,7 +768,7 @@ def _tile_cc(tile):
     key = (id(tile), tile.shape)
     hit = _align_tile_cache.get(key)
     if hit is not None and hit[0] is tile:
-        _align_tile_cache.move_to_end(key)
+        used(_align_tile_cache, key)
         return hit[1]
     n, labels, stats = native.cc_stats_u8(tile, 1, connectivity=8)
     order = np.argsort(stats[1:, 0]) + 1 if n > 1 else np.empty(0, int)

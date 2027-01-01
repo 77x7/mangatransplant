@@ -14,25 +14,16 @@ import visual_qa as qa
 SIZE, LAP, REACH = 26, 9, 300
 
 
-def _build_line_kernels():
-    kernels = []
-    dys, dxs, wts, starts = [], [], [], [0]
+def line_kernels():
+    """Averages along a short line, one for each of twelve directions."""
     for angle in np.arange(0, np.pi, np.pi / 12):
         kernel = np.zeros((11, 11), "uint8")
         dx, dy = round(5 * 16 * np.cos(angle)), round(5 * 16 * np.sin(angle))
         cv2.line(kernel, (80 - dx, 80 - dy), (80 + dx, 80 + dy), 255, 1, cv2.LINE_AA, 4)
-        kf = kernel / kernel.astype("f").sum()
-        kernels.append(kf)
-        ys, xs = np.nonzero(kernel)
-        for y, x in zip(ys, xs):
-            dys.append(int(y) - 5)
-            dxs.append(int(x) - 5)
-            wts.append(float(kf[y, x]))
-        starts.append(len(dys))
-    return (kernels, np.array(dys, "i4"), np.array(dxs, "i4"), np.array(wts, "f4"), np.array(starts, "i4"))
+        yield kernel / kernel.astype("f").sum()
 
 
-_LINE_KERNELS, _LK_DY, _LK_DX, _LK_WT, _LK_STARTS = _build_line_kernels()
+LINES = list(line_kernels())
 
 
 def toned(guide, source, clean):
@@ -57,12 +48,9 @@ def thin_lines(guide, hole):
     tone = cv2.medianBlur(guide, 25)
     depth = cv2.subtract(tone, guide)
     # Averaged along the line, noise of the scan does not cut it into dashes.
-    # thin_lines only uses pixels where along > 16, so 11x11 windows with max <= 16 can be skipped.
-    along = native.thin_along_u8(depth, _LK_DY, _LK_DX, _LK_WT, _LK_STARTS, min_out=16)
-    if along is None:
-        along = np.zeros_like(guide)
-        for kf in _LINE_KERNELS:
-            cv2.max(along, cv2.filter2D(depth, -1, kf), along)
+    along = np.zeros_like(guide)
+    for kernel in LINES:
+        cv2.max(along, cv2.filter2D(depth, -1, kernel), along)
     rest = guide.astype("f") - tone
     stroke = np.zeros(guide.shape, bool)
     # A faint line shows only at a low level, where a darker one already runs into its neighbour.
@@ -90,12 +78,13 @@ def thin_lines(guide, hole):
     near = qa.grow(stroke, 3) & ~(qa.grow(other, 2) & ~qa.grow(stroke, 1))
     plain = np.where(near, tone, guide)
     # Print is solid black. The soft line holds as much ink, only spread out.
-    # Everything outside near's padded bbox is zero, so restrict the 11-step search to it.
+    # Nothing is beyond the lines. But blur adds up from the first row and column on, and a later
+    # beginning changes its last digit, which decides between two equally good cuts.
     ink = np.zeros(guide.shape, "f")
     if near.any():
         nx, ny, nw, nh = cv2.boundingRect(near.astype("uint8"))
         m = 16
-        sub = np.s_[max(0, ny - m) : ny + nh + m, max(0, nx - m) : nx + nw + m]
+        sub = np.s_[: ny + nh + m, : nx + nw + m]
         n_sub = near[sub]
         soft = np.where(n_sub, along[sub], 0).astype("f")
         top = np.maximum(cv2.GaussianBlur(cv2.dilate(soft, np.ones((5, 5), "uint8")), (0, 0), 1.5), 30)

@@ -28,14 +28,7 @@ def shifts(print_, clean, far=FAR):
     fa, fm, fs = (np.fft.rfft2(x, size) for x in (a, m, a * a))
     back = lambda f: np.fft.irfft2(f, size)
     count = back(fm * np.conj(fm))
-    sm = back(fs * np.conj(fm))
-    # irfft2(fm * conj(fs)) is the time-reverse of irfft2(fs * conj(fm)) mod (H, W).
-    ms = np.empty_like(sm)
-    ms[0, 0] = sm[0, 0]
-    ms[0, 1:] = sm[0, -1:0:-1]
-    ms[1:, 0] = sm[-1:0:-1, 0]
-    ms[1:, 1:] = sm[-1:0:-1, -1:0:-1]
-    agree = back(fa * np.conj(fa)) / np.sqrt(np.maximum(1, sm * ms))
+    agree = back(fa * np.conj(fa)) / np.sqrt(np.maximum(1, back(fs * np.conj(fm)) * back(fm * np.conj(fs))))
     agree = np.where(count > 1200, agree, 0)
     # Extract the centred [-far..far] wrap-around window directly without copying all of agree via fftshift.
     ah, aw = agree.shape

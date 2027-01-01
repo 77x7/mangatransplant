@@ -19,7 +19,7 @@ import bounded_fit
 import native
 import visual_qa as qa
 from dialogue_type import horizontal
-from vector_type import cosine, partial_word
+from vector_type import cosine, partial_word, used
 
 PAD = 24
 FIT_TEXT = re.compile(r"[A-Za-z0-9 .,'!?():;\"/*-]+")
@@ -54,7 +54,7 @@ def _signed_field(mask_u8):
     key = (mask_u8.shape, mask_u8.tobytes())
     hit = _DT_CACHE.get(key)
     if hit is not None:
-        _DT_CACHE.move_to_end(key)
+        used(_DT_CACHE, key)
         return hit
     m = cv2.copyMakeBorder(mask_u8, *[PAD] * 4, cv2.BORDER_CONSTANT, value=0)
     d = cv2.distanceTransform(m, cv2.DIST_L2, 5)
@@ -188,7 +188,7 @@ class Word:
         if not has_lone:
             cached = _WORD_CACHE.get(key)
             if cached is not None:
-                _WORD_CACHE.move_to_end(key)
+                used(_WORD_CACHE, key)
                 self.parts, self.pens, self.advance, self.left, self.right, self.top, self.bottom, self._gbox = cached
                 self.glyphs = self._gbox[0]
                 return
@@ -1249,7 +1249,7 @@ def _prepare_group(group, ref):
     key = (id(ref), ref.shape, tuple((r["box"], r["readings"][0], r["h"], len(r["polys"])) for r in group))
     hit = _PREPARED_CACHE.get(key)
     if hit is not None and hit[0] is ref:
-        _PREPARED_CACHE.move_to_end(key)
+        used(_PREPARED_CACHE, key)
         return hit[1]
     prepared = []
     for row in group:

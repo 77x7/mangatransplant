@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 
 import cv2
 import numpy as np
@@ -60,8 +61,6 @@ def library():
     lib.best_patch_ex.restype = ctypes.c_double
     lib.best_patch_ex2.argtypes = [p] * 6 + [i, i, p, i, i, i, p, i, p, i, p, p]
     lib.best_patch_ex2.restype = ctypes.c_double
-    lib.thin_along_u8.argtypes = [p, i, i, p, p, p, p, i, i, p]
-    lib.thin_along_u8.restype = None
     lib.dilate_ellipse_f32_masked.argtypes = [p, p, i, i, p, i, p]
     lib.dilate_ellipse_f32_masked.restype = None
     lib.best_move.argtypes = [p, p, i, i, i, p, i, p, p]
@@ -117,8 +116,28 @@ def plain(a, kind):
     return np.ascontiguousarray(a, dtype=kind)
 
 
-_DRAW_CANVAS = np.empty(0, "f4")
-_DRAW_PLACE = np.empty(4, "i4")
+class Room(threading.local):
+    """Working memory used again and again. Every thread has its own: others run on while the compiled code works."""
+
+    def __init__(self):
+        self.canvas, self.place = np.empty(0, "f4"), np.empty(4, "i4")
+        self.stats = np.empty((4096, 5), "i4")
+        self.box, self.mask = np.empty(4, "i4"), np.empty(0, "u1")
+        self.last = None, None
+        self.tiles, self.glyphs = self.table(64, 4), self.table(64, 6)
+
+    @staticmethod
+    def table(size, numbers):
+        """Addresses, and so many lists of numbers that go with them."""
+        return (ctypes.c_uint64 * size)(), *((ctypes.c_int32 * size)() for _ in range(numbers))
+
+    def fine(self, need):
+        if self.canvas.size < need:
+            self.canvas = np.empty(need, "f4")
+        return self.canvas
+
+
+ROOM = Room()
 
 
 class Glyphs:
@@ -133,23 +152,17 @@ class Glyphs:
         self.table, self.at = table, [t.ctypes.data for t in table]
 
     def draw(self, p, shape, shifts, scale, only, window, pad):
-        global _DRAW_CANVAS
         height, width = shape
         y, x, v, u = window or (0, 0, height, width)
         out = np.empty((v - y, u - x), "f4")
-        need = out.size * scale * scale
-        if _DRAW_CANVAS.size < need:
-            _DRAW_CANVAS = np.empty(need, "f4")
+        canvas, place = ROOM.fine(out.size * scale * scale), ROOM.place
         p = p if (isinstance(p, np.ndarray) and p.dtype == np.float64 and p.flags.c_contiguous) else plain(p, "f8")
-        _DRAW_PLACE[0], _DRAW_PLACE[1], _DRAW_PLACE[2], _DRAW_PLACE[3] = y, x, v, u
+        place[:] = y, x, v, u
         shifts = None if shifts is None else plain(shifts, "f8")
         library().draw_word(*self.at, len(self.fields), p.ctypes.data, None if shifts is None else shifts.ctypes.data,
-                            -1 if only is None else only, pad, height, width, scale, _DRAW_PLACE.ctypes.data,
-                            _DRAW_CANVAS.ctypes.data, out.ctypes.data)
+                            -1 if only is None else only, pad, height, width, scale, place.ctypes.data,
+                            canvas.ctypes.data, out.ctypes.data)
         return out
-
-
-_LAST_LOOK = (None, None)
 
 
 class Look:
@@ -161,26 +174,24 @@ class Look:
         self.head = *glyphs.at, len(glyphs.fields), pad, *shape, scale, self.place.ctypes.data
 
     def error(self, p):
-        global _LAST_LOOK
         p = p if (isinstance(p, np.ndarray) and p.dtype == np.float64 and p.flags.c_contiguous) else plain(p, "f8")
         f = np.empty(len(self.want), "f4")
         library().word_look_ex(*self.head, p.ctypes.data, self.near.ctypes.data, self.want.ctypes.data, len(f),
                                f.ctypes.data, None, 0, None, None, 0)
-        _LAST_LOOK = (self, (float(p[0]), float(p[1]), float(p[2]), float(p[3]),
+        ROOM.last = (self, (float(p[0]), float(p[1]), float(p[2]), float(p[3]),
                              float(p[4]), float(p[5]), float(p[6])))
         return f
 
     def slopes(self, p, f, steps, f_scale):
         """What bounded_fit.solve needs at p, where the error is f: the gradient and the squared Jacobian."""
-        global _LAST_LOOK
         p = p if (isinstance(p, np.ndarray) and p.dtype == np.float64 and p.flags.c_contiguous) else plain(p, "f8")
         f = f if (isinstance(f, np.ndarray) and f.dtype == np.float32 and f.flags.c_contiguous) else plain(f, "f4")
         steps = steps if (isinstance(steps, np.ndarray) and steps.dtype == np.float64 and steps.flags.c_contiguous) else plain(steps, "f8")
         g, G = np.empty(8), np.empty((8, 8))
-        reuse = 1 if (_LAST_LOOK[0] is self and _LAST_LOOK[1] == (
+        reuse = 1 if (ROOM.last[0] is self and ROOM.last[1] == (
             float(p[0]), float(p[1]), float(p[2]), float(p[3]),
             float(p[4]), float(p[5]), float(p[6]))) else 0
-        _LAST_LOOK = (None, None)
+        ROOM.last = (None, None)
         library().word_look_ex(*self.head, p.ctypes.data, self.near.ctypes.data, self.want.ctypes.data, len(f),
                                f.ctypes.data, steps.ctypes.data, f_scale, g.ctypes.data, G.ctypes.data, reuse)
         return g, G
@@ -188,7 +199,6 @@ class Look:
 
 def draw_field(field, matrix, shape, scale, border, gain, add):
     """Ink of an outline given by its distances, moved by matrix onto a raster scale times finer."""
-    global _DRAW_CANVAS
     if not library():
         size = shape[1] * scale, shape[0] * scale
         ink = cv2.warpAffine(field, matrix, size, borderValue=border) * gain + add
@@ -196,11 +206,9 @@ def draw_field(field, matrix, shape, scale, border, gain, add):
     field = field if (isinstance(field, np.ndarray) and field.dtype == np.float32 and field.flags.c_contiguous) else plain(field, "f4")
     matrix = plain(matrix, "f8")
     out = np.empty(shape, "f4")
-    need = out.size * scale * scale
-    if _DRAW_CANVAS.size < need:
-        _DRAW_CANVAS = np.empty(need, "f4")
+    canvas = ROOM.fine(out.size * scale * scale)
     library().draw_field(field.ctypes.data, field.shape[1], field.shape[0], matrix.ctypes.data, border, gain, add,
-                         *shape, scale, _DRAW_CANVAS.ctypes.data, out.ctypes.data)
+                         *shape, scale, canvas.ctypes.data, out.ctypes.data)
     return out
 
 
@@ -410,9 +418,6 @@ def screen_freq_best(pos, residual, fy, fx, step):
                                     float(fy), float(fx), float(step)))
 
 
-_CC_STATS = np.empty((4096, 5), "i4")
-
-
 def cc_stats_u8(img, thresh=1, *, invert=False, connectivity=8):
     """Exact cv2.connectedComponentsWithStats on (img < thresh if invert else img >= thresh), skipping centroids."""
     lib = library()
@@ -422,15 +427,15 @@ def cc_stats_u8(img, thresh=1, *, invert=False, connectivity=8):
             ic = np.ascontiguousarray(ic, dtype="u1")
         h, w = ic.shape
         if h > 0 and w > 0:
-            labels = np.empty((h, w), "i4")
+            labels, room = np.empty((h, w), "i4"), ROOM.stats
             inv = 1 if invert else 0
             conn = int(connectivity)
             n = lib.cc_stats_u8(ic.__array_interface__["data"][0], h, w, int(thresh), inv, conn,
                                 labels.__array_interface__["data"][0],
-                                _CC_STATS.__array_interface__["data"][0], len(_CC_STATS))
+                                room.__array_interface__["data"][0], len(room))
             if n >= 0:
-                return n, labels, _CC_STATS[:n].copy()
-            max_l = min(h * w + 2, max(len(_CC_STATS) * 2, (h * w) // 4 + 16))
+                return n, labels, room[:n].copy()
+            max_l = min(h * w + 2, max(len(room) * 2, (h * w) // 4 + 16))
             stats = np.empty((max_l, 5), "i4")
             n = lib.cc_stats_u8(ic.__array_interface__["data"][0], h, w, int(thresh), inv, conn,
                                 labels.__array_interface__["data"][0],
@@ -455,17 +460,8 @@ def cosine_sub_f32(sub, target, by0, by1, bx0, bx1, target_norm):
     )
 
 
-_CT_CAP = 64
-_CT_PTRS = (ctypes.c_uint64 * _CT_CAP)()
-_CT_WS = (ctypes.c_int32 * _CT_CAP)()
-_CT_HS = (ctypes.c_int32 * _CT_CAP)()
-_CT_XS = (ctypes.c_int32 * _CT_CAP)()
-_CT_YS = (ctypes.c_int32 * _CT_CAP)()
-
-
 def compose_tile(chunks, tile_w, tile_h, mode=0):
     """Composite (array, x, y) uint8 glyphs into a tight (tile_h, tile_w) array."""
-    global _CT_CAP, _CT_PTRS, _CT_WS, _CT_HS, _CT_XS, _CT_YS
     out = np.empty((tile_h, tile_w), "u1")
     lib = library()
     n = len(chunks)
@@ -486,13 +482,9 @@ def compose_tile(chunks, tile_w, tile_h, mode=0):
                 t = d * aa + 128
                 dst[:] = (d + aa - ((t + (t >> 8)) >> 8)).astype(np.uint8)
         return out
-    if n > _CT_CAP:
-        _CT_CAP = max(n, _CT_CAP * 2)
-        _CT_PTRS = (ctypes.c_uint64 * _CT_CAP)()
-        _CT_WS = (ctypes.c_int32 * _CT_CAP)()
-        _CT_HS = (ctypes.c_int32 * _CT_CAP)()
-        _CT_XS = (ctypes.c_int32 * _CT_CAP)()
-        _CT_YS = (ctypes.c_int32 * _CT_CAP)()
+    if n > len(ROOM.tiles[0]):
+        ROOM.tiles = Room.table(2 * n, 4)
+    ptrs, ws, hs, xs, ys = ROOM.tiles
     keep = None
     for idx, (a, x, y) in enumerate(chunks):
         if a.dtype != np.uint8 or not a.flags.c_contiguous:
@@ -501,11 +493,11 @@ def compose_tile(chunks, tile_w, tile_h, mode=0):
                 keep = [a]
             else:
                 keep.append(a)
-        _CT_PTRS[idx] = a.__array_interface__["data"][0]
-        _CT_HS[idx], _CT_WS[idx] = a.shape
-        _CT_XS[idx] = x
-        _CT_YS[idx] = y
-    lib.compose_tile(_CT_PTRS, _CT_WS, _CT_HS, _CT_XS, _CT_YS,
+        ptrs[idx] = a.__array_interface__["data"][0]
+        hs[idx], ws[idx] = a.shape
+        xs[idx] = x
+        ys[idx] = y
+    lib.compose_tile(ptrs, ws, hs, xs, ys,
                      n, int(tile_w), int(tile_h), int(mode), out.__array_interface__["data"][0])
     return out
 
@@ -568,13 +560,8 @@ def score_tile_box(tile, x, y, w, h, sigma, target, target_norm, tmp=None):
     return blur_cosine_u8(tmp, sigma, target, target_norm)
 
 
-_DIL9_BBOX = np.empty(4, "i4")
-_DIL9_MASK = np.empty(0, "u1")
-
-
 def agreement_f32(cover, target, sigma):
     """Bit-identical block_type.agreement(cover, target, sigma) via tight 8-aligned OpenCV blur + exact C cosine."""
-    global _DIL9_MASK
     lib = library()
     if not lib or cover.dtype != np.float32 or target.dtype != np.float32:
         return None
@@ -582,12 +569,13 @@ def agreement_f32(cover, target, sigma):
     tc = target if target.flags.c_contiguous else np.ascontiguousarray(target, dtype="f4")
     h, w = cc.shape
     need = h * w
-    if _DIL9_MASK.size < need:
-        _DIL9_MASK = np.empty(need, "u1")
+    if ROOM.mask.size < need:
+        ROOM.mask = np.empty(need, "u1")
+    box, dil = ROOM.box, ROOM.mask
     if not lib.dilate9_bbox_f32(cc.__array_interface__["data"][0], h, w,
-                                _DIL9_BBOX.ctypes.data, _DIL9_MASK.__array_interface__["data"][0]):
+                                box.ctypes.data, dil.__array_interface__["data"][0]):
         return 0.0
-    dy0, dy1, dx0, dx1 = int(_DIL9_BBOX[0]), int(_DIL9_BBOX[1]), int(_DIL9_BBOX[2]), int(_DIL9_BBOX[3])
+    dy0, dy1, dx0, dx1 = int(box[0]), int(box[1]), int(box[2]), int(box[3])
     sig = max(0.3, float(sigma))
     reach = (int(round(sig * 8 + 1)) | 1) // 2
     by0 = max(0, dy0 - reach)
@@ -600,28 +588,16 @@ def agreement_f32(cover, target, sigma):
     return lib.cosine_masked_f32(
         sub_view.__array_interface__["data"][0], sub_view.strides[0] // 4,
         trg_view.__array_interface__["data"][0], trg_view.strides[0] // 4,
-        _DIL9_MASK.__array_interface__["data"][0], dy1 - dy0, dx1 - dx0,
+        dil.__array_interface__["data"][0], dy1 - dy0, dx1 - dx0,
     )
-
-
-def thin_along_u8(depth, dy, dx, wt, starts, min_out=0):
-    """Sparse multi-kernel max filter2D on uint8, replacing 12 dense 11x11 filter2D calls."""
-    lib = library()
-    if not lib:
-        return None
-    dc = plain(depth, "u1")
-    out = np.empty_like(dc)
-    lib.thin_along_u8(dc.__array_interface__["data"][0], dc.shape[0], dc.shape[1],
-                      dy.ctypes.data, dx.ctypes.data, wt.ctypes.data, starts.ctypes.data,
-                      len(starts) - 1, int(min_out), out.__array_interface__["data"][0])
-    return out
 
 
 def dilate_ellipse_f32_masked(src, mask, radius):
     """Exact cv2.dilate(src, MORPH_ELLIPSE(2*r+1)) evaluated only where mask is True."""
     lib = library()
     if not lib:
-        return cv2.dilate(src, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2))
+        grown = cv2.dilate(src, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2))
+        return np.where(mask, grown, np.float32(0))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
     reach = np.array([(int(row.sum()) - 1) // 2 for row in kernel], "i4")
     sc, mc = plain(src, "f4"), plain(mask, "u1")
@@ -673,32 +649,15 @@ def shrink4_u8(canvas, out):
     lib.shrink4_u8(cc.ctypes.data, cc.strides[0], out.ctypes.data, out.strides[0], w, h)
 
 
-_RG_CAP = 64
-_RG_PTRS = (ctypes.c_uint64 * _RG_CAP)()
-_RG_SWS = (ctypes.c_int32 * _RG_CAP)()
-_RG_SHS = (ctypes.c_int32 * _RG_CAP)()
-_RG_IXS = (ctypes.c_int32 * _RG_CAP)()
-_RG_IYS = (ctypes.c_int32 * _RG_CAP)()
-_RG_IWS = (ctypes.c_int32 * _RG_CAP)()
-_RG_IHS = (ctypes.c_int32 * _RG_CAP)()
-
-
 def render_glyphs_u8(placed, x0, y0, cw, ch, out_view):
     """Fused INTER_AREA glyph resize + max composite + 4x shrink directly into out_view."""
-    global _RG_CAP, _RG_PTRS, _RG_SWS, _RG_SHS, _RG_IXS, _RG_IYS, _RG_IWS, _RG_IHS
     lib = library()
     n = len(placed)
     if not lib or not n:
         return False
-    if n > _RG_CAP:
-        _RG_CAP = max(n, _RG_CAP * 2)
-        _RG_PTRS = (ctypes.c_uint64 * _RG_CAP)()
-        _RG_SWS = (ctypes.c_int32 * _RG_CAP)()
-        _RG_SHS = (ctypes.c_int32 * _RG_CAP)()
-        _RG_IXS = (ctypes.c_int32 * _RG_CAP)()
-        _RG_IYS = (ctypes.c_int32 * _RG_CAP)()
-        _RG_IWS = (ctypes.c_int32 * _RG_CAP)()
-        _RG_IHS = (ctypes.c_int32 * _RG_CAP)()
+    if n > len(ROOM.glyphs[0]):
+        ROOM.glyphs = Room.table(2 * n, 6)
+    ptrs, sws, shs, ixs, iys, iws, ihs = ROOM.glyphs
     keep = None
     for idx, (a, ix, iy, iw, ih) in enumerate(placed):
         if a.dtype != np.uint8 or not a.flags.c_contiguous:
@@ -707,11 +666,11 @@ def render_glyphs_u8(placed, x0, y0, cw, ch, out_view):
                 keep = [a]
             else:
                 keep.append(a)
-        _RG_PTRS[idx] = a.__array_interface__["data"][0]
-        _RG_SHS[idx], _RG_SWS[idx] = a.shape
-        _RG_IXS[idx], _RG_IYS[idx] = ix, iy
-        _RG_IWS[idx], _RG_IHS[idx] = iw, ih
+        ptrs[idx] = a.__array_interface__["data"][0]
+        shs[idx], sws[idx] = a.shape
+        ixs[idx], iys[idx] = ix, iy
+        iws[idx], ihs[idx] = iw, ih
     return bool(lib.render_glyphs_u8(
-        _RG_PTRS, _RG_SWS, _RG_SHS, _RG_IXS, _RG_IYS, _RG_IWS, _RG_IHS, n,
+        ptrs, sws, shs, ixs, iys, iws, ihs, n,
         int(x0), int(y0), int(cw), int(ch), out_view.ctypes.data, out_view.strides[0],
     ))

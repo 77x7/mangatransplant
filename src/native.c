@@ -1369,6 +1369,7 @@ static int resize_area_u8(const uint8_t *restrict src, int sh, int sw,
     if (sw % dw == 0 && sh % dh == 0) {
         int isx = sw / dw, isy = sh / dh;
         float inv = 1.0f / (float)(isx * isy);
+        int half = isx == 2 && isy == 2;  /* OpenCV rounds the halves up here, and to even everywhere else. */
         for (int dy = 0; dy < dh; dy++) {
             uint8_t *restrict drow = dst + (size_t)dy * dw;
             int sy0 = dy * isy;
@@ -1378,7 +1379,7 @@ static int resize_area_u8(const uint8_t *restrict src, int sh, int sw,
                     const uint8_t *restrict srow = src + (size_t)(sy0 + r) * sw + sx0;
                     for (int c = 0; c < isx; c++) sum += srow[c];
                 }
-                long v = lrintf((float)sum * inv);
+                long v = half ? (sum + 2) >> 2 : lrintf((float)sum * inv);
                 drow[dx] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
             }
         }
@@ -1693,77 +1694,6 @@ double shortlist_ascii(const uint64_t *ptrs, const int *ws, const int *hs,
         return blur5_07_cosine(stamp, dst_h, dst_w, ref, (float)ref_norm);
     }
     return -2.0;
-}
-
-/* Sparse multi-kernel max filter2D on uint8 (BORDER_REFLECT_101), matching cv2.max + cv2.filter2D.
-   All kernels are convex combinations inside [-5..+5]^2, so any pixel whose 11x11 box max
-   is <= min_out is guaranteed to output <= min_out and is skipped immediately. */
-__attribute__((optimize("O3", "no-fast-math", "fp-contract=off")))
-void thin_along_u8(const uint8_t *restrict src, int h, int w,
-                   const int *restrict dy_arr, const int *restrict dx_arr,
-                   const float *restrict wt_arr, const int *restrict k_starts, int n_kernels,
-                   int min_out, uint8_t *restrict out)
-{
-    int pad = 5;
-    int pw = w + 2 * pad, ph = h + 2 * pad;
-    size_t bsz = (size_t)ph * pw;
-    size_t hsz = (size_t)ph * w;
-    uint8_t *scratch = tls_u8(bsz + hsz + (size_t)w);
-    if (!scratch) return;
-    uint8_t *buf = scratch;
-    uint8_t *hmax = scratch + bsz;
-    uint8_t *vmax = hmax + hsz;
-    /* Pre-pad once with BORDER_REFLECT_101 so the inner loop has zero bounds checks. */
-    for (int y = -pad; y < h + pad; y++) {
-        const uint8_t *srow = src + (size_t)mirrored(y, h) * w;
-        uint8_t *drow = buf + (size_t)(y + pad) * pw;
-        for (int x = -pad; x < 0; x++) drow[x + pad] = srow[mirrored(x, w)];
-        memcpy(drow + pad, srow, (size_t)w);
-        for (int x = w; x < w + pad; x++) drow[x + pad] = srow[mirrored(x, w)];
-        /* Horizontal 11-wide max on this padded row (for box-max early skip). */
-        uint8_t *hrow = hmax + (size_t)(y + pad) * w;
-        for (int x = 0; x < w; x++) {
-            const uint8_t *p = drow + x;
-            uint8_t m = p[0];
-            for (int d = 1; d < 11; d++) if (p[d] > m) m = p[d];
-            hrow[x] = m;
-        }
-    }
-    int total_taps = k_starts[n_kernels];
-    int offs[512];
-    if (total_taps > 512) return;
-    for (int t = 0; t < total_taps; t++) offs[t] = dy_arr[t] * pw + dx_arr[t];
-
-    for (int y = 0; y < h; y++) {
-        /* Vertical 11-tall max of hmax rows [y..y+10]. */
-        memcpy(vmax, hmax + (size_t)y * w, (size_t)w);
-        for (int d = 1; d < 11; d++) {
-            const uint8_t *restrict hr = hmax + (size_t)(y + d) * w;
-            for (int x = 0; x < w; x++) {
-                if (hr[x] > vmax[x]) vmax[x] = hr[x];
-            }
-        }
-        const uint8_t *prow = buf + (size_t)(y + pad) * pw + pad;
-        uint8_t *orow = out + (size_t)y * w;
-        for (int x = 0; x < w; x++) {
-            if ((int)vmax[x] <= min_out) {
-                orow[x] = 0;
-                continue;
-            }
-            const uint8_t *c = prow + x;
-            int best = 0;
-            for (int k = 0; k < n_kernels; k++) {
-                float acc = 0.0f;
-                int s0 = k_starts[k], s1 = k_starts[k + 1];
-                for (int t = s0; t < s1; t++) {
-                    acc += (float)c[offs[t]] * wt_arr[t];
-                }
-                int v = (int)lrintf(acc);
-                if (v > best) best = v;
-            }
-            orow[x] = (uint8_t)(best > 255 ? 255 : best);
-        }
-    }
 }
 
 /* Exact masked dilation of a float32 image by an ellipse defined by chord half-widths reach[0..2*r].
