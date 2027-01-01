@@ -463,11 +463,52 @@ def relief(image):
     return np.sqrt(np.maximum(cv2.blur(image * image, (9, 9)) - cv2.blur(image, (9, 9)) ** 2, 0)) + 4
 
 
+def in_place(page, sharp, reach=3):
+    """The enlarged scan with every letter moved to where the page has it.
+
+    The lettering was pasted with local corrections, and a long line can be a pixel longer there than in the scan.
+    Two copies which lie a pixel apart make ragged letters together.
+    """
+    height, width = page.shape
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((page < 128).astype("uint8"))
+    x, y, w, h, size = stats.T
+    inside = (x > reach) & (y > reach) & (x + w < width - reach) & (y + h < height - reach)
+    letters = [i for i in range(1, n) if inside[i] and 10 <= h[i] <= 120 and w[i] <= 160 and size[i] >= 30]
+    if not letters:
+        return sharp
+    here, there = (cv2.GaussianBlur(i.astype("f"), (0, 0), 1) for i in (page, sharp))
+    moves = np.zeros((n, 2), "f")
+    for i in letters:
+        a, b, c, d = x[i] - 1, y[i] - 1, x[i] + w[i] + 1, y[i] + h[i] + 1
+        field = there[max(0, b - reach) : d + reach, max(0, a - reach) : c + reach]
+        want = here[b:d, a:c]
+        score = cv2.matchTemplate(field, want, cv2.TM_CCOEFF_NORMED)
+        _, best, _, (u, v) = cv2.minMaxLoc(score)
+        zero = a - max(0, a - reach), b - max(0, b - reach)
+        if best < 0.9 or not (0 < u < score.shape[1] - 1 and 0 < v < score.shape[0] - 1):
+            continue
+        # The top of a parabola through the scores lies between the pixels.
+        top = lambda p, q, r: 0.0 if p + r - 2 * q > -1e-6 else float(np.clip(0.5 * (p - r) / (p + r - 2 * q), -0.5, 0.5))
+        move = (u - zero[0] + top(score[v, u - 1], best, score[v, u + 1]), v - zero[1] + top(score[v - 1, u], best, score[v + 1, u]))
+        moves[i] = move if max(map(abs, move)) > 0.3 else 0
+    if not moves.any():
+        return sharp
+    # What lies between two letters goes with the nearer one. Anything which is no letter stays.
+    shapes = np.isin(labels, np.flatnonzero(size >= 30)[1:])
+    _, nearest = cv2.distanceTransformWithLabels((~shapes).astype("uint8"), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    owner = np.zeros(nearest.max() + 1, "int32")
+    owner[nearest[shapes]] = labels[shapes]
+    move = moves[owner[nearest]]
+    grid = np.mgrid[:height, :width].astype("f")
+    return cv2.remap(sharp, grid[1] + move[..., 0], grid[0] + move[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
 def sharpened_copy(page, sharp, ref):
     """The page with every soft copy of the scan in it replaced by the enlarged scan. Print stays.
 
     ref is the scan itself. Where it has a plain grey and the page has dots, they are those of another edition.
     """
+    sharp = in_place(page, sharp)
     soft = lambda image: cv2.GaussianBlur(image.astype("f"), (0, 0), 2)
     copy = (np.abs(soft(page) - soft(sharp)) < 24) & (greys(page) > greys(sharp) + 0.06)
     screen = cv2.dilate((relief(ref) < 0.6 * relief(page)).astype("uint8"), np.ones((9, 9), "uint8")) > 0
@@ -555,7 +596,10 @@ def sharper_lines(page, sharp, ref, lines, records, covered, seen):
         if (text, *box) not in known and (
                 len(re.sub(r"\W", "", text)) < 2 or (ref[place][zone_local] > 215).mean() < 0.5):
             continue
-        better = sharpened_copy(out[place], sharp[place], ref[place])
+        # A letter which the zone cuts has to be seen whole, or it is not put in its place.
+        up, left, more = min(place[0].start, round(height)), min(place[1].start, round(height)), round(height)
+        wide = np.s_[place[0].start - up : place[0].stop + more, place[1].start - left : place[1].stop + more]
+        better = sharpened_copy(out[wide], sharp[wide], ref[wide])[up : up + h, left : left + w]
         use = zone_local & seen[place] & ~covered[place] & (better != out[place])
         if use.sum() > 30:
             out[place], count = np.where(use, better, out[place]), count + 1

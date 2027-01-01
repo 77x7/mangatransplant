@@ -185,12 +185,13 @@ def nearest_line(lines, line, part):
     return mine
 
 
-def settle(ref, page, lines):
+def settle(ref, page, lines, enlarged=None):
     """Move each printed line of the guide onto the same line of the page.
 
-    The lettering was pasted with local corrections, so one page transform is not exact.
+    The lettering was pasted with local corrections, so one page transform is not exact. The enlarged scan moves
+    with the guide. Otherwise a soft line would be sharpened with letters which stand beside its own.
     """
-    guide, kept = ref.copy(), []
+    guide, kept, sharp = ref.copy(), [], None if enlarged is None else enlarged.copy()
     m = 7
     # Lettering may touch the edge of the page.
     padded = cv2.copyMakeBorder(page, m, m, m, m, cv2.BORDER_REPLICATE)
@@ -207,11 +208,13 @@ def settle(ref, page, lines):
             part = np.s_[top - j : bottom - j, left - i : right - i]
             mine = nearest_line(lines, (text, box, poly), part)
             guide[top:bottom, left:right][mine] = ref[part][mine]
+            if sharp is not None:
+                sharp[top:bottom, left:right][mine] = enlarged[part][mine]
             box = (left, top, right, bottom)
             if (left, top) != (x + i, y + j):
                 poly = np.asarray(poly) + np.array([x + i - left, y + j - top])
         kept.append((text, box, poly, tall, float(best)))
-    return guide, kept
+    return guide, kept, sharp
 
 
 def standing(ref, page, line):
@@ -2184,7 +2187,9 @@ def soft_lines(page, enlarged, ref, records, seen, height=110):
                 or np.abs(mine - sharp).mean() > 14 or grey(page[box]) < grey(enlarged[box]) + 0.04):
             continue
         # Print beside the line, such as dots, stays as it is. The enlarged scan has it paler.
-        wide = np.s_[max(0, y - 14) : v + 14, max(0, x - 16) : u + 16]
+        # A letter which the box cuts has to be seen whole, or it is not put in its place.
+        more = max(16, v - y)
+        wide = np.s_[max(0, y - more) : v + more, max(0, x - more) : u + more]
         better = page.copy()
         better[wide] = label_type.sharpened_copy(page[wide], enlarged[wide], ref[wide])
         out[box], count = better[box], count + 1
@@ -2489,7 +2494,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         page = np.where(settled_corner | closing_strip, corner, page)
     if sources and same and not keep_sfx and found:
         page = without_foreign_rest(page, sources[own], ref, found[own], settled_corner)
-    ref, settled = settle(ref, page, lines)
+    ref, settled, enlarged = settle(ref, page, lines, enlarged)
     # Only lettering which stands on the page already may be replaced.
     there = [row[4] > 0.8 and standing(ref, page, row[:4]) is not False for row in settled]
     lines = [row[:4] for row, k in zip(settled, there) if k]
