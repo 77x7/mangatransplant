@@ -616,8 +616,10 @@ def title_glow(ref, logos):
     for x, y, u, v in logos:
         m = round(0.25 * (v - y))
         box = np.s_[max(0, y - m) : v + m, max(0, x - m) : u + m]
-        # Without a glow there are a few short strips at most.
-        if strips[box].sum() > 2 * (u - x):
+        # Without a glow there are a few short strips at most. Grey outlines which meet, as in the logo of One Piece, make
+        # more of them, up to 3.9 widths together and 1.2 in one. A glow has a longer one (from 1.5) or many more (from 5).
+        amount = strips[box].sum() / (u - x)
+        if amount > 2 and (amount > 4.5 or cv2.connectedComponentsWithStats(strips[box].astype("uint8"))[2][1:, 4].max() > 1.35 * (u - x)):
             area[box] = strips[box]
     return area
 
@@ -2500,7 +2502,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
     records = typesetter.apply(ref, out, [r for r in lines if not any(r is w for w in white)],
                                np.ones(page.shape, bool), contours=[],
                                reader=lambda g, l: second_reader.check(g, l, 2))
-    covered = getattr(typesetter, "owned", out != before)
+    covered, traced = getattr(typesetter, "owned", out != before), getattr(typesetter, "traced", None)
     if enlarged is not None and sources:
         known = {(r["text"], *r["box"]) for r in records}
         lifted, report["enlarged_lines"] = soft_lines(out, enlarged, ref, records + [
@@ -2515,7 +2517,7 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
             reader=lambda g, l: second_reader.check(g, l, 2))]
         out = 255 - negative
     if sources:
-        made, labels = label_type.apply(typesetter, ref, out, enlarged, lines, records, covered, seen)
+        made, labels = label_type.apply(typesetter, ref, out, enlarged, lines, records, covered, seen, traced)
         covered, report["labels"] = covered | labels, sum(r.get("face") == "Label" for r in records)
         # Their keylines and tips reach past the line. The drawing below is replaced on purpose as well.
         before = np.where(made != out, made, before)

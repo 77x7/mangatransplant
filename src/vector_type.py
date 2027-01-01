@@ -1595,7 +1595,9 @@ class Typesetter:
             tilted_type.apply(self, ref, image, lines, records, allowed, owned)
         if contours is not None and self.search:
             import scan_contours
+            typed = owned.copy()
             contours.extend(scan_contours.recover(ref, image, lines, records, allowed, owned))
+            self.traced = owned & ~typed  # These letters are only the scan with harder edges.
             type_clusters.finish_edges(ref, image, lines, records, allowed, owned)
         self.owned = owned  # What the type covers, for repairs beside it.
         # The passes above only know the lines they were given.

@@ -17,6 +17,7 @@ SURE = 0.955  # Agreement with the scan below which the font or the reading is w
 FAR, MEAN = 100, 30  # Largest and mean difference from the scan, once blurred like it.
 ALL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 LETTER = 0.93  # Each letter has to agree this well on its own. One wrong letter hardly changes the whole.
+USUAL = "jscottcampbell"  # The publisher sets most names of effects in it.
 TRIED = 8  # Faces fitted closely, after a glance at all.
 
 
@@ -52,6 +53,31 @@ def spellings(fonts, text, face=0):
     return [t for t in dict.fromkeys(out) if set(t) <= fonts.chars[face] | {" ", block_type.LONE_I}]
 
 
+def uprights(target, top, base, height):
+    """The boxes of whatever stands as high as a letter on this line, as [(left, right)]."""
+    _, _, stats, _ = cv2.connectedComponentsWithStats((target > 0.4).astype("uint8"))
+    x, y, w, h, _ = stats[1:].T
+    tall = (h > 0.5 * height) & (h < 1.3 * height) & (y < (top + base) / 2) & (y + h > (top + base) / 2)
+    return sorted(zip(x[tall].tolist(), (x + w)[tall].tolist()))
+
+
+def ends(target, box, height):
+    """Where the letters before closing dots may end. The drawing behind them often counts as more letters."""
+    x0, top, x1, base = box
+    edges = {right for left, right in uprights(target, top, base, height) if left >= x0 - 3 and x0 + 0.4 * (x1 - x0) < right < x1 - 3}
+    return [(x0, top, right, base) for right in sorted(edges, reverse=True)[:4]]
+
+
+def cut_short(words, target, height):
+    """Whether a further letter of the print stands right behind the last one which was set."""
+    word, q, shifts = words[-1][:3]
+    last = max((i for i, c in enumerate(word.text) if c.isalpha()), default=None)
+    if last is None:
+        return False
+    ys, xs = np.nonzero(word.draw(q[:7], target.shape, shifts, only=last) > 0.5)
+    return len(xs) > 0 and any(xs.max() - 2 < left < xs.max() + 0.3 * height for left, _ in uprights(target, ys.min(), ys.max(), height))
+
+
 def fitted(faces, text, guide, corners, height, outlined=False):
     """The best fit over all faces: (score, face, words, blur). guide shows black letters.
 
@@ -63,22 +89,27 @@ def fitted(faces, text, guide, corners, height, outlined=False):
     if (box := block_type.ink_box(guide, corners, height)) is not None:
         boxes.insert(0, box)
     levels = [block_type._glance_level(b, target) for b in boxes]
+    short = [tuple(float(v) for v in e) for b in boxes[:1] for e in ends(target, b, height)] if text.endswith("..") else []
     seen = [(max(block_type.glance(f, k, text, guide, b, target, prepared_level=lv) or 0
                  for b, lv in zip(boxes, levels)), i) for i, (f, k) in enumerate(faces)]
     options = {}
-    for look, i in sorted(seen, reverse=True)[:TRIED]:
+    # The glance is too coarse to rule out the usual font of the effects.
+    seen = sorted(seen, reverse=True)
+    for look, i in seen[:TRIED] + [s for s in seen[TRIED:] if plain(faces[s[1]][0].family) == USUAL]:
         if look < 0.5:
             continue
-        for box in boxes:
+        for box in dict.fromkeys(tuple(float(v) for v in b) for b in boxes + short):
             found = block_type.fit_line(*faces[i], text, guide, box, target, span=(x0, x1),
                                         spellings=spellings(faces[i][0], text, faces[i][1]))
             if found and found[0] >= 0.75:
-                key = i, found[1].marked
+                key = i, found[1].marked, box in short
                 if key not in options or found[0] > options[key][0]:
                     options[key] = *found, faces[i][0]
     best = None
-    for option in sorted(options.values(), key=lambda o: -o[0])[:3]:
+    for option in sorted(options.values(), key=lambda o: -o[0])[:6 if short else 3]:
         made = finished(option, target, guide, height, outlined)
+        if made and short and cut_short(made[2], target, height):
+            continue
         if made and (best is None or made[0] > best[0]):
             best = made
         if best and best[0] > 0.975:
@@ -278,7 +309,8 @@ def set_label(faces, text, ref, ground, corners, sure=SURE):
     (score, fonts, words, blur), letter, shape, move = best
     facts = dict(score=round(float(score), 4), family=fonts.family, white=letter == 255,
                  glyphs=" ".join(w[0].text for w in words))
-    if score < sure:
+    # A lookalike gets this far with letters drawn by hand. Only the usual font is likely enough to be believed so soon.
+    if score < (sure if plain(fonts.family) == USUAL else max(sure, 0.97)):
         return None, None, dict(facts, reason="similarity")
     field = drawn(words, shape, move, ref.shape[::-1])
     height = min(cv2.minAreaRect(np.asarray(corners, "f"))[1])
@@ -325,7 +357,7 @@ def label_faces(engine):
     """The fonts of the labels of a series: its further voices, and the usual one of the publisher."""
     if not engine.search:
         return []
-    names = {plain(f) for f in engine.search.dialogue} | {"jscottcampbell"}
+    names = {plain(f) for f in engine.search.dialogue} | {USUAL}
     names.discard(plain(engine.fonts.family))
     return [(e.fonts, 0) for e, _ in engine.search.faces if plain(e.fonts.family) in names]
 
@@ -334,9 +366,14 @@ def dialogue_faces(engine):
     """Every face the series is lettered in."""
     if not engine.search:
         return []
-    names = {plain(f) for f in engine.search.dialogue} - {"jscottcampbell", plain(engine.fonts.family)}
+    names = {plain(f) for f in engine.search.dialogue} - {USUAL, plain(engine.fonts.family)}
     return [(engine.fonts, k) for k in range(len(engine.fonts.faces))] + [
         (e.fonts, 0) for e, _ in engine.search.faces if plain(e.fonts.family) in names]
+
+
+def tried(labels, spoken):
+    """The faces for an effect, each one once. Twice in the list, a few soft lookalikes push the right one out of the trials."""
+    return labels + [(f, k) for f, k in spoken if not any(f is g and k == j for g, j in labels)]
 
 
 def same_place(a, b):
@@ -360,15 +397,18 @@ def in_a_balloon(row, others):
     return False
 
 
-def apply(engine, ref, page, sharp, lines, records, owned, seen):
+def apply(engine, ref, page, sharp, lines, records, owned, seen, traced=None):
     """Set the labels among the lines which are not set yet. Returns the page and what the type covers.
 
     sharp is the enlarged scan or None. Records of the lines are changed to tell what was done.
+    traced marks letters which are only the scan with harder edges. Type takes their place.
     """
     faces, spoken = label_faces(engine), dialogue_faces(engine)
     out, covered = page.copy(), np.zeros(page.shape, bool)
     if not faces:
         return out, covered
+    if traced is not None:
+        owned = owned & ~traced
     corners = {(text, *box): np.asarray(poly) + box[:2] for text, box, poly, _ in lines}
     for row in records:
         if not row.get("accepted") and any(o.get("accepted") and same_place(row["box"], o["box"]) for o in records):
@@ -394,7 +434,7 @@ def apply(engine, ref, page, sharp, lines, records, owned, seen):
         # The page may show a soft copy of the label. The type goes onto the sharpest drawing there is.
         ground = out[place] if sharp is None else sharpened_copy(out[place], sharp[place], ref[place])
         made, zone, facts = set_label(
-            spoken if talk else faces + spoken, text, ref[place].astype("uint8"), ground, points - (place[1].start, place[0].start), sure)
+            spoken if talk else tried(faces, spoken), text, ref[place].astype("uint8"), ground, points - (place[1].start, place[0].start), sure)
         row["label"] = {k: v for k, v in facts.items() if k in ("score", "reason", "far", "mean", "rim", "grow")}
         if made is None:
             continue
