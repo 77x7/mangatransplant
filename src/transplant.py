@@ -2439,62 +2439,36 @@ def least_squares(rows, wanted):
     return np.linalg.lstsq(rows, wanted, rcond=None)[0]
 
 
-def _corrcoef_1d(a, b):
-    """Bit-identical float(np.corrcoef(a, b)[0, 1]) for 1D arrays without intermediate vstack/conj copies."""
-    n = a.size
-    if n <= 1:
-        return float(np.corrcoef(a, b)[0, 1])
-    X = np.empty((2, n), np.float64)
-    X[0] = a
-    X[1] = b
-    X -= X.mean(axis=1, keepdims=True)
-    c = np.dot(X, X.T)
-    c *= np.true_divide(1, n - 1)
-    d0, d1 = c[0, 0], c[1, 1]
-    if d0 <= 0.0 or d1 <= 0.0:
-        return float(np.corrcoef(a, b)[0, 1])
-    r = (c[0, 1] / np.sqrt(d0)) / np.sqrt(d1)
-    return float(np.clip(r, -1.0, 1.0))
-
-
 def match_caption_print(gray, source, sample):
     """Match a registered edition's tone and detail against the exposed source print."""
     tone = cv2.GaussianBlur(gray, (0, 0), 1)
     detail = gray - tone
     target = source - cv2.GaussianBlur(source, (0, 0), 1)
-    corr = _corrcoef_1d(detail[sample], target[sample])
+    corr = float(np.corrcoef(detail[sample], target[sample])[0, 1])
     if not corr >= 0.55:
         return None
     gray = donor_tone(gray, source, sample).astype(np.float32)
     tone = cv2.GaussianBlur(gray, (0, 0), 1)
     detail = gray - tone
+    padded = cv2.copyMakeBorder(detail, 1, 1, 1, 1, cv2.BORDER_REFLECT_101)
     y, x = np.nonzero(sample)
+    shifts = [(dy, dx) for dy in range(3) for dx in range(3)]
+    features = np.ones((len(shifts) + 2, len(y)), np.float32)
+    features[1] = tone[sample]
+    for i, (dy, dx) in enumerate(shifts, 2):
+        features[i] = padded[y + dy, x + dx]
+    features = features.T
     # The small residual filter allows for the warp's subpixel shift and lost sharpness.
     fit = ((y // 12 + x // 12) % 3) != 0
-    n_fit = int(np.count_nonzero(fit))
-    if min(n_fit, len(y) - n_fit) < 100:
+    check = ~fit
+    if min(fit.sum(), check.sum()) < 100:
         return gray, corr
-    yf, xf = y[fit], x[fit]
-    padded = cv2.copyMakeBorder(detail, 1, 1, 1, 1, cv2.BORDER_REFLECT_101)
-    rows_T = np.empty((11, n_fit), np.float64)
-    rows_T[0] = 1.0
-    rows_T[1] = tone[yf, xf]
-    idx = 2
-    for dy in range(3):
-        for dx in range(3):
-            rows_T[idx] = padded[yf + dy, xf + dx]
-            idx += 1
-    wanted = source[yf, xf].astype(np.float64)
-    products = rows_T @ rows_T.T
-    if np.linalg.cond(products) < 1e10:
-        coefficients = np.linalg.solve(products, rows_T @ wanted)
-    else:
-        coefficients = np.linalg.lstsq(rows_T.T, wanted, rcond=None)[0]
+    target_samples = source[sample]
+    coefficients = least_squares(features[fit], target_samples[fit])
     matched = (coefficients[0] + coefficients[1] * tone +
                cv2.filter2D(detail, -1, coefficients[2:].reshape(3, 3))).clip(0, 255)
-    yc, xc = y[~fit], x[~fit]
-    actual = source[yc, xc]
-    if np.mean((matched[yc, xc] - actual) ** 2) >= np.mean((gray[yc, xc] - actual) ** 2):
+    actual = target_samples[check]
+    if np.mean((matched[sample][check] - actual) ** 2) >= np.mean((gray[sample][check] - actual) ** 2):
         matched = gray
     return matched.astype(np.float32), corr
 
