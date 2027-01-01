@@ -338,7 +338,7 @@ def set_label(faces, text, ref, ground, corners, sure=SURE):
     # Around the letters old ones may look out, which stood a trace beside them. The scan tells where there is
     # paper, or solid black around white letters.
     beside = (field <= -rim) & (field > -max(rim, 0.09 * height) - 2)
-    beside &= (want > 170) if letter == 0 else (want < 85)
+    beside &= bare(want, (field < -rim - 4) & (field > -rim - 14), letter)
     made = np.where(beside, 255.0 - letter, made)
     # The keyline is part of the type, all else around it stays the drawing.
     zone = (field > -rim - 1) | beside
@@ -347,6 +347,17 @@ def set_label(faces, text, ref, ground, corners, sure=SURE):
     if facts["far"] > (1.5 * FAR if score > 0.965 else 1.15 * FAR) or facts["mean"] > MEAN:
         return None, None, dict(facts, reason="stroke mismatch")
     return np.rint(made).clip(0, 255).astype("uint8"), zone, facts
+
+
+def bare(scan, around, letter):
+    """Where the scan has paper, or solid black round white letters, and not only a pale or a dark screen.
+
+    A scan shows the dots of a screen as an even grey, so what counts is how far it lies from the tone around the label.
+    """
+    tone = float(np.median(scan[around])) if around.any() else 255.0 - letter
+    if letter == 0:
+        return scan > (max(170, (tone + 255) / 2) if tone < 240 else 170)
+    return scan < (min(85, tone / 2) if tone > 15 else 85)
 
 
 def plain(family):
