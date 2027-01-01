@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import time
+import weakref
 import zipfile
 from pathlib import Path
 
@@ -60,13 +61,13 @@ _THUMB_CACHE = {}
 def thumb(gray, size=(96, 140)):
     key = (id(gray), gray.shape, size)
     hit = _THUMB_CACHE.get(key)
-    if hit is not None and hit[0] is gray:
+    if hit is not None and hit[0]() is gray:
         return hit[1]
     a = cv2.GaussianBlur(cv2.resize(gray, size, interpolation=cv2.INTER_AREA), (0, 0), 1).astype("f")
     res = a - a.mean()
     if len(_THUMB_CACHE) >= 64:
         _THUMB_CACHE.clear()
-    _THUMB_CACHE[key] = (gray, res)
+    _THUMB_CACHE[key] = (weakref.ref(gray), res)  # Not the page itself, which takes megabytes.
     return res
 
 
@@ -2842,9 +2843,9 @@ def main(argv=None):
         look_for_voices(a, out, reports, done, argv)
     finally:
         if enlarger is not None:
-            _, err = enlarger.communicate()
-            if enlarger.returncode:
-                print("English is not enlarged:", (err.strip().splitlines() or ["unknown"])[-1][:200], flush=True)
+            if enlarger.wait():
+                enlarger.said.seek(0)
+                print("English is not enlarged:", (enlarger.said.read().strip().splitlines() or ["unknown"])[-1][:200], flush=True)
 
 
 if __name__ == "__main__":

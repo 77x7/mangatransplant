@@ -13,6 +13,7 @@ import hashlib
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -75,9 +76,10 @@ def start_prepare(paths):
     env = dict(os.environ, MT_ENLARGE_READY_FD=str(w_fd))
     proc = subprocess.Popen(
         [sys.executable, "-B", str(Path(__file__).resolve()), *map(str, missing)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        stdout=subprocess.DEVNULL, stderr=(said := tempfile.TemporaryFile("w+")), text=True,
         env=env, pass_fds=(w_fd,),
     )
+    proc.said = said  # A pipe nobody reads would stop it once full.
     os.close(w_fd)
     try:
         os.read(r_fd, 1)
@@ -101,10 +103,13 @@ def prepare(paths):
         print(f"{lost} of {len(wanted)} English pages are not enlarged", flush=True)
 
 
+_refused = []
+
+
 def await_pages(pages):
     """Wait until these pages are enlarged, if somebody is at it, and see to it otherwise. pages: {path: its picture}."""
     missing = lambda: [p for p, page in pages.items() if page.shape[0] <= TALLEST and not place(page).is_file()]
-    if weights() is None or not missing():
+    if weights() is None or not missing() or _refused:
         return
     while missing():
         try:
@@ -118,6 +123,8 @@ def await_pages(pages):
         break
     if missing():
         prepare(missing())
+        if missing():
+            _refused.append(True)  # It would fail for every other page as well.
 
 
 def clear_old():

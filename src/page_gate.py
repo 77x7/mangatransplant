@@ -111,10 +111,7 @@ def spoiled(ours, base, ref, seen, english, least=250, shades=None, source=None)
             free[max(0, y - 12) : v + 12, max(0, x - 12) : u + 12] = False
     worse = retype.harmed(ours, base, ref) & free
     if source is not None and worse.any():  # A fill with a wavy edge is no measure for the new one.
-        x, y, w, h = cv2.boundingRect(worse.astype("uint8"))
-        pad = 120
-        sl = np.s_[max(0, y - pad) : y + h + pad, max(0, x - pad) : x + w + pad]
-        worse[sl] &= ~qa.grow(qa.false_lines(base[sl], ref[sl], source[sl]), 8)
+        worse &= ~qa.grow(qa.false_lines(base, ref, source), 8)
     grey = retype.flat_grey(ours) & ~retype.flat_grey(base) & seen
     if shades is not None:
         grey &= ~shades
