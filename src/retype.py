@@ -2172,6 +2172,22 @@ def type_area(shape, lines):
     return near
 
 
+def own_print(page, source):
+    """Where the page still shows the print of its own edition. However faint that is, it is no soft copy of a scan."""
+    return cv2.blur((cv2.absdiff(page, source) > 24).astype("f"), (7, 7)) < 1e-4
+
+
+def soft_print(source):
+    """Whether an edition is printed with soft edges. In crisp ones three eighths of the pixels at an edge are grey, in soft ones half."""
+    edge = cv2.morphologyEx(source, cv2.MORPH_GRADIENT, np.ones((3, 3), "uint8")) > 90
+    return bool(edge.sum() > 5000 and ((source > 45) & (source < 210))[edge].mean() > 0.45)
+
+
+def faint_strokes(page):
+    """All but the strokes with a black core. Hard black bits of them would stand out in a soft drawing."""
+    return cv2.dilate((page < 70).astype("uint8"), np.ones((7, 7), "uint8")) == 0
+
+
 def soft_lines(page, enlarged, ref, records, seen, height=110):
     """Lines which could not be set anew and still are a soft copy of the scan, taken from its enlarged version."""
     out, count = page.copy(), 0
@@ -2508,11 +2524,14 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
                                np.ones(page.shape, bool), contours=[],
                                reader=lambda g, l: second_reader.check(g, l, 2))
     covered, traced = getattr(typesetter, "owned", out != before), getattr(typesetter, "traced", None)
+    printed = own_print(out, sources[own]) if sources and same else np.zeros(page.shape, bool)
+    if printed.any() and soft_print(sources[own]):
+        printed |= faint_strokes(out)
     if enlarged is not None and sources:
         known = {(r["text"], *r["box"]) for r in records}
         lifted, report["enlarged_lines"] = soft_lines(out, enlarged, ref, records + [
             dict(box=r[1]) for r in lines if (r[0], *r[1]) not in known and len(re.sub(r"\W", "", r[0])) > 1], seen)
-        lifted = np.where(covered, out, lifted)  # Never over a neighbour which was set.
+        lifted = np.where(covered | printed, out, lifted)  # Never over a neighbour which was set.
         before = np.where(lifted != out, lifted, before)
         out = lifted
     if white:
@@ -2523,12 +2542,14 @@ def retype_page(typesetter, data, english, words, sources=(), found=(), donors=N
         out = 255 - negative
     if sources:
         made, labels = label_type.apply(typesetter, ref, out, enlarged, lines, records, covered, seen, traced)
+        made = np.where(printed & ~labels, out, made)
         covered, report["labels"] = covered | labels, sum(r.get("face") == "Label" for r in records)
         # Their keylines and tips reach past the line. The drawing below is replaced on purpose as well.
         before = np.where(made != out, made, before)
         out = made
         if enlarged is not None:
             made, report["enlarged_spots"] = label_type.sharper_lines(out, enlarged, ref, lines, records, covered, seen)
+            made = np.where(printed, out, made)
             before, out = np.where(made != out, made, before), made
     out = crisp(out, ref, lines, out != before, sources[own] if sources and same else None)
     if sources and same and not keep_sfx:
